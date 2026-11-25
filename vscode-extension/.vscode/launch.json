@@ -5,7 +5,8 @@
       "name": "啟動 Symphony GitLab 擴充套件",
       "type": "extensionHost",
       "request": "launch",
-      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}", "${workspaceFolder}"],
+      "preLaunchTask": "編譯 Symphony GitLab",
       "outFiles": ["${workspaceFolder}/out/**/*.js"]
     }
   ]

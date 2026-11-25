@@ -1,25 +1,89 @@
 {
   "name": "symphony-gitlab",
   "displayName": "Symphony GitLab",
-  "description": "以 GitLab CE 16.11.10 為後續整合目標的 Symphony 擴充套件骨架。",
+  "description": "從 VS Code 選擇 GitLab MR，使用 Symphony 啟動本機背景審查。",
   "version": "0.1.0",
   "publisher": "symphony-local",
   "engines": {
     "vscode": "^1.100.0"
   },
   "main": "./out/extension.js",
+  "extensionKind": ["ui"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": "limited", "description": "背景審查需要受信任的本機工作區。" },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "commands": [
       {
         "command": "symphonyGitLab.checkActivation",
         "title": "Symphony GitLab 啟動檢查"
+      },
+      { "command": "symphonyGitLab.configure", "category": "Symphony GitLab", "title": "設定 GitLab 連線", "icon": "$(gear)" },
+      { "command": "symphonyGitLab.configureTools", "category": "Symphony GitLab", "title": "設定本機審查工具", "icon": "$(tools)" },
+      { "command": "symphonyGitLab.refresh", "category": "Symphony GitLab", "title": "重新整理 MR", "icon": "$(refresh)" },
+      { "command": "symphonyGitLab.openMr", "category": "Symphony GitLab", "title": "在 GitLab 開啟 MR" },
+      { "command": "symphonyGitLab.mergeReview", "category": "Symphony GitLab", "title": "啟動 Merge Review", "icon": "$(git-merge)" },
+      { "command": "symphonyGitLab.releaseReview", "category": "Symphony GitLab", "title": "啟動 Release Review", "icon": "$(checklist)" },
+      { "command": "symphonyGitLab.cancel", "category": "Symphony GitLab", "title": "取消審查", "icon": "$(debug-stop)" },
+      { "command": "symphonyGitLab.resume", "category": "Symphony GitLab", "title": "續跑原審查", "icon": "$(debug-continue)" },
+      { "command": "symphonyGitLab.openReport", "category": "Symphony GitLab", "title": "開啟審查報告", "icon": "$(go-to-file)" },
+      { "command": "symphonyGitLab.refreshJobs", "category": "Symphony GitLab", "title": "重新讀取審查紀錄", "icon": "$(refresh)" }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "symphony-gitlab", "title": "Symphony GitLab", "icon": "$(pulse)" }
+      ]
+    },
+    "views": {
+      "symphony-gitlab": [
+        { "id": "symphonyGitLab.mergeRequests", "name": "合併請求" },
+        { "id": "symphonyGitLab.reviews", "name": "審查任務" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "symphonyGitLab.mergeRequests",
+        "contents": "先連線至 GitLab 專案，即可查看開啟中的 MR。\n[設定 GitLab 連線](command:symphonyGitLab.configure)",
+        "when": "!symphonyGitLab.connected"
+      },
+      {
+        "view": "symphonyGitLab.reviews",
+        "contents": "從 MR 清單啟動 Merge Review 或 Release Review。"
       }
-    ]
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "symphonyGitLab.refresh", "when": "view == symphonyGitLab.mergeRequests && symphonyGitLab.connected", "group": "navigation@1" },
+        { "command": "symphonyGitLab.configure", "when": "view == symphonyGitLab.mergeRequests", "group": "navigation@2" },
+        { "command": "symphonyGitLab.configureTools", "when": "view == symphonyGitLab.reviews", "group": "navigation@1" },
+        { "command": "symphonyGitLab.refreshJobs", "when": "view == symphonyGitLab.reviews", "group": "navigation@2" }
+      ],
+      "view/item/context": [
+        { "command": "symphonyGitLab.mergeReview", "when": "view == symphonyGitLab.mergeRequests && viewItem == symphonyMergeRequest", "group": "inline@1" },
+        { "command": "symphonyGitLab.releaseReview", "when": "view == symphonyGitLab.mergeRequests && viewItem == symphonyMergeRequest", "group": "inline@2" },
+        { "command": "symphonyGitLab.mergeReview", "when": "view == symphonyGitLab.mergeRequests && viewItem == symphonyMergeRequest", "group": "1_review@1" },
+        { "command": "symphonyGitLab.releaseReview", "when": "view == symphonyGitLab.mergeRequests && viewItem == symphonyMergeRequest", "group": "1_review@2" },
+        { "command": "symphonyGitLab.openMr", "when": "view == symphonyGitLab.mergeRequests && viewItem == symphonyMergeRequest", "group": "2_open" },
+        { "command": "symphonyGitLab.cancel", "when": "view == symphonyGitLab.reviews && viewItem == symphonyActiveReview", "group": "inline" },
+        { "command": "symphonyGitLab.resume", "when": "view == symphonyGitLab.reviews && viewItem == symphonyResumableReview", "group": "inline" },
+        { "command": "symphonyGitLab.openReport", "when": "view == symphonyGitLab.reviews && viewItem == symphonyReport", "group": "inline" }
+      ],
+      "commandPalette": [
+        { "command": "symphonyGitLab.openMr", "when": "false" },
+        { "command": "symphonyGitLab.openReport", "when": "false" },
+        { "command": "symphonyGitLab.cancel", "when": "false" },
+        { "command": "symphonyGitLab.resume", "when": "false" },
+        { "command": "symphonyGitLab.refreshJobs", "when": "false" }
+      ]
+    }
   },
   "scripts": {
-    "compile": "tsc --project tsconfig.json"
+    "compile": "tsc --project tsconfig.json",
+    "test": "npm run compile && node --test"
   },
   "devDependencies": {
+    "@types/node": "22.15.30",
     "@types/vscode": "1.100.0",
     "typescript": "5.9.3"
   }
