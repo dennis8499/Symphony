@@ -1,0 +1,26 @@
+{
+  "name": "symphony-gitlab",
+  "displayName": "Symphony GitLab",
+  "description": "以 GitLab CE 16.11.10 為後續整合目標的 Symphony 擴充套件骨架。",
+  "version": "0.1.0",
+  "publisher": "symphony-local",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "symphonyGitLab.checkActivation",
+        "title": "Symphony GitLab 啟動檢查"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc --project tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/vscode": "1.100.0",
+    "typescript": "5.9.3"
+  }
+}
