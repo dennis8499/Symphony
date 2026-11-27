@@ -1,7 +1,0 @@
-[features]
-hooks = true
-
-[wiki_guard]
-# Installed repos use "wiki-only" by default or explicit "coexist" for normal
-# coding sessions. Use "framework" only in this framework repository.
-mode = "coexist"
