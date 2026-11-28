@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "啟動 Symphony GitLab Board",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}", "${workspaceFolder}"],
+      "preLaunchTask": "編譯擴充套件",
+      "outFiles": ["${workspaceFolder}/out/**/*.js"]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "name": "symphony-gitlab-board",
+  "displayName": "Symphony GitLab Board",
+  "description": "從 GitLab Issue Board 手動啟動 Codex，將通過本機驗證的成果交付 Draft MR。",
+  "version": "0.1.3",
+  "publisher": "symphony-local",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.100.0" },
+  "categories": ["Other"],
+  "main": "./out/extension.js",
+  "extensionKind": ["ui"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "symphony-gitlab-board", "title": "Symphony GitLab Board", "icon": "$(issues)" }]
+    },
+    "views": {
+      "symphony-gitlab-board": [
+        { "id": "symphonyGitLabBoard.issues", "name": "Issue Board" },
+        { "id": "symphonyGitLabBoard.runs", "name": "執行紀錄" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "symphonyGitLabBoard.issues",
+        "contents": "連接 GitLab 專案看板以選擇要執行的 Issue。\n[設定 GitLab 看板](command:symphonyGitLabBoard.configure)",
+        "when": "!symphonyGitLabBoard.connected"
+      },
+      { "view": "symphonyGitLabBoard.runs", "contents": "從待辦欄位選擇 Issue 並執行 Symphony。" }
+    ],
+    "commands": [
+      { "command": "symphonyGitLabBoard.configure", "category": "Symphony GitLab Board", "title": "設定 GitLab 看板", "icon": "$(gear)" },
+      { "command": "symphonyGitLabBoard.configureCodex", "category": "Symphony GitLab Board", "title": "選擇 Codex CLI", "icon": "$(tools)" },
+      { "command": "symphonyGitLabBoard.configureChecks", "category": "Symphony GitLab Board", "title": "設定本機驗證命令" },
+      { "command": "symphonyGitLabBoard.refresh", "category": "Symphony GitLab Board", "title": "重新整理看板與紀錄", "icon": "$(refresh)" },
+      { "command": "symphonyGitLabBoard.run", "category": "Symphony GitLab Board", "title": "執行 Symphony", "icon": "$(play)" },
+      { "command": "symphonyGitLabBoard.cancel", "category": "Symphony GitLab Board", "title": "取消執行", "icon": "$(debug-stop)" },
+      { "command": "symphonyGitLabBoard.retry", "category": "Symphony GitLab Board", "title": "重試", "icon": "$(debug-restart)" },
+      { "command": "symphonyGitLabBoard.openIssue", "category": "Symphony GitLab Board", "title": "在 GitLab 開啟 Issue" },
+      { "command": "symphonyGitLabBoard.openMr", "category": "Symphony GitLab Board", "title": "在 GitLab 開啟 MR", "icon": "$(git-pull-request)" },
+      { "command": "symphonyGitLabBoard.openLog", "category": "Symphony GitLab Board", "title": "開啟執行紀錄", "icon": "$(output)" },
+      { "command": "symphonyGitLabBoard.openRepo", "category": "Symphony GitLab Board", "title": "在新視窗開啟隔離 Repo" },
+      { "command": "symphonyGitLabBoard.openDiff", "category": "Symphony GitLab Board", "title": "開啟變更" },
+      { "command": "symphonyGitLabBoard.more", "title": "載入更多 Issue" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "symphonyGitLabBoard.refresh", "when": "view == symphonyGitLabBoard.issues || view == symphonyGitLabBoard.runs", "group": "navigation@1" },
+        { "command": "symphonyGitLabBoard.configure", "when": "view == symphonyGitLabBoard.issues", "group": "navigation@2" },
+        { "command": "symphonyGitLabBoard.configureCodex", "when": "view == symphonyGitLabBoard.runs", "group": "navigation@2" },
+        { "command": "symphonyGitLabBoard.configureChecks", "when": "view == symphonyGitLabBoard.runs" }
+      ],
+      "view/item/context": [
+        { "command": "symphonyGitLabBoard.run", "when": "view == symphonyGitLabBoard.issues && viewItem == symphonyReadyIssue", "group": "inline" },
+        { "command": "symphonyGitLabBoard.openIssue", "when": "view == symphonyGitLabBoard.issues && viewItem =~ /symphony(Ready)?Issue/" },
+        { "command": "symphonyGitLabBoard.cancel", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /cancellable/", "group": "inline@1" },
+        { "command": "symphonyGitLabBoard.retry", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /retryable/", "group": "inline@1" },
+        { "command": "symphonyGitLabBoard.openMr", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasMr/", "group": "inline@2" },
+        { "command": "symphonyGitLabBoard.openRepo", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasRepo/" },
+        { "command": "symphonyGitLabBoard.openDiff", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasRepo/" }
+      ],
+      "commandPalette": [
+        { "command": "symphonyGitLabBoard.run", "when": "false" },
+        { "command": "symphonyGitLabBoard.cancel", "when": "false" },
+        { "command": "symphonyGitLabBoard.retry", "when": "false" },
+        { "command": "symphonyGitLabBoard.openIssue", "when": "false" },
+        { "command": "symphonyGitLabBoard.openMr", "when": "false" },
+        { "command": "symphonyGitLabBoard.openLog", "when": "false" },
+        { "command": "symphonyGitLabBoard.openRepo", "when": "false" },
+        { "command": "symphonyGitLabBoard.openDiff", "when": "false" },
+        { "command": "symphonyGitLabBoard.more", "when": "false" }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc --project tsconfig.json",
+    "test": "npm run compile && node --test test/*.test.cjs",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "@types/vscode": "1.100.0",
+    "typescript": "5.9.3"
+  }
+}

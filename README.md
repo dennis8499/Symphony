@@ -34,6 +34,13 @@ help with the setup:
 > Set up Symphony for my repository based on
 > https://github.com/openai/symphony/blob/main/elixir/README.md
 
+### Manual runs from a GitLab Issue Board
+
+[Symphony GitLab Board](vscode-extension/README.md) is a Windows desktop VS Code extension for
+GitLab CE 16.11.10 project boards. Select an issue to run Codex App Server in an isolated checkout.
+After local verification, the extension pushes the verified commit, creates a Draft MR, and moves
+the issue to the configured review column.
+
 ---
 
 ## License

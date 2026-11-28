@@ -1,0 +1,14 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "編譯擴充套件",
+      "type": "process",
+      "command": "node",
+      "args": ["./node_modules/typescript/bin/tsc", "--project", "tsconfig.json"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$tsc",
+      "group": "build"
+    }
+  ]
+}
