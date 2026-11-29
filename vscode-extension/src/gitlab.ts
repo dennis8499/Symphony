@@ -35,6 +35,9 @@ export interface IssueCard {
 export interface Issue extends IssueCard {
   description: string;
   labels: string[];
+  assigneeId?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Project {
@@ -483,6 +486,10 @@ export class GitLabClient {
     return {
       ...issue, description: typeof fields.description === 'string' ? fields.description : '',
       labels: array(fields.labels).map(requiredString),
+      ...(fields.assignee && typeof fields.assignee === 'object' && Number.isSafeInteger((fields.assignee as { id?: unknown }).id)
+        ? { assigneeId: String((fields.assignee as { id: number }).id) } : {}),
+      ...(typeof fields.created_at === 'string' ? { createdAt: fields.created_at } : {}),
+      ...(typeof fields.updated_at === 'string' ? { updatedAt: fields.updated_at } : {}),
     };
   }
 

@@ -14,6 +14,17 @@
     "virtualWorkspaces": false
   },
   "contributes": {
+    "configuration": {
+      "title": "Symphony GitLab Board",
+      "properties": {
+        "symphonyGitLabBoard.workflowPath": {
+          "type": "string",
+          "default": "WORKFLOW.md",
+          "scope": "window",
+          "description": "目標倉庫內的工作流程檔案路徑。新執行使用固定基準提交中的版本。"
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [{ "id": "symphony-gitlab-board", "title": "Symphony GitLab Board", "icon": "$(issues)" }]
     },
@@ -39,6 +50,7 @@
       { "command": "symphonyGitLabBoard.run", "category": "Symphony GitLab Board", "title": "執行 Symphony", "icon": "$(play)" },
       { "command": "symphonyGitLabBoard.cancel", "category": "Symphony GitLab Board", "title": "取消執行", "icon": "$(debug-stop)" },
       { "command": "symphonyGitLabBoard.retry", "category": "Symphony GitLab Board", "title": "重試", "icon": "$(debug-restart)" },
+      { "command": "symphonyGitLabBoard.advanceWorkflow", "category": "Symphony GitLab Board", "title": "審查與核准", "icon": "$(checklist)" },
       { "command": "symphonyGitLabBoard.openIssue", "category": "Symphony GitLab Board", "title": "在 GitLab 開啟 Issue" },
       { "command": "symphonyGitLabBoard.openMr", "category": "Symphony GitLab Board", "title": "在 GitLab 開啟 MR", "icon": "$(git-pull-request)" },
       { "command": "symphonyGitLabBoard.openLog", "category": "Symphony GitLab Board", "title": "開啟執行紀錄", "icon": "$(output)" },
@@ -58,7 +70,9 @@
         { "command": "symphonyGitLabBoard.openIssue", "when": "view == symphonyGitLabBoard.issues && viewItem =~ /symphony(Ready)?Issue/" },
         { "command": "symphonyGitLabBoard.cancel", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /cancellable/", "group": "inline@1" },
         { "command": "symphonyGitLabBoard.retry", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /retryable/", "group": "inline@1" },
+        { "command": "symphonyGitLabBoard.advanceWorkflow", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /workflowAction/", "group": "inline@1" },
         { "command": "symphonyGitLabBoard.openMr", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasMr/", "group": "inline@2" },
+        { "command": "symphonyGitLabBoard.openIssue", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /symphonyRun/" },
         { "command": "symphonyGitLabBoard.openRepo", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasRepo/" },
         { "command": "symphonyGitLabBoard.openDiff", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasRepo/" }
       ],
@@ -66,6 +80,7 @@
         { "command": "symphonyGitLabBoard.run", "when": "false" },
         { "command": "symphonyGitLabBoard.cancel", "when": "false" },
         { "command": "symphonyGitLabBoard.retry", "when": "false" },
+        { "command": "symphonyGitLabBoard.advanceWorkflow", "when": "false" },
         { "command": "symphonyGitLabBoard.openIssue", "when": "false" },
         { "command": "symphonyGitLabBoard.openMr", "when": "false" },
         { "command": "symphonyGitLabBoard.openLog", "when": "false" },
@@ -79,6 +94,10 @@
     "compile": "tsc --project tsconfig.json",
     "test": "npm run compile && node --test test/*.test.cjs",
     "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "liquidjs": "10.30.1",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/node": "22.15.30",

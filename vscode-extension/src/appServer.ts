@@ -45,13 +45,8 @@ export function parseChecks(value: unknown): CheckCommand[] {
   });
 }
 
-function parseReport(text: string | undefined): CodexReport {
-  let data: Json;
-  try {
-    data = object(JSON.parse(text ?? ''));
-  } catch {
-    throw new Error('Codex 回合缺少可讀取的結構化實作結果。');
-  }
+function parseReport(value: unknown): CodexReport {
+  const data = object(value);
   if ((data.outcome !== 'ready' && data.outcome !== 'blocked') || typeof data.summary !== 'string' || !data.summary.trim()) {
     throw new Error('Codex 回合缺少可交付的實作摘要。');
   }
@@ -73,6 +68,9 @@ export class CodexSession {
   private buffer = '';
   private failure?: Error;
   private closing?: Promise<void>;
+  private implementationThread?: string;
+  private completedSessionId?: string;
+  lastSessionId?: string;
 
   constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly cwd: string) {
     let stderr = '';
@@ -102,12 +100,29 @@ export class CodexSession {
   }
 
   async implement(loadPrompt: () => Promise<string>, signal: AbortSignal, progress: Progress): Promise<CodexReport> {
+    this.lastSessionId = undefined;
+    this.implementationThread ??= await this.startThread(false, signal);
+    signal.throwIfAborted();
+    return parseReport(await this.runTurn(this.implementationThread, await loadPrompt(), this.sandboxPolicy(),
+      reportSchema, signal, progress));
+  }
+
+  async plan(loadPrompt: () => Promise<string>, outputSchema: Json, signal: AbortSignal, progress: Progress): Promise<unknown> {
+    this.lastSessionId = undefined;
+    const threadId = await this.startThread(true, signal);
+    signal.throwIfAborted();
+    return this.runTurn(threadId, await loadPrompt(), { type: 'readOnly', networkAccess: false },
+      outputSchema, signal, progress);
+  }
+
+  private async startThread(readOnly: boolean, signal: AbortSignal): Promise<string> {
     const settings = await this.request('config/read', { cwd: this.cwd, includeLayers: false }, signal);
     // Config tables merge across layers. Each configured MCP server must be explicitly disabled.
     const servers = Object.fromEntries(Object.keys(object(object(settings.config).mcp_servers))
       .map(name => [name, { enabled: false }]));
     const thread = await this.request('thread/start', {
-      cwd: this.cwd, sandbox: 'workspace-write', approvalPolicy: 'never', approvalsReviewer: 'user', ephemeral: true,
+      cwd: this.cwd, sandbox: readOnly ? 'read-only' : 'workspace-write',
+      approvalPolicy: 'never', approvalsReviewer: 'user', ephemeral: true,
       config: {
         mcp_servers: servers, web_search: 'disabled',
         sandbox_workspace_write: { writable_roots: [this.cwd], network_access: false,
@@ -116,18 +131,22 @@ export class CodexSession {
     }, signal);
     const threadId = object(thread.thread).id;
     if (typeof threadId !== 'string' || !threadId) throw new Error('Codex 未回傳對話識別碼。');
-    signal.throwIfAborted();
-    return this.runTurn(threadId, await loadPrompt(), signal, progress);
+    return threadId;
   }
 
   async check(command: CheckCommand, signal: AbortSignal): Promise<number> {
+    return (await this.observe(command, signal)).exitCode;
+  }
+
+  async observe(command: CheckCommand, signal: AbortSignal): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const result = await this.request('command/exec', {
       command, cwd: this.cwd, sandboxPolicy: this.sandboxPolicy(), timeoutMs: checkTimeout, outputBytesCap: 8192,
     }, signal, checkTimeout + rpcTimeout);
     if (typeof result.exitCode !== 'number' || !Number.isInteger(result.exitCode)) {
       throw new Error('Codex 未回傳驗證命令的退出碼。');
     }
-    return result.exitCode;
+    return { exitCode: result.exitCode, stdout: typeof result.stdout === 'string' ? result.stdout : '',
+      stderr: typeof result.stderr === 'string' ? result.stderr : '' };
   }
 
   close(): Promise<void> {
@@ -146,24 +165,25 @@ export class CodexSession {
     };
   }
 
-  private runTurn(threadId: string, prompt: string, signal: AbortSignal, progress: Progress): Promise<CodexReport> {
+  private runTurn(threadId: string, prompt: string, sandboxPolicy: Json, outputSchema: Json,
+    signal: AbortSignal, progress: Progress): Promise<unknown> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
       let turnId: string | undefined;
-      let lastAnswer: string | undefined;
+      const answers = new Map<string, string>();
       let blocked = false;
       let settled = false;
       let interrupted = false;
       let idle: ReturnType<typeof setTimeout> | undefined;
       let cancellation: ReturnType<typeof setTimeout> | undefined;
-      const finish = (error: Error | undefined, report?: CodexReport) => {
+      const finish = (error: Error | undefined, report?: unknown) => {
         if (settled) return;
         settled = true;
         this.notifications.delete(onMessage);
         signal.removeEventListener('abort', interrupt);
         clearTimeout(idle);
         clearTimeout(cancellation);
-        if (report) resolve(report);
+        if (error === undefined && report !== undefined) resolve(report);
         else reject(error ?? new Error('Codex 回合未完成。'));
       };
       const abortError = () => new Error('本次執行已取消。');
@@ -187,6 +207,7 @@ export class CodexSession {
         if (params.threadId !== threadId) return;
         const turn = object(params.turn);
         const eventId = typeof turn.id === 'string' ? turn.id : params.turnId;
+        if (typeof eventId === 'string' && this.completedSessionId === threadId + '-' + eventId) return;
         if (turnId && eventId !== undefined && eventId !== turnId) return;
         if (message.method === 'turn/started' && typeof eventId === 'string') turnId = eventId;
         if (signal.aborted) interrupt();
@@ -195,14 +216,17 @@ export class CodexSession {
         const item = object(params.item);
         if (message.method === 'item/started' && item.type === 'commandExecution') progress('Codex 正在執行本機命令。');
         if (message.method === 'item/completed' && item.type === 'agentMessage'
-            && item.phase !== 'commentary' && typeof item.text === 'string') lastAnswer = item.text;
+            && item.phase !== 'commentary' && typeof item.text === 'string' && typeof eventId === 'string') {
+          answers.set(eventId, item.text);
+        }
         if (message.method !== 'turn/completed' || typeof eventId !== 'string') return;
+        this.lastSessionId = this.completedSessionId = threadId + '-' + eventId;
         if (signal.aborted || turn.status === 'interrupted') finish(abortError());
         else if (blocked) finish(new Error('Codex 回合需要額外輸入或權限。'));
         else if (turn.status !== 'completed') finish(new Error('Codex 未完成本次回合。'));
         else {
-          try { finish(undefined, parseReport(lastAnswer)); }
-          catch (error) { finish(error as Error); }
+          try { finish(undefined, JSON.parse(answers.get(eventId) ?? '')); }
+          catch { finish(new Error('Codex 回合缺少可讀取的結構化結果。')); }
         }
       };
       this.notifications.add(onMessage);
@@ -210,8 +234,7 @@ export class CodexSession {
       activity();
       void this.request('turn/start', {
         threadId, cwd: this.cwd, input: [{ type: 'text', text: prompt }],
-        approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: this.sandboxPolicy(),
-        outputSchema: reportSchema,
+        approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy, outputSchema,
       }).then(result => {
         if (settled) return;
         const id = object(result.turn).id;

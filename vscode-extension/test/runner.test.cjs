@@ -6,6 +6,7 @@ const test = require('node:test');
 const { GitLabHttpError, issueUrl, mrUrl, workpadBody } = require('../out/gitlab');
 const { RunManager } = require('../out/runner');
 const { RunStore } = require('../out/runStore');
+const { RedInputsError } = require('../out/git');
 
 const base = '1'.repeat(40);
 const tree = '2'.repeat(40);
@@ -174,12 +175,12 @@ test('requires confirmation for a deleted observed MR even without a pending POS
 test('retains an Issue check through workspace overlap and reapproval', async t => {
   const supplemental = ['node', 'issue-test.js'];
   const workspaceOnly = ['node', 'workspace-test.js'];
-  const options = { commands: [workspaceOnly, supplemental], checkout: async () => { throw new Error('Pause before checkout'); } };
+  const options = { commands: [workspaceOnly, supplemental], openAgent: pauseBeforeImplementation };
   const { manager, context, remote } = await fixture(t, options);
   remote.workspace.commands = [workspaceOnly];
   const initial = await manager().start(context, card);
-  assert.equal(initial.phase, 'prepare');
-  delete options.checkout;
+  assert.equal(initial.phase, 'enter');
+  delete options.openAgent;
   options.beforePush = async () => { throw new Error('Pause before publication'); };
   remote.workspace = { revision: 'fixture-2', commands: [supplemental] };
   const inputs = [];
@@ -197,6 +198,10 @@ test('retains an Issue check through workspace overlap and reapproval', async t 
   assert.equal(finished.status, 'complete');
   assert.deepEqual(remote.commandCalls, [supplemental, supplemental]);
 });
+
+function pauseBeforeImplementation(remote) {
+  if (remote.planPrompts.length) throw new Error('Pause after check approval, before implementation');
+}
 
 async function fixture(t, options = {}) {
   const temp = await realpath(tmpdir());
@@ -216,7 +221,14 @@ async function fixture(t, options = {}) {
     labels: options.backlog ? ['Bug'] : ['Ready', 'Bug'], column: settings.ready, state: 'opened', confidential: false,
     description: 'Acceptance: run the suite.', prompts: [], agentStarts: 0, pins: [], bodies: [],
     committedChecks: [], approvals: [], commandCalls: [], workspace: { revision: 'fixture-1', commands: [] },
+    candidate: '0'.repeat(40), planPrompts: [],
   };
+  const startingTree = remote.candidate;
+  const trees = new Set();
+  const plan = { outcome: 'ready', summary: 'Fixture plan', phases: [
+    { title: 'Implement the fixture', objective: 'Implement the requested change', paths: ['src/'],
+      acceptance: ['The change passes verification'], red: null, redReason: 'The fixture has no new test', checks: [] },
+  ] };
   const events = [];
   const maybeLose = async action => {
     if (options.lose?.delete(action)) throw new Error('response lost');
@@ -305,18 +317,30 @@ async function fixture(t, options = {}) {
   const services = {
     codex: async () => {
       remote.agentStarts++;
+      await options.openAgent?.(remote);
+      let active = false;
+      let turns = 0;
       return {
+        get lastSessionId() { return options.sessionId; },
+        plan: async loadPrompt => {
+          remote.planPrompts.push(await loadPrompt());
+          return options.plan ?? plan;
+        },
         implement: async (loadPrompt, signal) => {
+          active = true;
           await options.beforePrompt?.(remote);
           const prompt = await loadPrompt();
           events.push('implement');
           remote.prompts.push(prompt);
-          assert.match(prompt, /Acceptance: run the suite/);
+          if (turns++ === 0) assert.match(prompt, /Acceptance: run the suite/);
           assert.ok(!prompt.includes(token));
-          await options.implement?.(signal);
+          const result = await options.implement?.(signal, remote, prompt);
+          if (!options.manualTrees) remote.candidate = tree;
+          if (result) return result;
           return { outcome: 'ready', summary: privateSummary, checks: [['unapproved-model-command']] };
         },
         check: async (command, signal) => {
+          active = true;
           events.push('check:' + command.join(' '));
           remote.commandCalls.push(command);
           options.afterCheck?.(remote);
@@ -324,11 +348,26 @@ async function fixture(t, options = {}) {
           if (options.checkError) throw options.checkError;
           return options.exitCode ?? 0;
         },
-        close: async () => { events.push('close-agent'); },
+        observe: async (command, signal) => {
+          active = true;
+          events.push('red:' + command.join(' '));
+          return await options.red?.(signal, remote) ?? { exitCode: 1, stdout: 'Expected assertion', stderr: '' };
+        },
+        close: async () => { if (active) events.push('close-agent'); },
       };
     },
     git: async path => ({
       pinnedBase: async () => undefined,
+      readWorkflow: async () => options.missingWorkflow ? undefined : options.workflow ?? 'Issue {{ issue.identifier }}\n{{ issue.description }}',
+      baseTree: async () => startingTree,
+      snapshot: async (_base, _branch, signal) => {
+        signal.throwIfAborted();
+        return remote.candidate;
+      },
+      changedPaths: async (from, to) => from === to ? [] : options.paths?.(from, to) ?? ['src/feature.js'],
+      testFingerprint: async (candidate, inputs) => options.fingerprint?.(candidate, inputs) ?? 'test-inputs',
+      keepTree: async candidate => { trees.add(candidate); },
+      hasTree: async candidate => trees.has(candidate),
       pin: async (_url, target, branch, credential, _signal, pinned) => {
         assert.equal(target, 'main');
         assert.match(branch, /^symphony\/issue-42-/);
@@ -345,7 +384,7 @@ async function fixture(t, options = {}) {
       },
       stage: async () => {
         events.push('stage');
-        return ++stages === 2 && options.changeTree ? '4'.repeat(40) : tree;
+        return ++stages === 2 && options.changeTree ? '4'.repeat(40) : remote.candidate;
       },
       commit: async (parent, _branch, candidate) => {
         assert.equal(parent, base);
@@ -354,7 +393,7 @@ async function fixture(t, options = {}) {
         events.push('commit');
         return options.commitSha ?? head;
       },
-      recoverCommit: async () => undefined,
+      recoverCommit: async () => options.recoveredCommit,
       committedTree: async (_base, _branch, candidate) => {
         remote.committedChecks.push({ path, candidate });
         assert.equal(candidate, options.commitSha ?? head);
@@ -373,22 +412,737 @@ async function fixture(t, options = {}) {
     }),
   };
   const snapshots = new Map();
+  const plans = new Map();
   const context = {
     settings, token, client, codex: async () => 'C:/tools/codex.exe',
     workspaceChecks: async () => remote.workspace,
     loadChecks: async (id, approvalId) => {
-      const saved = snapshots.get(id);
-      return saved?.approvalId === approvalId ? saved.checks : undefined;
+      return snapshots.get(id + '/' + approvalId);
     },
-    saveChecks: async (id, approvalId, checks) => snapshots.set(id, { approvalId, checks }),
+    saveChecks: async (id, approvalId, checks) => snapshots.set(id + '/' + approvalId, checks),
     confirmChecks: async (issue, required, previous) => {
       remote.approvals.push({ issue, required, previous });
       return { mode: 'commands', commands: options.commands ?? [...required, ['node', '--test']] };
     },
+    workflowPath: 'WORKFLOW.md',
+    loadPlan: async (id, planId) => plans.get(id + '/' + planId),
+    savePlan: async (id, planId, plan) => plans.set(id + '/' + planId, plan),
   };
-  const manager = () => new RunManager(store, undefined, undefined, services);
+  const manager = () => {
+    const runner = new RunManager(store, undefined, undefined, services);
+    if (options.manual) return runner;
+    // The legacy delivery regression cases follow the same explicit actions as the VS Code UI.
+    const advance = async (ctx, run) => {
+      const approved = new Set();
+      while (run.status === 'waiting') {
+        const state = run.workflow.state;
+        const key = state + ':' + run.workflow.phaseIndex;
+        if (approved.has(key)) break;
+        approved.add(key);
+        const action = {
+          phaseApproval: { kind: 'approvePhase', board: true },
+          phaseReview: { kind: 'acceptPhase' },
+          deliveryApproval: { kind: 'approveDelivery' },
+        }[state];
+        if (!action) break;
+        run = await runner.act(ctx, run.id, run.revision, action);
+      }
+      return run;
+    };
+    let starting;
+    let driven;
+    return {
+      start: (ctx, selected) => {
+        const pending = runner.start(ctx, selected);
+        if (starting !== pending) {
+          starting = pending;
+          driven = pending.then(run => advance(ctx, run));
+        }
+        return driven;
+      },
+      retry: async (ctx, id) => advance(ctx, await runner.retry(ctx, id)),
+      recover: () => runner.recover(),
+      cancel: id => runner.cancel(id),
+      isCancellable: run => runner.isCancellable(run),
+    };
+  };
   return { root, store, manager, context, remote, events, columns };
 }
+
+const phase = (title, paths, checks = []) => ({
+  title, paths, checks, objective: 'Complete ' + title, acceptance: ['Meet the Issue requirement'],
+  red: null, redReason: 'The fixture uses an existing verification procedure',
+});
+const proposal = (...phases) => ({ outcome: 'ready', summary: 'Staged fixture', phases });
+const approvePhase = (runner, ctx, run, board = true) =>
+  runner.act(ctx, run.id, run.revision, { kind: 'approvePhase', board });
+const acceptPhase = (runner, ctx, run) => runner.act(ctx, run.id, run.revision, { kind: 'acceptPhase' });
+const deliver = (runner, ctx, run) => runner.act(ctx, run.id, run.revision, { kind: 'approveDelivery' });
+
+test('runs two phases with separate board consent, reviews, and delivery approval across restarts', async t => {
+  const firstTree = 'a'.repeat(40);
+  const { manager, context, events, remote, store } = await fixture(t, {
+    manual: true, manualTrees: true, workflow: '{{ issue.description }} :: attempt={{ attempt | default: "first" }}',
+    plan: proposal(phase('First behavior', ['src/'], [['node', privateArg]]),
+      phase('Second behavior', ['src/'], [['node', 'second-check.js']])),
+    implement: async (_signal, remote) => { remote.candidate = remote.prompts.length === 1 ? firstTree : tree; },
+  });
+  let runner = manager();
+  let run = await runner.start(context, card);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.match(remote.planPrompts[0], /attempt=first/);
+  assert.deepEqual(events, ['prepare']);
+  assert.equal(run.note, undefined);
+
+  await manager().recover();
+  assert.equal((await store.get(run.id)).status, 'waiting');
+  const stale = run;
+  run = await approvePhase(runner, context, run, false);
+  assert.deepEqual(events, ['prepare']);
+  await assert.rejects(approvePhase(runner, context, stale), /已變更/);
+  run = await approvePhase(runner, context, run);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.match(remote.prompts[0], /attempt=1/);
+  assert.equal(run.workflow.preview, firstTree);
+  assert.equal(remote.note.id, 51);
+  assert.equal(remote.column, settings.progress);
+  assert.ok(!events.includes('commit'));
+  assert.deepEqual(remote.commandCalls, [['node', privateArg]]);
+  assert.ok(!JSON.stringify(await store.get(run.id)).includes(privateArg));
+
+  runner = manager();
+  await runner.recover();
+  run = await acceptPhase(runner, context, run);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.phaseIndex, 1);
+  assert.equal(remote.prompts.length, 1);
+  run = await approvePhase(runner, context, run, false);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.match(remote.prompts[1], /attempt=2/);
+  assert.deepEqual(remote.commandCalls, [['node', privateArg], ['node', 'second-check.js'], ['node', '--test']]);
+  run = await acceptPhase(runner, context, run);
+  assert.equal(run.workflow.state, 'deliveryApproval');
+  assert.ok(!events.includes('commit') && !events.includes('push'));
+  run = await deliver(manager(), context, run);
+  assert.equal(run.status, 'complete', run.log.join('\n'));
+  assert.equal(run.head, head);
+  assert.equal(remote.column, settings.review);
+  assert.equal(events.filter(event => event === 'commit').length, 1);
+  assert.ok(remote.bodies.every(body => !body.includes(privateArg)));
+});
+
+test('requires a new preview after a candidate changes and permits rejecting a phase for correction', async t => {
+  const { manager, context, remote, events } = await fixture(t, { manual: true });
+  const runner = manager();
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  remote.candidate = '8'.repeat(40);
+  run = await acceptPhase(runner, context, run);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.preview, remote.candidate);
+  assert.ok(!events.includes('commit'));
+  run = await approvePhase(runner, context, run, false);
+  assert.equal(run.workflow.state, 'phaseReview');
+  run = await runner.act(context, run.id, run.revision, { kind: 'rejectPhase' });
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.ok(!events.includes('commit'));
+});
+
+test('replans changed Issue acceptance before the first write', async t => {
+  const { manager, context, remote, events } = await fixture(t, { manual: true });
+  const runner = manager();
+  const first = await runner.start(context, card);
+  remote.description += ' Include type checks.';
+  const updated = await approvePhase(runner, context, first);
+  assert.equal(updated.workflow.state, 'phaseApproval');
+  assert.equal(updated.workflow.plans.length, 2);
+  assert.notEqual(updated.workflow.plans[0].id, updated.workflow.plans[1].id);
+  assert.match(remote.planPrompts[1], /Include type checks/);
+  assert.deepEqual(events, ['prepare']);
+});
+
+test('invalidates initial GitLab consent when the configured Doing column changes before retry', async t => {
+  const options = { manual: true, openAgent: pauseBeforeImplementation };
+  const { manager, context, columns, events, remote } = await fixture(t, options);
+  const runner = manager();
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  assert.equal(run.phase, 'enter');
+  assert.equal(run.status, 'failed');
+  assert.ok(run.workflow.boardApproval);
+  delete options.openAgent;
+  const progress = listId(99);
+  columns[1] = { ...columns[1], id: progress };
+  const updated = { ...context, settings: { ...settings, progress } };
+  run = await runner.retry(updated, run.id);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.boardApproval, undefined);
+  assert.equal(run.settings.progress, progress);
+  assert.equal(remote.column, settings.ready);
+  assert.deepEqual(events, ['prepare']);
+});
+
+test('requires readable phase evidence at review and delivery approval', async t => {
+  for (const gate of ['phase review', 'delivery approval']) {
+    await t.test(gate, async t => {
+      const { manager, context, events } = await fixture(t, { manual: true });
+      const runner = manager();
+      let run = await runner.start(context, card);
+      run = await approvePhase(runner, context, run);
+      if (gate === 'delivery approval') run = await acceptPhase(runner, context, run);
+      const missing = { ...context, loadPlan: async () => undefined };
+      run = gate === 'phase review' ? await acceptPhase(runner, missing, run) : await deliver(runner, missing, run);
+      assert.equal(run.workflow.state, 'plan');
+      assert.equal(run.status, 'waiting');
+      assert.match(run.log.at(-1), /階段證據無法讀取/);
+      assert.ok(!events.includes('commit') && !events.includes('push'));
+    });
+  }
+});
+
+test('preserves a missing workflow record and explicitly starts from a fresh baseline', async t => {
+  const options = { manual: true, missingWorkflow: true };
+  const { manager, context, events, store } = await fixture(t, options);
+  const runner = manager();
+  const blocked = await runner.start(context, card);
+  assert.equal(blocked.status, 'failed');
+  assert.match(blocked.log.at(-1), /missing_workflow_file/);
+  assert.deepEqual(events, ['prepare']);
+  options.missingWorkflow = false;
+  const restored = await runner.act(context, blocked.id, blocked.revision, { kind: 'restart' });
+  assert.notEqual(restored.id, blocked.id);
+  assert.equal(restored.workflow.state, 'phaseApproval');
+  assert.equal((await store.get(blocked.id)).status, 'superseded');
+  assert.deepEqual(events, ['prepare', 'prepare']);
+});
+
+const redPhase = prepare => ({
+  ...phase('Fail then pass', ['src/', 'test/']),
+  red: { command: ['node', 'verify.js'], inputs: ['test/'], marker: 'Expected assertion', exitCode: 1, prepare },
+  redReason: '',
+});
+
+test('observes Red at an unchanged baseline and persists it before resuming an interrupted implementation', async t => {
+  let stop = true;
+  let began;
+  const turnStarted = new Promise(resolve => { began = resolve; });
+  const { manager, context, events, store } = await fixture(t, {
+    manual: true, plan: proposal(redPhase(false)),
+    implement: async signal => {
+      if (!stop) return;
+      began();
+      await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Interrupted')), { once: true }));
+    },
+  });
+  const runner = manager();
+  let run = await runner.start(context, card);
+  const pending = approvePhase(runner, context, run);
+  await turnStarted;
+  const checkpoint = (await store.get(run.id)).workflow;
+  assert.equal(checkpoint.red.tree, checkpoint.baseline);
+  runner.cancel(run.id);
+  run = await pending;
+  assert.equal(run.status, 'interrupted');
+  stop = false;
+  run = await manager().retry(context, run.id);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.equal(events.filter(event => event === 'red:node verify.js').length, 1);
+  assert.equal(events.filter(event => event === 'check:node verify.js').length, 1);
+  assert.ok(!events.includes('commit'));
+});
+
+test('blocks Red with a missing failure signal, premature implementation, or changed test inputs', async t => {
+  const cases = [
+    ['missing signal', {
+      plan: proposal(redPhase(false)), red: async () => ({ exitCode: 1, stdout: 'Dependency missing', stderr: '' }),
+    }, /Red 未觀察/, 0, true],
+    ['premature implementation', {
+      plan: proposal(redPhase(true)), paths: () => ['src/feature.js', 'test/check.js'],
+    }, /超出本次核准/, 1, false],
+    ['changed test inputs', {
+      plan: proposal(redPhase(false)), fingerprint: candidate => candidate === tree ? 'changed' : 'original',
+    }, /Red 的測試輸入/, 1, true],
+  ];
+  for (const [name, options, message, implementations, ranRed] of cases) {
+    await t.test(name, async t => {
+      const { manager, context, events } = await fixture(t, { ...options, manual: true });
+      const runner = manager();
+      const plan = await runner.start(context, card);
+      const stopped = await approvePhase(runner, context, plan);
+      assert.match(stopped.log.at(-1), message);
+      assert.equal(events.filter(event => event === 'implement').length, implementations);
+      assert.equal(events.includes('red:node verify.js'), ranRed);
+      assert.ok(!events.includes('check:node verify.js') && !events.includes('commit'));
+    });
+  }
+});
+
+test('checks the phase tree again before test preparation, Red commands, and Green turns', async t => {
+  for (const gate of ['test preparation', 'Red command', 'Green turn']) {
+    await t.test(gate, async t => {
+      const options = { manual: true, plan: proposal(redPhase(gate === 'test preparation')) };
+      const { manager, context, events, store, remote } = await fixture(t, options);
+      const runner = manager();
+      const changed = 'd'.repeat(40);
+      if (gate === 'test preparation') options.beforePrompt = () => { remote.candidate = changed; };
+      if (gate === 'Red command') {
+        const issue = context.client.issue;
+        context.client.issue = async (...args) => {
+          const [run] = await store.list();
+          if (run?.phase === 'implement') remote.candidate = changed;
+          return issue(...args);
+        };
+      }
+      if (gate === 'Green turn') {
+        const save = store.save.bind(store);
+        t.mock.method(store, 'save', async run => {
+          await save(run);
+          if (run.workflow?.red) remote.candidate = changed;
+        });
+      }
+      const plan = await runner.start(context, card);
+      const stopped = await approvePhase(runner, context, plan);
+      assert.equal(stopped.workflow.state, 'phaseApproval');
+      assert.equal(stopped.workflow.preview, changed);
+      assert.match(stopped.log.at(-1), /候選已變更/);
+      assert.equal(events.includes('red:node verify.js'), gate === 'Green turn');
+      assert.ok(!events.includes('implement') && !events.includes('commit'));
+    });
+  }
+});
+
+test('keeps the approved preview across App Server startup before the first GitLab write', async t => {
+  const changed = 'd'.repeat(40);
+  const options = {
+    manual: true,
+    openAgent: remote => {
+      if (remote.planPrompts.length) remote.candidate = changed;
+    },
+  };
+  const { manager, context, events, remote } = await fixture(t, options);
+  const runner = manager();
+  const original = await runner.start(context, card);
+  let run = await approvePhase(runner, context, original);
+  assert.notEqual(original.workflow.preview, changed);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.preview, changed);
+  assert.equal(run.phase, 'enter');
+  assert.equal(remote.column, settings.ready);
+  assert.deepEqual(events, ['prepare']);
+  delete options.openAgent;
+  run = await approvePhase(runner, context, run);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.equal(remote.prompts.length, 1);
+});
+
+async function savedPhasePreview(store, id, tree) {
+  const run = await store.get(id);
+  assert.equal(run.status, 'waiting');
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.preview, tree);
+  assert.equal(run.workflow.phaseApproval, undefined);
+  return run;
+}
+
+test('waits for new phase approval when the candidate changes during the last Doing read', async t => {
+  const { manager, store, context, remote, events } = await fixture(t, { manual: true });
+  const runner = manager();
+  const planned = await runner.start(context, card);
+  const changed = '8'.repeat(40);
+  const read = context.client.readWriteState;
+  context.client.readWriteState = async (...args) => {
+    const position = await read(...args);
+    if (position.ready && (await store.get(planned.id)).pendingMove === 'progress') {
+      remote.candidate = changed;
+      context.client.readWriteState = read;
+    }
+    return position;
+  };
+
+  await approvePhase(runner, context, planned);
+  assert.deepEqual(events, ['prepare']);
+  assert.equal(remote.column, settings.ready);
+  const reopened = manager();
+  await reopened.recover();
+  const saved = await savedPhasePreview(store, planned.id, changed);
+  assert.equal(saved.phase, 'enter');
+  assert.equal(saved.pendingMove, undefined);
+  const waiting = await reopened.retry(context, saved.id);
+  assert.equal(waiting.workflow.state, 'phaseApproval');
+  assert.deepEqual(events, ['prepare']);
+
+  const resumed = await approvePhase(reopened, context, waiting, false);
+  assert.equal(resumed.workflow.state, 'phaseReview', resumed.log.join('\n'));
+  assert.equal(resumed.pendingMove, undefined);
+  assert.equal(remote.column, settings.progress);
+  assert.equal(events.filter(event => event === 'move:Doing').length, 1);
+  assert.equal(events.filter(event => event === 'create-note').length, 1);
+  assert.equal(remote.prompts.length, 1);
+});
+
+test('waits for new phase approval when the candidate changes during Workpad creation authorization', async t => {
+  const { manager, store, context, remote, events } = await fixture(t, { manual: true });
+  const runner = manager();
+  const planned = await runner.start(context, card);
+  const changed = '8'.repeat(40);
+  const loadChecks = context.loadChecks;
+  context.loadChecks = async (id, approval) => {
+    const checks = await loadChecks(id, approval);
+    if ((await store.get(id)).pendingCreate === 'workpad') {
+      remote.candidate = changed;
+      context.loadChecks = loadChecks;
+    }
+    return checks;
+  };
+
+  await approvePhase(runner, context, planned);
+  assert.deepEqual(events, ['prepare', 'move:Doing']);
+  assert.equal(remote.column, settings.progress);
+  assert.equal(remote.note, undefined);
+  const reopened = manager();
+  await reopened.recover();
+  const saved = await savedPhasePreview(store, planned.id, changed);
+  assert.equal(saved.phase, 'workpad');
+  assert.equal(saved.pendingCreate, undefined);
+  const waiting = await reopened.retry(context, saved.id);
+  assert.equal(waiting.workflow.state, 'phaseApproval');
+  assert.deepEqual(events, ['prepare', 'move:Doing']);
+
+  const resumed = await approvePhase(reopened, context, waiting, false);
+  assert.equal(resumed.workflow.state, 'phaseReview', resumed.log.join('\n'));
+  assert.equal(resumed.note, remote.note.id);
+  assert.equal(resumed.pendingCreate, undefined);
+  assert.equal(events.filter(event => event === 'move:Doing').length, 1);
+  assert.equal(events.filter(event => event === 'create-note').length, 1);
+  assert.equal(remote.prompts.length, 1);
+});
+
+test('waits for new phase approval when the candidate changes during Workpad resend confirmation', async t => {
+  for (const found of [false, true]) {
+    await t.test(found ? 'the previous Workpad appears on the second lookup' : 'the Workpad is still missing', async t => {
+      const { manager, store, context, remote, events } = await fixture(t, { manual: true });
+      const runner = manager();
+      const create = context.client.createWorkpad;
+      let posts = 0;
+      context.client.createWorkpad = async (...args) => {
+        if (++posts === 1) throw new Error('Workpad response lost');
+        return create(...args);
+      };
+      const pending = await approvePhase(runner, context, await runner.start(context, card));
+      assert.equal(pending.status, 'failed');
+      assert.equal(pending.pendingCreate, 'workpad');
+      assert.equal(posts, 1);
+      assert.equal(remote.note, undefined);
+
+      const changed = '8'.repeat(40);
+      const previousBody = workpadBody('Human Workpad content');
+      let confirmations = 0;
+      const changing = { ...context, confirmMissing: async kind => {
+        assert.equal(kind, 'workpad');
+        confirmations++;
+        remote.candidate = changed;
+        if (found) remote.note = { id: 51, author: settings.userId, body: previousBody };
+        return true;
+      } };
+      await manager().retry(changing, pending.id);
+      assert.equal(confirmations, 1);
+      assert.equal(posts, 1);
+      assert.deepEqual(events, ['prepare', 'move:Doing']);
+      assert.equal(remote.note?.body, found ? previousBody : undefined);
+
+      const reopened = manager();
+      await reopened.recover();
+      const saved = await savedPhasePreview(store, pending.id, changed);
+      assert.equal(saved.phase, 'workpad');
+      assert.equal(saved.pendingCreate, found ? undefined : 'workpad');
+      assert.equal(saved.note, found ? 51 : undefined);
+      const waiting = await reopened.retry(changing, saved.id);
+      assert.equal(waiting.workflow.state, 'phaseApproval');
+      assert.equal(confirmations, 1);
+      assert.equal(posts, 1);
+      assert.deepEqual(events, ['prepare', 'move:Doing']);
+
+      let resumed = await approvePhase(reopened, context, waiting, false);
+      if (!found) {
+        assert.match(resumed.log.at(-1), /結果尚未確認/);
+        assert.equal((await store.get(saved.id)).pendingCreate, 'workpad');
+        assert.equal(posts, 1);
+        assert.deepEqual(events, ['prepare', 'move:Doing']);
+        resumed = await reopened.retry({ ...context, confirmMissing: async kind => {
+          assert.equal(kind, 'workpad');
+          confirmations++;
+          return true;
+        } }, saved.id);
+      }
+      assert.equal(resumed.workflow.state, 'phaseReview', resumed.log.join('\n'));
+      assert.equal(resumed.pendingCreate, undefined);
+      assert.equal(resumed.note, 51);
+      assert.equal(confirmations, found ? 1 : 2);
+      assert.equal(posts, found ? 1 : 2);
+      assert.equal(events.filter(event => event === 'move:Doing').length, 1);
+      assert.equal(events.filter(event => event === 'create-note').length, found ? 0 : 1);
+      assert.equal(events.filter(event => event === 'update-note').length, found ? 1 : 0);
+      assert.match(remote.note.body, /處理中/);
+      if (found) assert.ok(remote.note.body.includes(previousBody));
+      assert.equal(remote.prompts.length, 1);
+    });
+  }
+});
+
+test('waits for new phase approval when the candidate changes during the first Workpad status read', async t => {
+  const { manager, store, context, remote, events } = await fixture(t, { manual: true });
+  const runner = manager();
+  const planned = await runner.start(context, card);
+  const previousBody = workpadBody('Human Workpad content');
+  remote.note = { id: 51, author: settings.userId, body: previousBody };
+  const changed = '8'.repeat(40);
+  const read = context.client.readWriteState;
+  context.client.readWriteState = async (...args) => {
+    const position = await read(...args);
+    if (position.note?.id === 51) {
+      remote.candidate = changed;
+      context.client.readWriteState = read;
+    }
+    return position;
+  };
+
+  await approvePhase(runner, context, planned);
+  assert.deepEqual(events, ['prepare', 'move:Doing']);
+  assert.equal(remote.note.body, previousBody);
+  const reopened = manager();
+  await reopened.recover();
+  const saved = await savedPhasePreview(store, planned.id, changed);
+  assert.equal(saved.phase, 'workpad');
+  assert.equal(saved.note, 51);
+  const waiting = await reopened.retry(context, saved.id);
+  assert.equal(waiting.workflow.state, 'phaseApproval');
+  assert.deepEqual(events, ['prepare', 'move:Doing']);
+
+  const resumed = await approvePhase(reopened, context, waiting, false);
+  assert.equal(resumed.workflow.state, 'phaseReview', resumed.log.join('\n'));
+  assert.equal(resumed.note, 51);
+  assert.equal(events.filter(event => event === 'move:Doing').length, 1);
+  assert.equal(events.filter(event => event === 'update-note').length, 1);
+  assert.equal(events.filter(event => event === 'create-note').length, 0);
+  assert.ok(remote.note.body.includes(previousBody));
+  assert.match(remote.note.body, /處理中/);
+  assert.equal(remote.prompts.length, 1);
+});
+
+test('resumes Red from a persisted test preparation checkpoint', async t => {
+  const prepared = 'e'.repeat(40);
+  const options = {
+    manual: true, manualTrees: true, plan: proposal(redPhase(true)),
+    paths: (_from, to) => to === prepared ? ['test/verify.js'] : ['test/verify.js', 'src/feature.js'],
+    implement: async (_signal, remote, prompt) => {
+      remote.candidate = prompt.includes('Prepare only the approved failing tests') ? prepared : tree;
+    },
+    red: async () => { throw new Error('fixture stopped before observing Red'); },
+  };
+  const { manager, context, events } = await fixture(t, options);
+  const runner = manager();
+  const plan = await runner.start(context, card);
+  let run = await approvePhase(runner, context, plan);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.workflow.phaseApproval.tree, prepared);
+  assert.equal(run.workflow.prepared, prepared);
+  assert.equal(run.workflow.red, undefined);
+  delete options.red;
+  run = await manager().retry(context, run.id);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.equal(run.workflow.red.tree, prepared);
+  assert.equal(events.filter(event => event === 'implement').length, 2);
+});
+
+test('stops before Red when a declared input cannot be reproduced from the candidate', async t => {
+  const { manager, context, events } = await fixture(t, {
+    manual: true, plan: proposal(redPhase(false)),
+    fingerprint: () => { throw new RedInputsError(); },
+  });
+  const runner = manager();
+  const plan = await runner.start(context, card);
+  const stopped = await approvePhase(runner, context, plan);
+  assert.equal(stopped.workflow.state, 'phaseApproval');
+  assert.ok(!events.includes('red:node verify.js') && !events.includes('implement'));
+  assert.match(stopped.log.at(-1), /Red 測試輸入/);
+});
+
+test('observes Green before refactoring and reruns the same numbered checks afterward', async t => {
+  const green = 'c'.repeat(40);
+  const stage = { ...redPhase(false), refactor: 'Simplify the fixture after Green',
+    checks: [['node', 'verify.js'], ['node', 'lint.js']] };
+  const { manager, context, events, remote } = await fixture(t, {
+    manual: true, manualTrees: true, plan: proposal(stage),
+    implement: async (_signal, remote, prompt) => {
+      remote.candidate = prompt.includes('Apply only the approved behavior-preserving refactor') ? tree : green;
+    },
+  });
+  const runner = manager();
+  const plan = await runner.start(context, card);
+  const run = await approvePhase(runner, context, plan);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.equal(run.workflow.green, green);
+  assert.equal(run.workflow.preview, tree);
+  assert.equal(remote.prompts.length, 2);
+  assert.match(remote.prompts[1], /observed Green/);
+  assert.deepEqual(events.filter(event => /^(red:|check:|implement)/.test(event)), [
+    'red:node verify.js', 'implement', 'check:node verify.js', 'check:node lint.js',
+    'implement', 'check:node verify.js', 'check:node lint.js', 'check:node --test',
+  ]);
+  const logs = run.workflow.events.filter(event => /(?:Green|重構後) 檢查/.test(event));
+  assert.deepEqual(logs.map(event => /階段 (\d+) · 命令 (\d+)/.exec(event)?.slice(1)), [
+    ['1', '1'], ['1', '2'], ['1', '1'], ['1', '2'],
+  ]);
+});
+
+test('requires fresh Green evidence after the candidate changes before refactoring resumes', async t => {
+  const { manager, context, store, remote, events } = await fixture(t, {
+    manual: true, plan: proposal({ ...phase('Green fixture', ['src/'], [['node', 'verify.js']]),
+      refactor: 'Simplify code after Green' }),
+  });
+  const runner = manager();
+  const save = store.save.bind(store);
+  let interrupted = false;
+  t.mock.method(store, 'save', async run => {
+    await save(run);
+    if (!interrupted && run.workflow?.green && run.workflow.state === 'runPhase') {
+      interrupted = true;
+      runner.cancel(run.id);
+    }
+  });
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  assert.equal(run.status, 'interrupted');
+  assert.equal(run.workflow.green, tree);
+  assert.equal(remote.prompts.length, 1);
+  remote.candidate = '8'.repeat(40);
+  run = await runner.retry(context, run.id);
+  assert.equal(run.workflow.state, 'phaseApproval');
+  assert.equal(run.workflow.green, undefined);
+  assert.equal(remote.prompts.length, 1);
+  assert.match(run.log.at(-1), /重構前的候選已變更/);
+  run = await approvePhase(runner, context, run, false);
+  assert.equal(run.workflow.state, 'phaseReview');
+  assert.equal(run.workflow.green, '8'.repeat(40));
+  assert.match(remote.prompts[1], /observed Green on 888/);
+  assert.equal(events.filter(event => event === 'check:node verify.js').length, 3);
+});
+
+test('records the current App Server session for a failed refactoring turn', async t => {
+  const session = 'thread-refactor-turn-failed';
+  const options = {
+    manual: true, plan: proposal({ ...phase('Green fixture', ['src/']), refactor: 'Simplify code after Green' }),
+    implement: async (_signal, _remote, prompt) => {
+      if (prompt.includes('Apply only the approved behavior-preserving refactor')) {
+        options.sessionId = session;
+        throw new Error('Refactor turn failed');
+      }
+    },
+  };
+  const { manager, context, events } = await fixture(t, options);
+  const runner = manager();
+  const plan = await runner.start(context, card);
+  const run = await approvePhase(runner, context, plan);
+  assert.equal(run.status, 'failed');
+  assert.ok(run.workflow.events.some(event => event.includes('session_id=' + session + ' Codex 階段回合未完成')));
+  assert.ok(!events.includes('commit') && !events.includes('push'));
+});
+
+test('requires new delivery consent after revalidating a committed but absent remote branch', async t => {
+  const options = { manual: true, beforePush: async () => { throw new Error('Interrupted before push'); } };
+  const { manager, context, events, remote } = await fixture(t, options);
+  const runner = manager();
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  run = await acceptPhase(runner, context, run);
+  run = await deliver(runner, context, run);
+  assert.equal(run.phase, 'push');
+  assert.equal(run.head, head);
+  assert.equal(remote.branch, undefined);
+  delete options.beforePush;
+  run = await manager().retry(context, run.id);
+  assert.equal(run.workflow.state, 'deliveryApproval');
+  assert.equal(remote.branch, undefined);
+  assert.equal(remote.commandCalls.length, 2);
+  run = await deliver(manager(), context, run);
+  assert.equal(run.status, 'complete');
+  assert.equal(remote.branch, head);
+  assert.equal(remote.commandCalls.length, 2);
+  assert.equal(events.filter(event => event === 'commit').length, 1);
+});
+
+test('recovers an unrecorded legacy commit and revalidates its SHA without a workflow', async t => {
+  const options = { manual: true };
+  const { manager, context, store, remote, events } = await fixture(t, options);
+  const runner = manager();
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  run = await acceptPhase(runner, context, run);
+  await store.save({ ...run, version: 2, workflow: undefined, revision: undefined, status: 'interrupted' });
+  options.recoveredCommit = head;
+  options.missingWorkflow = true;
+  run = await manager().retry({ ...context, workflowPath: '../invalid.md' }, run.id);
+  assert.equal(run.head, head);
+  assert.equal(run.workflow.state, 'deliveryApproval');
+  assert.equal(remote.branch, undefined);
+  run = await deliver(manager(), context, run);
+  assert.equal(run.status, 'complete');
+  assert.deepEqual(new Set(remote.committedChecks.map(item => item.candidate)), new Set([head]));
+  assert.ok(!events.includes('commit'));
+});
+
+test('keeps a legacy run readable when the configured workflow path is invalid', async t => {
+  const { manager, context, store } = await fixture(t, { manual: true });
+  const runner = manager();
+  let run = await runner.start(context, card);
+  await store.save({ ...run, version: 2, workflow: undefined, revision: undefined, status: 'interrupted' });
+  run = await runner.retry({ ...context, workflowPath: '../invalid.md' }, run.id);
+  assert.equal(run.version, 2);
+  assert.match(run.log.at(-1), /workflow_parse_error/);
+  assert.deepEqual((await store.list()).map(record => record.id), [run.id]);
+  run = await runner.retry(context, run.id);
+  assert.equal(run.version, 3);
+  assert.equal(run.workflow.state, 'phaseApproval');
+});
+
+test('reconciles a legacy Workpad response read-only before allowing a fresh baseline', async t => {
+  const options = { manual: true, lose: new Set(['create-note']) };
+  const { manager, context, remote, store, events } = await fixture(t, options);
+  const runner = manager();
+  let run = await runner.start(context, card);
+  run = await approvePhase(runner, context, run);
+  assert.equal(run.pendingCreate, 'workpad');
+  await store.save({ ...run, version: 2, workflow: undefined, revision: undefined, status: 'interrupted' });
+  options.missingWorkflow = true;
+  run = await runner.retry(context, run.id);
+  assert.equal(run.workflow.state, 'handoff');
+  const before = [...events];
+  run = await runner.act(context, run.id, run.revision, { kind: 'reconcileHandoff', confirmed: false });
+  assert.equal(run.note, remote.note.id);
+  assert.equal(run.pendingCreate, undefined);
+  assert.deepEqual(events, before);
+  await assert.rejects(runner.act(context, run.id, run.revision, { kind: 'restart' }), /待辦欄位/);
+  options.missingWorkflow = false;
+  remote.column = settings.ready;
+  const next = await runner.act(context, run.id, run.revision, { kind: 'restart' });
+  assert.equal(next.workflow.state, 'phaseApproval');
+  assert.equal((await store.get(run.id)).status, 'superseded');
+  assert.equal((await store.get(run.id)).note, remote.note.id);
+  assert.deepEqual(events, [...before, 'prepare']);
+});
+
+test('stops a retry before revalidation when its remote branch diverges and check settings change', async t => {
+  const { manager, context, remote, events } = await fixture(t, { lose: new Set(['create-mr']) });
+  const run = await manager().start(context, card);
+  assert.equal(run.phase, 'mr');
+  remote.branch = '9'.repeat(40);
+  remote.workspace = { revision: 'fixture-2', commands: [['node', 'new-check.js']] };
+  const before = [...events];
+  const stopped = await manager().retry(context, run.id);
+  assert.match(stopped.log.at(-1), /遠端功能分支的提交已變更/);
+  assert.deepEqual(events, before);
+  assert.equal(remote.commandCalls.length, 1);
+});
 
 test('hands off one manually selected Open issue after verification, retaining its Bug label', async t => {
   const { store, manager, context, remote, events } = await fixture(t, { backlog: true });
@@ -463,7 +1217,7 @@ test('changes to the staged tree during verification prevent publication', async
 test('stops before committing when the issue is closed during local verification', async t => {
   const { manager, context, events } = await fixture(t, { afterCheck: remote => { remote.state = 'closed'; } });
   const run = await manager().start(context, card);
-  assert.equal(run.phase, 'commit');
+  assert.equal(run.phase, 'verify');
   assert.equal(run.head, undefined);
   assert.ok(run.log.some(line => /已關閉/.test(line)));
   assert.ok(!events.includes('commit'));
@@ -600,7 +1354,7 @@ test('requires a nonempty approved checklist or an explicit Git-only selection',
   const missing = await manager().start(selection('commands'), card);
   assert.equal(missing.status, 'failed');
   assert.match(missing.log.at(-1), /至少一組本機驗證命令/);
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, ['prepare']);
   const completed = await manager().retry(selection('git-only'), missing.id);
   assert.equal(completed.status, 'complete');
   assert.equal(completed.approval.mode, 'git-only');
@@ -634,7 +1388,7 @@ test('reconfirms changed acceptance requirements before delivering the original 
   assert.equal(delivered.status, 'complete');
   assert.equal(remote.approvals[1].issue.description, remote.description);
   assert.ok(remote.committedChecks.every(check => check.candidate === head));
-  assert.equal(remote.committedChecks.length, 2);
+  assert.equal(remote.commandCalls.length, 2);
 });
 
 test('revalidates the recorded SHA before retrying a push that never arrived', async t => {
@@ -649,7 +1403,7 @@ test('revalidates the recorded SHA before retrying a push that never arrived', a
   assert.equal(remote.branch, head);
   assert.equal(remote.approvals.length, 1);
   assert.equal(remote.commandCalls.length, 2);
-  assert.deepEqual(remote.committedChecks.map(check => check.candidate), [head, head]);
+  assert.deepEqual(new Set(remote.committedChecks.map(check => check.candidate)), new Set([head]));
 });
 
 test('rechecks the SHA and Issue after Draft MR resend confirmation', async t => {
@@ -751,14 +1505,15 @@ test('revalidates a v1 commit and reconciles its existing Draft MR and Workpad',
   const { root, store, manager, context, remote, events } = await fixture(t, { lose: new Set(['create-mr']) });
   const run = await manager().start(context, card);
   assert.equal(run.phase, 'mr');
-  await store.save({ ...run, version: 1, approval: undefined, verifiedFor: undefined, checkout: undefined,
+  await store.save({ ...run, version: 1, workflow: undefined, revision: undefined, approval: undefined, verifiedFor: undefined, checkout: undefined,
     baseCheckout: undefined, checks: [privateArg], requiredChecks: [['node', privateArg]], log: [privateArg] });
   const delivered = await manager().retry(context, run.id);
-  assert.equal(delivered.version, 2);
+  assert.equal(delivered.version, 3);
   assert.equal(delivered.status, 'complete');
   assert.equal(delivered.note, 51);
   assert.equal(delivered.mr, 63);
-  assert.deepEqual(remote.committedChecks.map(check => check.candidate), [head, head]);
+  assert.deepEqual(new Set(remote.committedChecks.map(check => check.candidate)), new Set([head]));
+  assert.equal(remote.commandCalls.length, 2);
   assert.ok(remote.committedChecks.every(check => check.path === store.repo(run.id)));
   for (const event of ['create-note', 'create-mr', 'push', 'commit']) {
     assert.equal(events.filter(value => value === event).length, 1);
@@ -768,15 +1523,15 @@ test('revalidates a v1 commit and reconciles its existing Draft MR and Workpad',
 });
 
 test('invalidates a Git-only approval when workspace commands are added before a retry', async t => {
-  const options = { checkout: async () => { throw new Error('pause before checkout'); } };
+  const options = { openAgent: pauseBeforeImplementation };
   const { manager, context, remote, events } = await fixture(t, options);
   const gitOnly = async () => ({ mode: 'git-only', commands: [] });
   const run = await manager().start({ ...context, confirmChecks: gitOnly }, card);
-  assert.equal(run.phase, 'prepare');
+  assert.equal(run.phase, 'enter');
   assert.equal(run.approval.mode, 'git-only');
   assert.deepEqual(events, ['prepare']);
 
-  delete options.checkout;
+  delete options.openAgent;
   const required = [['npm.cmd', 'test']];
   remote.workspace = { revision: 'fixture-2', commands: required };
   const rejected = await manager().retry({ ...context, confirmChecks: gitOnly }, run.id);
@@ -796,13 +1551,13 @@ test('keeps Issue additions when a removed workspace command is replaced', async
   const removed = ['old-tool.exe', 'verify'];
   const addition = ['node', 'issue-check.js'];
   const replacement = ['new-tool.exe', 'verify'];
-  const options = { commands: [removed, addition], checkout: async () => { throw new Error('pause before checkout'); } };
+  const options = { commands: [removed, addition], openAgent: pauseBeforeImplementation };
   const { manager, context, remote } = await fixture(t, options);
   remote.workspace.commands = [removed];
   const run = await manager().start(context, card);
-  assert.equal(run.phase, 'prepare');
+  assert.equal(run.phase, 'enter');
   remote.workspace = { revision: 'fixture-2', commands: [replacement] };
-  delete options.checkout;
+  delete options.openAgent;
   const delivered = await manager().retry({
     ...context, confirmChecks: async (_issue, required, extra) => {
       assert.deepEqual(required, [replacement]);
@@ -818,14 +1573,15 @@ test('reconfirms a legacy v2 approval without a workspace revision before verify
   const { store, manager, context, remote } = await fixture(t, { lose: new Set(['create-mr']) });
   const run = await manager().start(context, card);
   delete run.approval.workspaceRevision;
-  await store.save(run);
+  await store.save({ ...run, version: 2, workflow: undefined, revision: undefined });
   const delivered = await manager().retry(context, run.id);
   assert.equal(delivered.status, 'complete');
   assert.equal(delivered.mr, remote.mr.iid);
   assert.equal(delivered.head, run.head);
   assert.equal(delivered.approval.workspaceRevision, remote.workspace.revision);
   assert.equal(remote.approvals.length, 2);
-  assert.deepEqual(remote.committedChecks.map(check => check.candidate), [head, head]);
+  assert.deepEqual(new Set(remote.committedChecks.map(check => check.candidate)), new Set([head]));
+  assert.equal(remote.commandCalls.length, 2);
 });
 
 test('stops a verification retry before touching the candidate when the Issue left Doing', async t => {

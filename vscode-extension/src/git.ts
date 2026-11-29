@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { copyFile, lstat, mkdir, readdir, realpath, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { gitTlsOptions, runRemoteGit } from './gitTransport';
 
@@ -25,6 +27,13 @@ function isMissing(error: unknown): boolean {
 
 export class CandidateChangedError extends Error {
   constructor() { super('驗證後內容已變更，請使用重試重新驗證。'); }
+}
+
+export class RedInputsError extends Error {
+  constructor() {
+    super('Red 測試輸入須為 Git 快照中可讀取的一般檔案。請在計畫指定實際測試、測試資料和設定檔。');
+    this.name = 'RedInputsError';
+  }
 }
 
 export class GitRepository {
@@ -92,15 +101,114 @@ export class GitRepository {
 
   /** Stage the exact candidate, including new files, and return the Git tree that was checked. */
   async stage(base: string, branch: string, signal: AbortSignal): Promise<string> {
+    await this.assertCandidate(base, branch, signal);
+    const tree = await this.indexTree(signal);
+    await this.git(['diff', '--check', sha(base), tree, '--'], signal, '待提交變更未通過 git diff --check。');
+    if (tree === await this.baseTree(base, signal)) throw new Error('Codex 回合沒有產生可提交的變更。');
+    return tree;
+  }
+
+  async snapshot(base: string, branch: string, signal: AbortSignal): Promise<string> {
+    await this.assertCandidate(base, branch, signal);
+    const source = join(this.path, '.git', 'index');
+    const index = join(this.path, '.git', 'symphony-snapshot-' + randomUUID());
+    const environment = { GIT_INDEX_FILE: index };
+    try {
+      const metadata = await lstat(source).catch(error => {
+        if (!isMissing(error)) throw error;
+        return undefined;
+      });
+      if (metadata && (!metadata.isFile() || metadata.isSymbolicLink())) throw new Error('隔離 Repo 的 Git index 格式無效。');
+      if (metadata) await copyFile(source, index);
+      else await this.git(['read-tree', sha(base)], signal, undefined, environment);
+      return await this.indexTree(signal, environment);
+    } finally {
+      await Promise.all([unlink(index).catch(() => undefined), unlink(index + '.lock').catch(() => undefined)]);
+    }
+  }
+
+  private async assertCandidate(base: string, branch: string, signal: AbortSignal): Promise<void> {
     await this.assertRepository();
     await this.verifyBranch(branch, signal);
     if ((await this.head(signal)) !== sha(base)) throw new Error('隔離分支的提交已變更，請確認本機 Git 內容。');
-    await this.git(['add', '--all', '--', '.'], signal);
-    await this.git(['diff', '--cached', '--check', base, '--'], signal, '待提交變更未通過 git diff --cached --check。');
-    const tree = sha(await this.git(['write-tree'], signal));
-    const baseline = await this.git(['rev-parse', base + '^{tree}'], signal);
-    if (tree === baseline) throw new Error('Codex 回合沒有產生可提交的變更。');
-    return tree;
+  }
+
+  private async indexTree(signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<string> {
+    await this.git(['add', '--all', '--', '.'], signal, undefined, environment);
+    return sha(await this.git(['write-tree'], signal, undefined, environment));
+  }
+
+  async baseTree(base: string, signal: AbortSignal): Promise<string> {
+    await this.assertRepository();
+    return sha(await this.git(['rev-parse', sha(base) + '^{tree}'], signal));
+  }
+
+  async readWorkflow(base: string, path: string, signal: AbortSignal): Promise<string | undefined> {
+    await this.assertRepository();
+    const entry = await this.git(['--literal-pathspecs', 'ls-tree', '-z', sha(base), '--', path], signal);
+    const match = /^100(?:644|755) blob ([\da-f]{40}|[\da-f]{64})\t([^\0]+)\0$/.exec(entry);
+    if (!match || match[2] !== path) return undefined;
+    const size = Number(await this.git(['cat-file', '-s', match[1]], signal));
+    if (!Number.isSafeInteger(size) || size > 128 * 1024) throw new Error('工作流程檔案超過大小限制。');
+    return this.git(['cat-file', 'blob', match[1]], signal);
+  }
+
+  async keepTree(tree: string, signal: AbortSignal): Promise<void> {
+    await this.assertRepository();
+    await this.git(['update-ref', '--no-deref', 'refs/symphony/trees/' + sha(tree), tree], signal);
+  }
+
+  async hasTree(tree: string, signal: AbortSignal): Promise<boolean> {
+    await this.assertRepository();
+    return (await this.tryRef('refs/symphony/trees/' + sha(tree) + '^{tree}', signal)) === tree;
+  }
+
+  async changedPaths(from: string, to: string, signal: AbortSignal): Promise<string[]> {
+    await this.assertRepository();
+    const data = await this.git(['diff', '--name-only', '--no-renames', '-z', sha(from), sha(to), '--'], signal);
+    return data.split('\0').filter(Boolean);
+  }
+
+  async testFingerprint(tree: string, paths: string[], signal: AbortSignal): Promise<string> {
+    await this.assertRepository();
+    const [entries, ignored] = await Promise.all([
+      this.git(['--literal-pathspecs', 'ls-tree', '-r', '-z', sha(tree), '--', ...paths], signal),
+      this.git(['--literal-pathspecs', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...paths], signal),
+    ]);
+    if (ignored || !entries) throw new RedInputsError();
+    const files = entries.split('\0').filter(Boolean).map(entry => {
+      const file = /^100(?:644|755) blob (?:[\da-f]{40}|[\da-f]{64})\t([^\0]+)$/.exec(entry)?.[1];
+      if (!file) throw new RedInputsError();
+      return file;
+    });
+    if (!paths.every(path => files.some(file => path.endsWith('/') ? file.startsWith(path) : file === path))) {
+      throw new RedInputsError();
+    }
+    const fingerprint = createHash('sha256').update(entries);
+    for (const file of files) {
+      const absolute = join(this.path, file);
+      const child = relative(this.path, absolute);
+      if (!child || child === '..' || child.startsWith('..' + sep) || isAbsolute(child)) throw new RedInputsError();
+      try {
+        const metadata = await lstat(absolute);
+        if (!metadata.isFile() || metadata.isSymbolicLink() || relative(absolute, await realpath(absolute))) {
+          throw new RedInputsError();
+        }
+        // A Git blob may normalize line endings. The sandboxed command reads the checkout bytes.
+        const workingFile = createHash('sha256');
+        for await (const chunk of createReadStream(absolute, { signal })) workingFile.update(chunk);
+        fingerprint.update(workingFile.digest());
+      } catch {
+        signal.throwIfAborted();
+        throw new RedInputsError();
+      }
+    }
+    return fingerprint.digest('hex');
+  }
+
+  async treeDiff(from: string, to: string, signal: AbortSignal): Promise<string> {
+    await this.assertRepository();
+    return this.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', sha(from), sha(to), '--'], signal);
   }
 
   async recoverCommit(base: string, branch: string, tree: string, runId: string, signal: AbortSignal): Promise<string | undefined> {
@@ -176,6 +284,10 @@ export class GitRepository {
     if (commonDir) throw new Error('此隔離 Repo 的 Git 中繼資料已變更。');
   }
 
+  private async assertPath(): Promise<void> {
+    if (relative(this.path, await realpath(this.path))) throw new Error('隔離 Repo 的實際路徑已變更。');
+  }
+
   private async verifyBranch(branch: string, signal: AbortSignal): Promise<void> {
     if ((await this.git(['symbolic-ref', 'HEAD'], signal)) !== 'refs/heads/' + branch) {
       throw new Error('目前分支與此任務的隔離分支不符。');
@@ -222,7 +334,8 @@ export class GitRepository {
     };
   }
 
-  private exec(args: string[], signal: AbortSignal, env: NodeJS.ProcessEnv, timeout = localTimeout) {
+  private async exec(args: string[], signal: AbortSignal, env: NodeJS.ProcessEnv, timeout = localTimeout) {
+    await this.assertPath();
     return execGit(this.executable, args, {
       cwd: this.path, env, signal, windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024,
     });
@@ -245,6 +358,7 @@ export class GitRepository {
 
   private async remote(url: string, token: string, operation: 'fetch' | 'push', args: string[], signal: AbortSignal,
     beforeWrite?: () => Promise<void>) {
+    await this.assertPath();
     const tls = await gitTlsOptions(this.executable, this.path, url, cleanEnvironment(), signal);
     const auth = 'Authorization: Basic ' + Buffer.from('oauth2:' + token, 'utf8').toString('base64');
     const options = [...tls, ['http.' + url + '.extraHeader', auth]];
@@ -255,6 +369,7 @@ export class GitRepository {
       authEnv['GIT_CONFIG_VALUE_' + index] = value;
     });
     await beforeWrite?.();
+    await this.assertPath();
     signal.throwIfAborted();
     await runRemoteGit(this.executable, [
       ...this.gitOptions(), '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'credential.helper=',

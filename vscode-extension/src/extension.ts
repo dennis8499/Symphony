@@ -8,13 +8,16 @@ import {
   GitLabClient, issueUrl, mrUrl, normalizeBaseUrl, selectColumns,
   type BoardList, type BoardSettings, type Issue, type IssueCard,
 } from './gitlab';
-import { RunManager, safeError, type CheckSelection, type RunContext, type WorkspaceChecks } from './runner';
+import { canRestart, needsBoardApproval, RunManager, safeError, type CheckSelection, type RunAction, type RunContext,
+  type WorkspaceChecks } from './runner';
 import { RunStore, type Run } from './runStore';
+import { phaseChecks, type PlanSnapshot } from './workflow';
 
 const prefix = 'symphonyGitLabBoard.';
 const connectionKey = 'gitlab-board';
 const codexKey = 'codex-executable';
 const checksKey = 'verification-commands';
+const previewScheme = 'symphony-run';
 
 type Connection = BoardSettings & { secretKey: string };
 type ListItem = { kind: 'list'; list: BoardList; revision: number };
@@ -24,8 +27,26 @@ type BoardItem = ListItem | CardItem | MoreItem | { kind: 'message'; text: strin
 type LoadedCards = { items: IssueCard[]; next?: string; seen: Set<string> };
 
 const statuses: Record<Run['status'], string> = {
-  active: '執行中', complete: '待人工審查', failed: '失敗', interrupted: '中斷',
+  active: '執行中', complete: '待人工審查', failed: '失敗', interrupted: '中斷', waiting: '等待操作', superseded: '已有新執行',
 };
+
+function runStatus(run: Run): string {
+  if (run.status !== 'waiting') return statuses[run.status];
+  switch (run.workflow?.state) {
+    case 'phaseApproval': return '待核准階段 ' + (run.workflow.phaseIndex + 1);
+    case 'phaseReview': return '待審查階段 ' + (run.workflow.phaseIndex + 1);
+    case 'deliveryApproval': return '待核准交付';
+    case 'handoff': return '待人工接手';
+    default: return statuses.waiting;
+  }
+}
+
+function fixedPreview(run: Run): string | undefined {
+  const flow = run.workflow;
+  if (flow?.state === 'phaseApproval' || flow?.state === 'phaseReview' || flow?.state === 'deliveryApproval') {
+    return flow.preview;
+  }
+}
 
 class IssueTree implements vscode.TreeDataProvider<BoardItem> {
   private readonly changed = new vscode.EventEmitter<BoardItem | undefined>();
@@ -153,16 +174,18 @@ class RunTree implements vscode.TreeDataProvider<Run> {
   getTreeItem(run: Run): vscode.TreeItem {
     const item = new vscode.TreeItem('#' + run.iid + ' ' + run.title);
     item.id = run.id;
-    item.description = statuses[run.status];
-    item.tooltip = run.log.at(-1) ?? statuses[run.status];
+    item.description = runStatus(run);
+    item.tooltip = run.log.at(-1) ?? runStatus(run);
     item.iconPath = new vscode.ThemeIcon(run.status === 'complete' ? 'git-pull-request'
-      : run.status === 'failed' ? 'error' : run.status === 'interrupted' ? 'debug-pause' : 'sync~spin');
+      : run.status === 'failed' ? 'error' : run.status === 'active' ? 'sync~spin' : 'debug-pause');
     item.contextValue = [
       'symphonyRun',
       this.manager?.isCancellable(run) ? 'cancellable' : '',
       run.status === 'failed' || run.status === 'interrupted' ? 'retryable' : '',
       run.mr || run.unverifiedMr ? 'hasMr' : '',
       run.base && run.phase !== 'prepare' ? 'hasRepo' : '',
+      run.workflow ? 'hasWorkflow' : '',
+      run.workflow && ['waiting', 'failed', 'interrupted'].includes(run.status) ? 'workflowAction' : '',
     ].join(' ');
     item.command = { command: prefix + 'openLog', title: '開啟執行紀錄', arguments: [run] };
     return item;
@@ -174,6 +197,7 @@ class BoardExtension {
   private readonly board: IssueTree;
   private readonly runs: RunTree;
   private readonly manager?: RunManager;
+  private readonly previews = new Map<string, string>();
   private configuring = false;
   private selectingCodex?: Promise<string | undefined>;
 
@@ -188,6 +212,11 @@ class BoardExtension {
     const issueView = vscode.window.createTreeView(prefix + 'issues', { treeDataProvider: this.board });
     const runView = vscode.window.createTreeView(prefix + 'runs', { treeDataProvider: this.runs });
     context.subscriptions.push(this.board, this.runs, this.output, issueView, runView);
+    context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(previewScheme, {
+      provideTextDocumentContent: uri => this.previews.get(uri.toString()) ?? '',
+    }), vscode.workspace.onDidCloseTextDocument(document => {
+      if (document.uri.scheme === previewScheme) this.previews.delete(document.uri.toString());
+    }));
     this.command('configure', () => this.configure());
     this.command('configureCodex', () => this.configureCodex());
     this.command('configureChecks', () => this.configureChecks());
@@ -195,8 +224,14 @@ class BoardExtension {
     this.command('run', (node?: CardItem) => this.start(node));
     this.command('cancel', (run?: Run) => { if (run?.id) this.manager?.cancel(run.id); });
     this.command('retry', (run?: Run) => this.retry(run));
+    this.command('advanceWorkflow', (run?: Run) => this.advanceWorkflow(run));
     this.command('more', (node?: MoreItem) => { if (node?.kind === 'more') return this.board.more(node); });
-    this.command('openIssue', (node?: CardItem) => {
+    this.command('openIssue', async (node?: CardItem | Run) => {
+      if (node && 'branch' in node) {
+        const run = await this.readRun(node);
+        if (run) await vscode.env.openExternal(vscode.Uri.parse(issueUrl(run.settings, run.iid)));
+        return;
+      }
       const connection = this.connection();
       if (connection && node?.kind === 'issue' && this.board.isCurrent(node)) {
         return vscode.env.openExternal(vscode.Uri.parse(issueUrl(connection, node.issue.iid)));
@@ -210,21 +245,29 @@ class BoardExtension {
     this.command('openRepo', async (node?: Run) => {
       const run = await this.readRun(node);
       if (run?.base && run.phase !== 'prepare') {
-        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(this.manager!.store.repo(run.id, run.checkout)), true);
+        const path = await this.manager!.store.checkedRepo(run.id, run.checkout);
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(path), true);
       }
     });
     this.command('openLog', async (node?: Run) => {
       const run = await this.readRun(node);
       if (run) {
-        const content = run.log.join('\n') + (run.summary ? '\n\n本機實作摘要\n\n' + run.summary : '');
-        await this.showText(content, 'plaintext');
+        await this.openRunRecord(run);
       }
     });
     this.command('openDiff', async (node?: Run) => {
       const run = await this.readRun(node);
       if (!run?.base || run.phase === 'prepare') return;
-      const repo = new GitRepository(this.manager!.store.repo(run.id, run.checkout), await requireSupportedGit());
-      await this.showText(await repo.diff(run.base, run.head, AbortSignal.timeout(30_000)), 'diff');
+      const path = await this.manager!.store.checkedRepo(run.id, run.checkout);
+      const repo = new GitRepository(path, await requireSupportedGit());
+      const signal = AbortSignal.timeout(30_000);
+      const flow = run.workflow;
+      const snapshot = fixedPreview(run);
+      const base = flow?.state === 'phaseApproval' || flow?.state === 'phaseReview' ? flow.baseline : undefined;
+      const current = snapshot ?? (run.head ? undefined : await repo.snapshot(run.base, run.branch, signal));
+      const diff = current ? await repo.treeDiff(base ?? await repo.baseTree(run.base, signal), current, signal)
+        : await repo.diff(run.base, run.head, signal);
+      await this.showText(diff, '變更 #' + run.iid + '.diff');
     });
   }
 
@@ -465,23 +508,125 @@ class BoardExtension {
       settings: connection, ...await this.session(settings),
       codex: async () => this.context.globalState.get<string>(codexKey) ?? await this.configureCodex(),
       workspaceChecks: () => this.workspaceChecks(),
-      loadChecks: async (id, approvalId) => {
-        const raw = await this.context.secrets.get('verification-run/' + id);
-        if (raw === undefined) return;
-        try {
-          const entry = JSON.parse(raw) as { approvalId: string; commands: unknown; extra?: unknown };
-          if (entry.approvalId === approvalId) {
-            return { commands: parseChecks(entry.commands), extra: parseChecks(entry.extra ?? []) };
-          }
-        } catch {
-          // A missing or unreadable snapshot requires a fresh selection.
-        }
-      },
+      loadChecks: (id, approvalId) => this.loadChecks(id, approvalId),
       saveChecks: async (id, approvalId, checks) => {
-        await this.context.secrets.store('verification-run/' + id, JSON.stringify({ approvalId, ...checks }));
+        await this.context.secrets.store('verification-run/' + id + '/' + approvalId, JSON.stringify({ approvalId, ...checks }));
       },
       confirmChecks: (issue, required, extra, signal) => this.confirmChecks(connection, issue, required, extra, signal),
+      confirmMissing: async kind => {
+        const label = kind === 'workpad' ? 'Workpad 留言' : 'Draft MR';
+        const repeat = '確認後重新送出';
+        const response = await vscode.window.showWarningMessage('GitLab 尚未找到前次請求的' + label + '。請先確認遠端未建立。',
+          { modal: true }, repeat);
+        return response === repeat;
+      },
+      workflowPath: vscode.workspace.getConfiguration('symphonyGitLabBoard').get<string>('workflowPath', 'WORKFLOW.md'),
+      loadPlan: (id, planId) => this.loadPlan(id, planId),
+      savePlan: async (id, planId, plan) => {
+        await this.context.secrets.store('workflow-plan/' + id + '/' + planId, JSON.stringify(plan));
+      },
     };
+  }
+
+  private async loadChecks(id: string, approvalId: string) {
+    const key = 'verification-run/' + id;
+    const raw = await this.context.secrets.get(key + '/' + approvalId) ?? await this.context.secrets.get(key);
+    if (raw === undefined) return;
+    try {
+      const entry = JSON.parse(raw) as { approvalId: string; commands: unknown; extra?: unknown };
+      if (entry.approvalId === approvalId) return { commands: parseChecks(entry.commands), extra: parseChecks(entry.extra ?? []) };
+    } catch {
+      // Reapproval can recover a missing or unreadable verification snapshot.
+    }
+  }
+
+  private async loadPlan(id: string, planId: string): Promise<PlanSnapshot | undefined> {
+    const raw = await this.context.secrets.get('workflow-plan/' + id + '/' + planId);
+    if (raw === undefined) return;
+    try {
+      const plan = JSON.parse(raw) as PlanSnapshot;
+      if (Array.isArray(plan.phases) && plan.phases.length && plan.issue) return plan;
+    } catch {
+      // The run can be replanned without recovering an unreadable proposal.
+    }
+  }
+
+  private async advanceWorkflow(node?: Run): Promise<void> {
+    const manager = this.requireLocal();
+    const run = await this.readRun(node);
+    if (!run?.workflow || !run.revision || run.status === 'complete' || run.status === 'superseded') return;
+    if (this.configuring || manager.busy) throw new Error('請等目前的工作區操作完成。');
+    const choices: (vscode.QuickPickItem & { action: RunAction })[] = [];
+    const state = run.workflow.state;
+    if (state === 'phaseApproval') {
+      choices.push({ label: '核准並執行此階段', action: { kind: 'approvePhase', board: false } });
+    } else if (state === 'phaseReview') {
+      choices.push({ label: '接受此階段', action: { kind: 'acceptPhase' } },
+        { label: '退回此階段修正', action: { kind: 'rejectPhase' } });
+    } else if (state === 'deliveryApproval') {
+      choices.push({ label: '核准交付', detail: '提交、推送、更新 Draft MR 與 Workpad，並移到待審。',
+        action: { kind: 'approveDelivery' } });
+    }
+    if (!run.head && state !== 'handoff') {
+      choices.push({ label: '依固定基準重新規劃', action: { kind: 'replan' } });
+    }
+    if (state === 'handoff' && (run.pendingMove || run.pendingCreate)) {
+      choices.push({ label: '查詢前次 GitLab 寫入', action: { kind: 'reconcileHandoff', confirmed: false } },
+        { label: '已在 GitLab 確認前次寫入', action: { kind: 'reconcileHandoff', confirmed: true } });
+    }
+    if (canRestart(run)) choices.push({ label: '從最新基準另開執行', action: { kind: 'restart' } });
+    if (!choices.length) {
+      void vscode.window.showInformationMessage('可開啟隔離 Repo、Draft MR 或 Issue 查看目前狀態。');
+      return;
+    }
+    await this.openRunRecord(run);
+    const choice = await vscode.window.showQuickPick(choices, { title: '#' + run.iid + ' ' + runStatus(run), ignoreFocusOut: true });
+    if (!choice) return;
+    if (choice.action.kind === 'approvePhase' && needsBoardApproval(run)) {
+      const allow = '同意寫入 GitLab';
+      const response = await vscode.window.showWarningMessage(
+        '允許將 #' + run.iid + ' 移到處理中，並建立或更新此執行的 Workpad 狀態？', { modal: true }, allow);
+      if (response !== allow) return;
+      choice.action.board = true;
+    }
+    await manager.act(await this.executionContext(), run.id, run.revision, choice.action);
+  }
+
+  private async openRunRecord(run: Run): Promise<void> {
+    const flow = run.workflow;
+    const lines = ['# #' + run.iid + ' ' + run.title, runStatus(run), 'Issue ' + issueUrl(run.settings, run.iid)];
+    if (run.note) lines.push('Workpad ' + issueUrl(run.settings, run.iid) + '#note_' + run.note);
+    if (flow) {
+      lines.push('工作流程 ' + flow.path + ' · 基準 ' + (run.base ?? '準備中'));
+      const snapshot = fixedPreview(run);
+      if (snapshot) lines.push('固定 Git tree ' + snapshot + '。用「開啟變更」查看差異。');
+      for (const version of [...flow.plans].reverse()) {
+        const plan = await this.loadPlan(run.id, version.id);
+        lines.push('', '## 計畫 ' + version.id, plan?.summary ?? '計畫快照無法讀取。');
+        for (const [index, phase] of (plan?.phases ?? []).entries()) {
+          lines.push('', '### ' + (index + 1) + '. ' + phase.title, phase.objective,
+            '路徑 ' + phase.paths.join(', '), ...phase.acceptance.map(item => '- ' + item));
+          lines.push(phase.red
+            ? 'Red ' + JSON.stringify(phase.red.command) + ' · 退出碼 ' + phase.red.exitCode + ' · ' + phase.red.marker
+            : 'Red 理由 ' + phase.redReason);
+          if (phase.red) lines.push('測試輸入 ' + phase.red.inputs.join(', '));
+          if (phase.refactor) lines.push('重構 ' + phase.refactor);
+          for (const [check, argv] of phaseChecks(phase).entries()) {
+            lines.push('Green／重構後命令 ' + (check + 1) + ' ' + JSON.stringify(argv));
+          }
+        }
+      }
+      const approvals = new Set(flow.events.flatMap(event => /整體驗證 · ([a-f0-9-]+) ·/.exec(event)?.[1] ?? []));
+      if (run.approval) approvals.add(run.approval.id);
+      for (const id of approvals) {
+        const selected = await this.loadChecks(run.id, id);
+        lines.push('', '## 整體驗證命令 ' + id, selected ? JSON.stringify(selected.commands) : '命令快照無法讀取。');
+      }
+      lines.push('', '## 階段證據與審查', ...flow.events);
+    }
+    if (run.summary) lines.push('', '## 本機實作摘要', run.summary);
+    lines.push('', '## 進度', ...run.log);
+    await this.showText(lines.join('\n'), '執行紀錄 #' + run.iid + '.md');
   }
 
   private async start(node?: CardItem): Promise<void> {
@@ -502,15 +647,7 @@ class BoardExtension {
     if (this.configuring) throw new Error('請完成 GitLab 看板設定後再重試。');
     const run = await this.readRun(node);
     if (!run || run.status === 'complete') return;
-    const context = await this.executionContext();
-    context.confirmMissing = async kind => {
-      const label = kind === 'workpad' ? 'Workpad 留言' : 'Draft MR';
-      const repeat = '確認後重新送出';
-      const response = await vscode.window.showWarningMessage('GitLab 尚未找到前次請求的' + label + '。請先確認遠端未建立。',
-        { modal: true }, repeat);
-      return response === repeat;
-    };
-    await manager.retry(context, run.id);
+    await manager.retry(await this.executionContext(), run.id);
   }
 
   private async readRun(node?: Run): Promise<Run | undefined> {
@@ -518,9 +655,16 @@ class BoardExtension {
     return this.requireLocal().store.get(node.id);
   }
 
-  private async showText(content: string, language: string): Promise<void> {
-    const document = await vscode.workspace.openTextDocument({ content, language });
-    await vscode.window.showTextDocument(document, { preview: true });
+  private async showText(content: string, title: string): Promise<void> {
+    const uri = vscode.Uri.from({ scheme: previewScheme, path: '/' + title, query: randomUUID() });
+    this.previews.set(uri.toString(), content);
+    try {
+      const document = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(document, { preview: true });
+    } catch (error) {
+      this.previews.delete(uri.toString());
+      throw error;
+    }
   }
 }
 

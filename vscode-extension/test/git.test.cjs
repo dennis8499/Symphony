@@ -1,11 +1,13 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { realpath, mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const { realpath, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require('node:fs/promises');
+const { randomUUID } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const test = require('node:test');
 const { GitRepository } = require('../out/git');
 const transport = require('../out/gitTransport');
+const { RunStore } = require('../out/runStore');
 
 const executable = process.platform === 'win32' ? 'git.exe' : 'git';
 const url = 'https://gitlab.example.test/group/project.git';
@@ -90,7 +92,7 @@ test('rejects empty, whitespace-invalid, and changed-after-validation trees', as
   const { isolated, repo, base } = await repos(t);
   await assert.rejects(repo.stage(base, branch, signal), /沒有產生可提交/);
   await writeFile(join(isolated, 'new.txt'), 'trailing spaces  \n');
-  await assert.rejects(repo.stage(base, branch, signal), /diff --cached --check/);
+  await assert.rejects(repo.stage(base, branch, signal), /diff --check/);
   await writeFile(join(isolated, 'new.txt'), 'candidate\n');
   const tree = await repo.stage(base, branch, signal);
   await writeFile(join(isolated, 'new.txt'), 'changed\n');
@@ -120,6 +122,81 @@ test('publishes the verified tree after a late index update', async t => {
   await repo.push(url, branch, head, 'synthetic-pat', signal);
   assert.equal(git(origin, 'rev-parse', 'refs/heads/' + branch), head);
   assert.equal(git(origin, 'show', head + ':new.txt'), 'verified');
+});
+
+test('reads workflow blobs from the pinned tree and retains unchanged and changed stage snapshots', async t => {
+  const { origin, isolated, base, repo } = await repos(t);
+  const unchanged = await repo.snapshot(base, branch, signal);
+  assert.equal(unchanged, await repo.baseTree(base, signal));
+  const originalInput = await repo.testFingerprint(unchanged, ['sample.txt'], signal);
+  assert.equal(await repo.readWorkflow(base, 'sample.txt', signal), 'base');
+  assert.equal(await repo.readWorkflow(base, 'missing.md', signal), undefined);
+  await repo.keepTree(unchanged, signal);
+  await writeFile(join(isolated, 'sample.txt'), 'user-staged content\n');
+  git(isolated, 'add', '--', 'sample.txt');
+  await writeFile(join(isolated, 'sample.txt'), 'unapproved checkout edit\n');
+  await mkdir(join(isolated, 'tests'));
+  await writeFile(join(isolated, 'tests', 'example.js'), 'approved test\n');
+  const staged = await repo.snapshot(base, branch, signal);
+  await repo.keepTree(staged, signal);
+  assert.equal(git(isolated, 'show', ':sample.txt'), 'user-staged content');
+  assert.equal(await repo.readWorkflow(base, 'sample.txt', signal), 'base');
+  assert.equal(await repo.hasTree(unchanged, signal), true);
+  assert.equal(await repo.hasTree(staged, signal), true);
+  assert.deepEqual(await repo.changedPaths(unchanged, staged, signal), ['sample.txt', 'tests/example.js']);
+  assert.notEqual(originalInput, await repo.testFingerprint(staged, ['sample.txt'], signal));
+  assert.match(await repo.treeDiff(unchanged, staged, signal), /\+approved test/);
+  assert.equal(git(origin, 'rev-parse', 'HEAD'), base);
+});
+
+test('rejects missing and ignored Red inputs even when the candidate Git tree is unchanged', async t => {
+  const { isolated, repo, base } = await repos(t);
+  await mkdir(join(isolated, '.git', 'info'), { recursive: true });
+  await writeFile(join(isolated, '.git', 'info', 'exclude'), 'ignored-test.txt\ntests/cache.txt\n');
+  const original = await repo.snapshot(base, branch, signal);
+  const ignored = join(isolated, 'ignored-test.txt');
+  await writeFile(ignored, 'initial test input\n');
+  await assert.rejects(repo.testFingerprint(original, ['sample.txt', 'ignored-test.txt'], signal),
+    { name: 'RedInputsError' });
+  await writeFile(ignored, 'changed test input\n');
+  assert.equal(await repo.snapshot(base, branch, signal), original);
+  await assert.rejects(repo.testFingerprint(original, ['sample.txt', 'ignored-test.txt'], signal),
+    { name: 'RedInputsError' });
+  await assert.rejects(repo.testFingerprint(original, ['sample.txt', 'missing.test'], signal), { name: 'RedInputsError' });
+  await mkdir(join(isolated, 'tests'));
+  await writeFile(join(isolated, 'tests', 'case.js'), 'candidate test\n');
+  const testTree = await repo.snapshot(base, branch, signal);
+  assert.match(await repo.testFingerprint(testTree, ['tests/'], signal), /^[a-f0-9]{64}$/);
+  await writeFile(join(isolated, 'tests', 'cache.txt'), 'ignored input in approved directory\n');
+  assert.equal(await repo.snapshot(base, branch, signal), testTree);
+  await assert.rejects(repo.testFingerprint(testTree, ['tests/'], signal), { name: 'RedInputsError' });
+});
+
+test('detects changed Red input bytes even when Git normalizes them to the same tree', async t => {
+  const { isolated, repo, base } = await repos(t);
+  git(isolated, 'config', 'core.autocrlf', 'true');
+  const file = join(isolated, 'sample.txt');
+  await writeFile(file, 'base\r\n');
+  const original = await repo.snapshot(base, branch, signal);
+  const fingerprint = await repo.testFingerprint(original, ['sample.txt'], signal);
+  await writeFile(file, 'base\n');
+  assert.equal(await repo.snapshot(base, branch, signal), original);
+  assert.notEqual(await repo.testFingerprint(original, ['sample.txt'], signal), fingerprint);
+});
+
+test('rejects a workspace ancestor that redirects the isolated checkout', async t => {
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'symphony-junction-test-'));
+  t.after(async () => {
+    assert.equal(dirname(await realpath(root)), temp);
+    await rm(root, { recursive: true, force: true });
+  });
+  const storage = join(root, 'local-storage');
+  const other = join(root, 'outside');
+  await mkdir(storage);
+  await mkdir(other);
+  await symlink(other, join(storage, 'runs'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(new RunStore(storage).checkedRepo(randomUUID(), randomUUID()), /實際路徑超出/);
 });
 
 test('preserves a branch that moves after final staging', async t => {

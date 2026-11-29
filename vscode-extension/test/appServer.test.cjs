@@ -101,6 +101,30 @@ test('requires a structured result from a completed turn', async t => {
   await assert.rejects(session.implement(async () => 'Implement #42', signal, () => {}), /結構化/);
 });
 
+test('uses a read-only planning thread and reuses one implementation thread for continuation turns', async t => {
+  const { session, requests } = mockTransport(t, (message, reply, send) => {
+    assert.equal(message.method, 'turn/start');
+    const id = 'turn-' + message.id;
+    reply({ turn: { id } });
+    send({ method: 'item/completed', params: { threadId, turnId: id, item: {
+      type: 'agentMessage', text: JSON.stringify({ outcome: 'ready', summary: 'Fixture result' }),
+    } } });
+    send({ method: 'turn/completed', params: { threadId, turn: { id, status: 'completed' } } });
+  });
+  const signal = new AbortController().signal;
+  await session.initialize(signal);
+  await session.plan(async () => 'Plan a phase', { type: 'object' }, signal, () => {});
+  assert.match(session.lastSessionId, /^thread-test-turn-/);
+  await session.implement(async () => 'Prepare Red', signal, () => {});
+  await session.implement(async () => 'Continue from observed Red', signal, () => {});
+  const threads = requests.filter(message => message.method === 'thread/start');
+  assert.deepEqual(threads.map(thread => thread.params.sandbox), ['read-only', 'workspace-write']);
+  const turns = requests.filter(message => message.method === 'turn/start');
+  assert.deepEqual(turns[0].params.sandboxPolicy, { type: 'readOnly', networkAccess: false });
+  assert.equal(turns[1].params.threadId, turns[2].params.threadId);
+  assert.equal(turns[2].params.input[0].text, 'Continue from observed Red');
+});
+
 test('late turn acknowledgement still triggers cancellation of the correct turn', async t => {
   const controller = new AbortController();
   const { session, requests, events } = mockTransport(t, (message, reply, send, received) => {
