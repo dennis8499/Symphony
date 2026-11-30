@@ -48,6 +48,20 @@ export interface Project {
   archived: boolean;
 }
 
+export interface GitLabGroup {
+  id: number;
+  name: string;
+  fullPath: string;
+}
+
+export type ProjectChoice = Pick<Project, 'id' | 'path'>;
+
+export interface MergeRequestChoice {
+  iid: number;
+  title: string;
+  state: string;
+}
+
 export interface MergeRequest {
   iid: number;
   sourceProject: number;
@@ -91,6 +105,7 @@ export interface Page<T> {
 type Dict = Record<string, unknown>;
 type Method = 'GET' | 'POST' | 'PUT';
 const apiTimeout = 20_000;
+const groupPageLimit = 100;
 const workpadMarker = '<!-- symphony-gitlab-board:workpad -->';
 const verificationStart = '<!-- symphony-gitlab-board:verification:start -->';
 const verificationEnd = '<!-- symphony-gitlab-board:verification:end -->';
@@ -138,6 +153,12 @@ function array(value: unknown): unknown[] {
 function requiredString(value: unknown): string {
   if (typeof value === 'string' && value.trim()) return value;
   throw invalidData();
+}
+
+function namespacePath(value: unknown): string {
+  const path = requiredString(value);
+  if (path.split('/').some(part => !part.trim() || part === '.' || part === '..')) throw invalidData();
+  return path;
 }
 
 function positiveId(value: unknown): number {
@@ -334,6 +355,38 @@ export class GitLabClient {
       throw new Error('GitLab Personal Access Token 必須有效並具備 api 範圍。');
     }
     return positiveId(token.user_id);
+  }
+
+  async listGroups(signal?: AbortSignal): Promise<GitLabGroup[]> {
+    const groups = new Map<number, GitLabGroup>();
+    let cursor: string | undefined;
+    for (let count = 0; count < groupPageLimit; count++) {
+      const page: Page<GitLabGroup> = await this.directoryPage('/groups', { all_available: 'false' }, value => {
+        const fields = object(value);
+        return { id: positiveId(fields.id), name: requiredString(fields.name), fullPath: namespacePath(fields.full_path) };
+      }, cursor, signal);
+      for (const group of page.items) groups.set(group.id, group);
+      if (!page.next) return [...groups.values()];
+      cursor = page.next;
+    }
+    throw new Error('GitLab Group 清單超過 ' + groupPageLimit + ' 頁，無法載入完整清單。');
+  }
+
+  listGroupProjectsPage(groupId: number, cursor?: string, signal?: AbortSignal): Promise<Page<ProjectChoice>> {
+    return this.directoryPage('/groups/' + positiveId(groupId) + '/projects',
+      { include_subgroups: 'true', with_shared: 'false' }, value => {
+        const fields = object(value);
+        return { id: positiveId(fields.id), path: namespacePath(fields.path_with_namespace) };
+      }, cursor, signal);
+  }
+
+  listProjectMergeRequestsPage(projectId: number, cursor?: string, signal?: AbortSignal): Promise<Page<MergeRequestChoice>> {
+    return this.directoryPage('/projects/' + positiveId(projectId) + '/merge_requests', { scope: 'all', state: 'all' }, value => {
+      const fields = object(value);
+      if (positiveId(fields.project_id) !== projectId
+        || (fields.target_project_id !== undefined && positiveId(fields.target_project_id) !== projectId)) throw invalidData();
+      return { iid: positiveId(fields.iid), title: requiredString(fields.title), state: requiredString(fields.state) };
+    }, cursor, signal);
   }
 
   async project(project: number | string, signal?: AbortSignal): Promise<Project> {
@@ -621,6 +674,18 @@ export class GitLabClient {
     });
   }
 
+  private async directoryPage<T>(path: string, filters: Record<string, string>, parse: (value: unknown) => T,
+    cursor?: string, signal?: AbortSignal): Promise<Page<T>> {
+    signal?.throwIfAborted();
+    const page = positiveId(cursor ?? '1');
+    const query = new URLSearchParams({ ...filters, per_page: '100', page: String(page) });
+    const request = path + '?' + query;
+    const { data, headers } = await this.rest('GET', request, signal);
+    signal?.throwIfAborted();
+    const next = directoryNextPage(headers, new URL(this.baseUrl + '/api/v4' + request), page);
+    return { items: array(data).map(parse), next };
+  }
+
   private async graphql(query: string, variables: Dict, signal?: AbortSignal): Promise<Dict> {
     const response = await this.request('POST', '/api/graphql', { Authorization: 'Bearer ' + this.token },
       signal, { query, variables });
@@ -662,6 +727,31 @@ export class GitLabClient {
       throw invalidData();
     }
   }
+}
+
+function directoryNextPage(headers: Headers, current: URL, page: number): string | undefined {
+  const invalidPage = () => new Error('GitLab 回傳無效的清單分頁。');
+  let next = headers.get('x-next-page') || undefined;
+  for (const [, href, attributes] of headers.get('link')?.matchAll(/<([^<>]*)>([^<]*)/g) ?? []) {
+    const relation = /;\s*rel\s*=\s*(?:"([^"]*)"|([^;,\s]+))/i.exec(attributes);
+    if (!(relation?.[1] ?? relation?.[2])?.toLowerCase().split(/\s+/).includes('next')) continue;
+    let link: URL;
+    try { link = new URL(href, current); } catch { throw invalidPage(); }
+    if (link.origin !== current.origin || link.pathname !== current.pathname
+      || link.username || link.password || link.href.includes('#')) throw invalidPage();
+    for (const [key, value] of current.searchParams) {
+      if (key === 'page' || !link.searchParams.has(key)) continue;
+      const values = link.searchParams.getAll(key);
+      if (values.length !== 1 || values[0] !== value) throw invalidPage();
+    }
+    const pages = link.searchParams.getAll('page');
+    if (pages.length !== 1) throw invalidPage();
+    next = pages[0];
+    break;
+  }
+  if (next === undefined) return;
+  if (!/^[1-9]\d*$/.test(next) || !Number.isSafeInteger(Number(next)) || Number(next) !== page + 1) throw invalidPage();
+  return next;
 }
 
 function checkCursor(cursor: string | undefined, seen: Set<string>): void {

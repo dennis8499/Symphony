@@ -196,6 +196,117 @@ test('reports GitLab connection errors for the configured protocol', async () =>
     { message: '無法連線到 GitLab，請確認網路與 HTTPS 憑證。' });
 });
 
+test('lists member groups and subgroup projects using the configured API path', async () => {
+  const requests = [];
+  const gitlab = new GitLabClient(httpBase, token, async (url, options) => {
+    const request = new URL(url);
+    requests.push([request.pathname, Object.fromEntries(request.searchParams)]);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.headers['PRIVATE-TOKEN'], token);
+    assert.equal(options.redirect, 'manual');
+    if (request.pathname.endsWith('/groups')) {
+      if (request.searchParams.get('page') === '1') {
+        const headers = { Link: '</gitlab/api/v4/groups?page=2>; rel="next"', 'X-Next-Page': '1' };
+        return Response.json([{ id: 4, name: 'Team', full_path: 'team' }], { headers });
+      }
+      return rest([{ id: 6, name: 'Team', full_path: 'other/team' }]);
+    }
+    if (request.searchParams.get('page') === '1') {
+      return Response.json([{ id: 23, path_with_namespace: 'team/subgroup/first' }],
+        { headers: { 'X-Next-Page': '2' } });
+    }
+    return rest([{ id: 24, path_with_namespace: 'team/second' }]);
+  });
+  assert.deepEqual(await gitlab.listGroups(), [
+    { id: 4, name: 'Team', fullPath: 'team' }, { id: 6, name: 'Team', fullPath: 'other/team' },
+  ]);
+  const first = await gitlab.listGroupProjectsPage(4);
+  assert.deepEqual(first, { items: [{ id: 23, path: 'team/subgroup/first' }], next: '2' });
+  assert.equal(requests.length, 3);
+  assert.deepEqual((await gitlab.listGroupProjectsPage(4, first.next)).items, [{ id: 24, path: 'team/second' }]);
+  const groupQuery = { all_available: 'false', per_page: '100' };
+  const repoQuery = { include_subgroups: 'true', with_shared: 'false', per_page: '100' };
+  assert.deepEqual(requests, [
+    ['/gitlab/api/v4/groups', { ...groupQuery, page: '1' }],
+    ['/gitlab/api/v4/groups', { ...groupQuery, page: '2' }],
+    ['/gitlab/api/v4/groups/4/projects', { ...repoQuery, page: '1' }],
+    ['/gitlab/api/v4/groups/4/projects', { ...repoQuery, page: '2' }],
+  ]);
+});
+
+test('rejects unsafe listing cursors before requesting another page', async t => {
+  const projectsPath = '/gitlab/api/v4/groups/4/projects';
+  const cases = [
+    ['outside site', '1', { Link: '<https://elsewhere.test' + projectsPath + '?page=2>; rel="next"' }],
+    ['outside API prefix', '1', { Link: '</api/v4/groups/4/projects?page=2>; rel="next"' }],
+    ['other group', '1', { Link: '</gitlab/api/v4/groups/5/projects?page=2>; rel="next"' }],
+    ['link user info', '1', { Link: '<https://reader@gitlab.example.test' + projectsPath + '?page=2>; rel="next"' }],
+    ['link fragment', '1', { Link: '<?page=2#section>; rel="next"' }],
+    ['changed filter', '1', { Link: '<?with_shared=true&page=2>; rel="next"' }],
+    ['repeated filter', '1', { Link: '<?with_shared=false&with_shared=true&page=2>; rel="next"' }],
+    ['backward Link page', '2', { Link: '<?page=1>; rel="next"' }],
+    ['backward header page', '2', { 'X-Next-Page': '1' }],
+    ['skipped page', '1', { 'X-Next-Page': '3' }],
+    ['unsafe integer', '1', { 'X-Next-Page': '9007199254740992' }],
+  ];
+  for (const [name, pageNumber, headers] of cases) {
+    await t.test(name, async () => {
+      let calls = 0;
+      const gitlab = new GitLabClient(base, token, async () => {
+        calls++;
+        return Response.json([], { headers });
+      });
+      await assert.rejects(gitlab.listGroupProjectsPage(4, pageNumber), /分頁/);
+      assert.equal(calls, 1);
+    });
+  }
+});
+
+test('stops group discovery at the page limit and reports cancellation and access errors', async () => {
+  let calls = 0;
+  const paged = new GitLabClient(base, token, async () => {
+    calls++;
+    return Response.json([], { headers: { 'X-Next-Page': String(calls + 1) } });
+  });
+  await assert.rejects(paged.listGroups(), /100 頁/);
+  assert.equal(calls, 100);
+  const controller = new AbortController();
+  const cancelled = new GitLabClient(base, token, async (_url, options) => {
+    controller.abort();
+    assert.equal(options.signal.aborted, true);
+    return rest([]);
+  });
+  await assert.rejects(cancelled.listGroups(controller.signal), { name: 'AbortError' });
+  const denied = new GitLabClient(base, token, async () => new Response(null, { status: 403 }));
+  await assert.rejects(denied.listGroups(), /HTTP 403/);
+});
+
+test('lists all project merge request states and accepts fork sources for the target project', async () => {
+  const requests = [];
+  const gitlab = new GitLabClient(base, token, async (url, options) => {
+    const request = new URL(url);
+    requests.push([options.method, request.pathname, Object.fromEntries(request.searchParams)]);
+    if (request.searchParams.get('page') === '1') {
+      return Response.json([{ iid: 7, title: 'Fork contribution', state: 'opened', project_id: 23,
+        source_project_id: 25, target_project_id: 23 }], { headers: { 'X-Next-Page': '2' } });
+    }
+    return rest([{ iid: 6, title: 'Merged change', state: 'merged', project_id: 23 }]);
+  });
+  const first = await gitlab.listProjectMergeRequestsPage(23);
+  assert.deepEqual(first, { items: [{ iid: 7, title: 'Fork contribution', state: 'opened' }], next: '2' });
+  assert.deepEqual((await gitlab.listProjectMergeRequestsPage(23, first.next)).items,
+    [{ iid: 6, title: 'Merged change', state: 'merged' }]);
+  assert.deepEqual(requests, ['1', '2'].map(page => [
+    'GET', '/gitlab/api/v4/projects/23/merge_requests', { scope: 'all', state: 'all', per_page: '100', page },
+  ]));
+  for (const project_id of [23, 24]) {
+    const mismatch = new GitLabClient(base, token, async () => rest([
+      { iid: 7, title: 'Another project', state: 'opened', project_id, target_project_id: 24 },
+    ]));
+    await assert.rejects(mismatch.listProjectMergeRequestsPage(23), /資料格式/);
+  }
+});
+
 test('updates only the marked Workpad owned by the active account', async () => {
   const owned = workpadBody('initial');
   const operations = [];

@@ -5,8 +5,8 @@ import { parseChecks, type CheckCommand } from './appServer';
 import { GitRepository } from './git';
 import { requireSupportedGit } from './gitTransport';
 import {
-  GitLabClient, issueUrl, mrUrl, normalizeBaseUrl, selectColumns,
-  type BoardList, type BoardSettings, type Issue, type IssueCard,
+  cloneUrl, GitLabClient, issueUrl, mrUrl, normalizeBaseUrl, selectColumns,
+  type BoardList, type BoardSettings, type GitLabGroup, type Issue, type IssueCard, type Page,
 } from './gitlab';
 import { canRestart, needsBoardApproval, RunManager, safeError, type CheckSelection, type RunAction, type RunContext,
   type WorkspaceChecks } from './runner';
@@ -19,12 +19,35 @@ const codexKey = 'codex-executable';
 const checksKey = 'verification-commands';
 const previewScheme = 'symphony-run';
 
-type Connection = BoardSettings & { secretKey: string };
-type ListItem = { kind: 'list'; list: BoardList; revision: number };
+type Connection = BoardSettings & { secretKey: string; group?: Pick<GitLabGroup, 'id' | 'fullPath'> };
+type ListItem = { kind: 'list'; list: BoardList; revision: number; generation: string };
 type CardItem = { kind: 'issue'; list: ListItem; issue: IssueCard };
 type MoreItem = { kind: 'more'; list: ListItem; cursor: string };
 type BoardItem = ListItem | CardItem | MoreItem | { kind: 'message'; text: string };
 type LoadedCards = { items: IssueCard[]; next?: string; seen: Set<string> };
+
+function selectionKey(settings: BoardSettings, kind: 'issue' | 'mr'): string {
+  const scope = [settings.baseUrl, settings.userId, settings.projectId];
+  if (kind === 'issue') scope.push(settings.board.id);
+  return 'gitlab-board-last-' + kind + '/' + JSON.stringify(scope);
+}
+
+async function readGitLab<T>(title: string, read: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true },
+    async (_progress, cancellation) => {
+      const controller = new AbortController();
+      const listener = cancellation.onCancellationRequested(() => controller.abort());
+      try {
+        if (cancellation.isCancellationRequested) return;
+        const data = await read(controller.signal);
+        return controller.signal.aborted ? undefined : data;
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        listener.dispose();
+      }
+    });
+}
 
 const statuses: Record<Run['status'], string> = {
   active: '執行中', complete: '待人工審查', failed: '失敗', interrupted: '中斷', waiting: '等待操作', superseded: '已有新執行',
@@ -58,7 +81,8 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
   private readonly loading = new Set<Promise<LoadedCards>>();
 
   constructor(private readonly connection: () => Connection | undefined,
-    private readonly client: (settings: Connection) => Promise<GitLabClient>) {}
+    private readonly client: (settings: Connection) => Promise<GitLabClient>,
+    private readonly lastIssue: (settings: Connection) => number | undefined) {}
 
   dispose(): void {
     this.request.abort();
@@ -71,11 +95,14 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
     this.revision++;
     this.root = undefined;
     this.pages.clear();
-    this.changed.fire(undefined);
+    this.redraw();
   }
 
+  redraw(): void { this.changed.fire(undefined); }
+
   isCurrent(node: CardItem | ListItem): boolean {
-    return (node.kind === 'list' ? node.revision : node.list.revision) === this.revision;
+    const list = node.kind === 'list' ? node : node.list;
+    return list.revision === this.revision && list.generation === this.connection()?.secretKey;
   }
 
   getTreeItem(node: BoardItem): vscode.TreeItem {
@@ -91,11 +118,16 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
       return item;
     }
     const { confidential, state } = node.issue;
-    const ready = node.list.list.id === this.connection()?.ready && state === 'opened' && confidential === false;
+    const settings = this.connection();
+    const current = settings !== undefined && this.isCurrent(node);
+    const ready = current && node.list.list.id === settings.ready && state === 'opened' && confidential === false;
     const item = new vscode.TreeItem('#' + node.issue.iid + ' ' + node.issue.title);
     item.id = node.list.list.id + '/' + node.issue.iid;
     item.iconPath = new vscode.ThemeIcon(confidential === true ? 'lock' : state === 'opened' ? 'issues' : 'issue-closed');
     if (confidential !== false) item.description = confidential ? '機密 Issue' : '機密狀態未確認';
+    if (current && this.lastIssue(settings) === node.issue.iid) {
+      item.description = item.description ? item.description + ' · 上次選取' : '上次選取';
+    }
     item.contextValue = ready ? 'symphonyReadyIssue' : 'symphonyIssue';
     item.command = { command: prefix + 'openIssue', title: '在 GitLab 開啟 Issue', arguments: [node] };
     return item;
@@ -111,10 +143,10 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
         this.root ??= this.client(settings).then(async client => {
           const lists = await client.lists(settings, signal);
           selectColumns(settings, lists);
-          return lists.map(list => ({ kind: 'list', list, revision }));
+          return lists.map(list => ({ kind: 'list', list, revision, generation: settings.secretKey }));
         });
         const children = await this.root;
-        return signal.aborted ? [] : children;
+        return signal.aborted || settings.secretKey !== this.connection()?.secretKey ? [] : children;
       }
       if (node.kind !== 'list' || !this.isCurrent(node)) return [];
       const id = node.list.id;
@@ -125,7 +157,7 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
         }));
       }
       const { items, next } = await this.pages.get(id)!;
-      if (signal.aborted) return [];
+      if (signal.aborted || !this.isCurrent(node)) return [];
       const children: BoardItem[] = items.map(issue => ({ kind: 'issue', list: node, issue }));
       if (next) children.push({ kind: 'more', list: node, cursor: next });
       if (!children.length) children.push({ kind: 'message', text: '此欄位沒有 Issue。' });
@@ -145,10 +177,11 @@ class IssueTree implements vscode.TreeDataProvider<BoardItem> {
     const signal = this.request.signal;
     try {
       const loaded = await previous;
-      if (loaded.next !== node.cursor || signal.aborted) return;
+      if (loaded.next !== node.cursor || signal.aborted || !this.isCurrent(node.list)) return;
       const client = await this.client(settings);
+      if (signal.aborted || !this.isCurrent(node.list)) return;
       const page = await client.cards(settings, id, node.cursor, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || !this.isCurrent(node.list)) return;
       const seen = new Set(loaded.seen).add(node.cursor);
       if (page.next && seen.has(page.next)) throw new Error('GitLab 回傳重複的分頁游標，請重新整理看板。');
       const items = [...new Map([...loaded.items, ...page.items].map(issue => [issue.iid, issue])).values()];
@@ -198,11 +231,16 @@ class BoardExtension {
   private readonly runs: RunTree;
   private readonly manager?: RunManager;
   private readonly previews = new Map<string, string>();
+  private activeConnection?: Connection;
   private configuring = false;
+  private selectingMrFor?: string;
+  private selectionWrite = Promise.resolve();
   private selectingCodex?: Promise<string | undefined>;
 
   constructor(private readonly context: vscode.ExtensionContext) {
-    this.board = new IssueTree(() => this.connection(), async settings => (await this.session(settings)).client);
+    this.activeConnection = context.workspaceState.get<Connection>(connectionKey);
+    this.board = new IssueTree(() => this.connection(), async settings => (await this.session(settings)).client,
+      settings => context.workspaceState.get<number>(selectionKey(settings, 'issue')));
     const storage = context.storageUri;
     if (this.isLocal() && storage?.scheme === 'file') {
       this.manager = new RunManager(new RunStore(storage.fsPath), () => this.runs.refresh(),
@@ -218,6 +256,7 @@ class BoardExtension {
       if (document.uri.scheme === previewScheme) this.previews.delete(document.uri.toString());
     }));
     this.command('configure', () => this.configure());
+    this.command('selectMr', () => this.selectMr());
     this.command('configureCodex', () => this.configureCodex());
     this.command('configureChecks', () => this.configureChecks());
     this.command('refresh', () => this.refresh());
@@ -234,7 +273,9 @@ class BoardExtension {
       }
       const connection = this.connection();
       if (connection && node?.kind === 'issue' && this.board.isCurrent(node)) {
-        return vscode.env.openExternal(vscode.Uri.parse(issueUrl(connection, node.issue.iid)));
+        const selection = this.rememberIssue(connection, node);
+        try { return await vscode.env.openExternal(vscode.Uri.parse(issueUrl(connection, node.issue.iid))); }
+        finally { await selection; }
       }
     });
     this.command('openMr', async (node?: Run) => {
@@ -291,7 +332,7 @@ class BoardExtension {
 
   private connection(): Connection | undefined {
     if (!this.isLocal()) return undefined;
-    return this.context.workspaceState.get<Connection>(connectionKey);
+    return this.activeConnection;
   }
 
   private async session(settings: Connection): Promise<{ token: string; client: GitLabClient }> {
@@ -325,24 +366,61 @@ class BoardExtension {
       });
       if (address === undefined) return;
       const baseUrl = normalizeBaseUrl(address);
-      const project = await vscode.window.showInputBox({
-        title: 'GitLab 專案 ID 或完整路徑', value: previous?.projectPath, placeHolder: 'group/project', ignoreFocusOut: true,
-      });
-      if (project === undefined) return;
-      const input = await vscode.window.showInputBox({
-        title: '具 api 範圍的 GitLab Personal Access Token', password: true, ignoreFocusOut: true,
-        prompt: baseUrl.startsWith('http://') ? 'HTTP 會以未加密的連線傳送權杖。' : undefined,
-      });
-      if (input === undefined) return;
-      const token = input.trim();
+      const savedPat = previous?.baseUrl === baseUrl ? await this.context.secrets.get(previous.secretKey) : undefined;
+      let token: string | undefined;
+      if (savedPat) {
+        const reuse = '沿用已儲存 PAT';
+        const action = await vscode.window.showQuickPick([reuse, '輸入新 PAT'], { title: 'GitLab PAT', ignoreFocusOut: true });
+        if (!action) return;
+        if (action === reuse) token = savedPat;
+      }
+      if (token === undefined) {
+        const input = await vscode.window.showInputBox({
+          title: '具 api 範圍的 GitLab Personal Access Token', password: true, ignoreFocusOut: true,
+          prompt: baseUrl.startsWith('http://') ? 'HTTP 會以未加密的連線傳送權杖。' : undefined,
+        });
+        if (input === undefined) return;
+        token = input.trim();
+      }
       const client = new GitLabClient(baseUrl, token);
-      const connection = await client.connect(project);
-      const boards = await client.boards(connection);
+      const userId = await readGitLab('驗證 GitLab PAT', signal => client.userId(signal));
+      if (userId === undefined) return;
+      const prior = previous?.baseUrl === baseUrl && previous.userId === userId ? previous : undefined;
+      const groups = await readGitLab('載入 GitLab Group', signal => client.listGroups(signal));
+      if (!groups) return;
+      if (!groups.length) {
+        void vscode.window.showInformationMessage('此帳號沒有可選擇的 GitLab Group。');
+        return;
+      }
+      const selectedGroup = await vscode.window.showQuickPick(groups.map(group => ({
+        label: group.fullPath, description: group.name, group,
+        detail: group.id === prior?.group?.id ? '上次選取' : undefined,
+      })), { title: '選擇 GitLab Group', matchOnDescription: true, ignoreFocusOut: true });
+      if (!selectedGroup) return;
+      const { id: groupId, fullPath } = selectedGroup.group;
+      const inGroup = (path: string) => path.startsWith(fullPath + '/');
+      const project = await this.pickDirectory('選擇 GitLab Repo', '此 Group 沒有可選擇的 Repo。',
+        async (cursor, signal) => {
+          const page = await client.listGroupProjectsPage(groupId, cursor, signal);
+          return { ...page, items: page.items.filter(item => inGroup(item.path)) };
+        },
+        item => ({ id: item.id, label: item.path, detail: item.id === prior?.projectId ? '上次選取' : undefined }));
+      if (!project) return;
+      const details = await readGitLab('驗證 GitLab 專案', signal => client.project(project.id, signal));
+      if (!details) return;
+      if (details.id !== project.id || details.path !== project.path || !inGroup(details.path)) {
+        throw new Error('GitLab 專案已變更，請重新選擇 Repo。');
+      }
+      const connection = { baseUrl, projectId: details.id, projectPath: details.path, userId };
+      cloneUrl(connection, details);
+      const boards = await readGitLab('載入 Issue Board', signal => client.boards(connection, signal));
+      if (!boards) return;
       if (!boards.length) throw new Error('GitLab 專案尚無 Issue Board，請先在 GitLab 開啟專案看板。');
       const picked = await vscode.window.showQuickPick(boards.map(board => ({ label: board.name, board })),
         { title: '選擇 Issue Board', ignoreFocusOut: true });
       if (!picked) return;
-      const lists = await client.lists({ ...connection, board: picked.board });
+      const lists = await readGitLab('載入看板欄位', signal => client.lists({ ...connection, board: picked.board }, signal));
+      if (!lists) return;
       const labels = lists.filter(list => list.kind === 'label');
       if (labels.length < 2 || lists.filter(list => list.kind !== 'closed').length < 3) {
         throw new Error('看板需要可選的待辦欄位，以及兩個不同的標籤欄位供處理中及待審使用。');
@@ -356,25 +434,113 @@ class BoardExtension {
       const review = await pick('選擇待人工審查欄位',
         labels.filter(list => list.id !== ready.list.id && list.id !== progress.list.id));
       if (!review) return;
-      const settings: Connection = { ...connection, board: picked.board, ready: ready.list.id, progress: progress.list.id,
+      const settings: Connection = { ...connection, group: { id: groupId, fullPath }, board: picked.board,
+        ready: ready.list.id, progress: progress.list.id,
         review: review.list.id, secretKey: 'gitlab-pat/' + randomUUID() };
       selectColumns(settings, lists);
-      const release = await manager.store.lock();
-      try {
-        await this.context.secrets.store(settings.secretKey, token);
-        try { await this.context.workspaceState.update(connectionKey, settings); }
-        catch (error) {
-          await Promise.resolve(this.context.secrets.delete(settings.secretKey)).catch(() => undefined);
-          throw error;
-        }
-        if (previous) await Promise.resolve(this.context.secrets.delete(previous.secretKey)).catch(() => undefined);
-      } finally {
-        await release();
-      }
+      await this.saveConnection(manager, previous, settings, token);
       await this.updateConnectionContext();
-      this.board.refresh();
     } finally {
       this.configuring = false;
+    }
+  }
+
+  private async saveConnection(manager: RunManager, previous: Connection | undefined, settings: Connection,
+    token: string): Promise<void> {
+    const release = await manager.store.lock();
+    try {
+      await this.context.secrets.store(settings.secretKey, token);
+      try { await this.context.workspaceState.update(connectionKey, settings); }
+      catch (error) {
+        // Memento exposes its new value before the backing storage confirms the write.
+        try { await this.context.workspaceState.update(connectionKey, previous); }
+        catch { throw new Error('無法儲存或回復 GitLab 看板設定。已保留 PAT，請重新設定看板。'); }
+        await Promise.resolve(this.context.secrets.delete(settings.secretKey)).catch(() => undefined);
+        throw error;
+      }
+      this.activeConnection = settings;
+      this.board.refresh();
+      if (previous) await Promise.resolve(this.context.secrets.delete(previous.secretKey)).catch(() => undefined);
+    } finally {
+      await release();
+    }
+  }
+
+  private async pickDirectory<T>(title: string, emptyMessage: string,
+    read: (cursor: string | undefined, signal: AbortSignal) => Promise<Page<T>>,
+    describe: (value: T) => vscode.QuickPickItem & { id: number },
+    current = () => true): Promise<T | undefined> {
+    const items = new Map<number, vscode.QuickPickItem & { value: T }>();
+    let cursor: string | undefined;
+    while (current()) {
+      const page: Page<T> | undefined = await readGitLab(title, signal => read(cursor, signal));
+      if (!page || !current()) return;
+      for (const value of page.items) {
+        const { id, ...item } = describe(value);
+        items.set(id, { ...item, value });
+      }
+      const choices: (vscode.QuickPickItem & { value?: T })[] = [...items.values()];
+      if (page.next) choices.push({ label: '載入更多', alwaysShow: true });
+      if (!choices.length) {
+        void vscode.window.showInformationMessage(emptyMessage);
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(choices, { title, matchOnDescription: true, ignoreFocusOut: true });
+      if (!picked || !current()) return;
+      if (picked.value !== undefined) return picked.value;
+      cursor = page.next;
+    }
+  }
+
+  private async selectMr(): Promise<void> {
+    const settings = this.connection();
+    if (!settings) throw new Error('請先設定 GitLab 專案看板。');
+    const generation = settings.secretKey;
+    if (this.selectingMrFor === generation) return;
+    this.selectingMrFor = generation;
+    const current = () => generation === this.connection()?.secretKey;
+    try {
+      const { client } = await this.session(settings);
+      if (!current()) return;
+      const key = selectionKey(settings, 'mr');
+      const latest = this.context.workspaceState.get<number>(key);
+      const picked = await this.pickDirectory('選擇 Merge Request', '此 Repo 沒有可選擇的 Merge Request。',
+        (cursor, signal) => client.listProjectMergeRequestsPage(settings.projectId, cursor, signal),
+        item => ({ id: item.iid, label: '!' + item.iid + ' ' + item.title, description: item.state,
+          detail: item.iid === latest ? '上次選取' : undefined }), current);
+      // A board update can complete in the same storage batch as the selection.
+      if (picked && await this.saveSelection(key, picked.iid, current) && current()) {
+        void vscode.window.showInformationMessage('已選取 Merge Request !' + picked.iid + '。');
+      }
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (this.selectingMrFor === generation) this.selectingMrFor = undefined;
+    }
+  }
+
+  private saveSelection(key: string, iid: number, current: () => boolean): Promise<boolean> {
+    const saving = this.selectionWrite.then(async () => {
+      if (!current()) return false;
+      const previous = this.context.workspaceState.get<number>(key);
+      try { await this.context.workspaceState.update(key, iid); }
+      catch {
+        await Promise.resolve(this.context.workspaceState.update(key, previous)).catch(() => undefined);
+        throw new Error('無法記住上次選取的項目。');
+      }
+      return current();
+    });
+    this.selectionWrite = saving.then(() => undefined, () => undefined);
+    return saving;
+  }
+
+  private async rememberIssue(settings: Connection, node: CardItem): Promise<void> {
+    try {
+      if (await this.saveSelection(selectionKey(settings, 'issue'), node.issue.iid, () => this.board.isCurrent(node))) {
+        this.board.redraw();
+      }
+    } catch (error) {
+      void vscode.window.showWarningMessage(safeError(error));
     }
   }
 
@@ -504,10 +670,9 @@ class BoardExtension {
     this.runs.refresh();
   }
 
-  private async executionContext(): Promise<RunContext> {
-    const settings = this.connection();
+  private async executionContext(settings = this.connection()): Promise<RunContext> {
     if (!settings) throw new Error('請先設定 GitLab 專案看板。');
-    const { secretKey, ...connection } = settings;
+    const { secretKey, group, ...connection } = settings;
     return {
       settings: connection, ...await this.session(settings),
       codex: async () => this.context.globalState.get<string>(codexKey) ?? await this.configureCodex(),
@@ -636,14 +801,22 @@ class BoardExtension {
   private async start(node?: CardItem): Promise<void> {
     const manager = this.requireLocal();
     if (this.configuring) throw new Error('請完成 GitLab 看板設定後再執行。');
-    if (node?.kind !== 'issue' || !this.board.isCurrent(node) || node.list.list.id !== this.connection()?.ready) {
+    const settings = this.connection();
+    if (!settings || node?.kind !== 'issue' || !this.board.isCurrent(node)
+      || node.list.list.id !== settings.ready || node.issue.state !== 'opened') {
       throw new Error('請從目前看板的待辦欄位選擇 Issue。');
     }
     if (node.issue.confidential !== false) throw new Error('請在 GitLab 開啟並確認此 Issue 的機密狀態。');
-    const context = await this.executionContext();
-    const run = await manager.start(context, node.issue);
-    if (run.status === 'complete') return;
-    void vscode.window.showInformationMessage('請從執行紀錄查看 #' + run.iid + ' 的結果或重試。');
+    const context = await this.executionContext(settings);
+    if (this.configuring || !this.board.isCurrent(node)) throw new Error('請從目前看板的待辦欄位重新選擇 Issue。');
+    const selection = this.rememberIssue(settings, node);
+    try {
+      const run = await manager.start(context, node.issue);
+      if (run.status === 'complete') return;
+      void vscode.window.showInformationMessage('請從執行紀錄查看 #' + run.iid + ' 的結果或重試。');
+    } finally {
+      await selection;
+    }
   }
 
   private async retry(node?: Run): Promise<void> {

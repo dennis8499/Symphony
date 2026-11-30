@@ -39,3 +39,29 @@ Elixir README 逐項記錄 Linear、GitHub、Jira、Asana、GitLab 和測試用 
 ## TASK-06 / REQ-07 / AC-07 交付
 
 每項重要行為先記錄修正前的失敗，再執行聚焦的 core_test、orchestrator_status_test、workspace_and_config_test、app_server_test、ssh_test 與全套 `make all`。同一交付候選重跑 Windows `npm.cmd test`、`python -B -m unittest discover -s harness -p 'test_*.py'` 和 `git diff --check`。以新對話唯讀接續實際完成階段，試跑文件限定但要求超範圍的反例；有實證的重複流程問題轉為檢查或回歸。按 §§17–18 記證據與尚存差距。§17.8 真實 GitLab、SSH、Codex smoke 需另行授權的隔離環境，兩入口各使用一張測試 Issue。
+
+## TASK-07 / REQ-08、REQ-09、REQ-10 / AC-08、AC-09、AC-10
+
+使用者於 2026-11-30 回覆「請開始執行」，核准以下 v3。Git 基準為 `main` 的 `3d7fe0b1f9c81c2752d35d1070b6a7f20e30c43e`，核准時 staged、unstaged 及未追蹤路徑均為空。接續 [TASK-06 的完成紀錄](build-log.md)。
+
+### VS Code 的 GitLab Group、Repo 與工作項目選取 v3
+
+比照 `GitlabWorkSpace`，登入後透過 API 依序選擇 **Group → Repo → 專案 Issue Board → 待辦、處理中與待審欄位**。Issue 從專案看板選取。MR 從所選 Repo 選取並保存，供後續功能使用。單資料夾或整份 `.code-workspace` 各使用一份設定。
+
+#### 選取流程
+
+- 驗證 PAT 具 `api` 範圍後，以 `GET /groups?all_available=false&per_page=100` 讀取 Group，最多 100 頁，超限時顯示提示。選定 Group 後，以 `GET /groups/:id/projects?include_subgroups=true&with_shared=false&per_page=100` 列出它和子群組內的 Repo。原生選單以完整路徑顯示，Repo 按「載入更多」才讀下一頁。選定後重新核對該 Repo 的 ID、路徑及 Git 網址，再沿用專案看板與欄位選擇。 [GitLab 16.11.10 Groups API](https://gitlab.com/gitlab-org/gitlab/-/blob/v16.11.10-ee/doc/api/groups.md#list-a-groups-projects)
+- Issue 由現有 GraphQL 看板載入，依待辦、開啟狀態及機密限制決定能否啟動 Symphony。已設定看板時提供 `symphonyGitLabBoard.selectMr`，從看板選單或命令面板開啟。用 `GET /projects/:id/merge_requests?scope=all&state=all&per_page=100` 分頁列出編號、標題和狀態，核對目標專案，涵蓋 fork 指向此 Repo 的 MR。選取後保存編號並顯示確認。 [GitLab 16.11.10 Merge Requests API](https://gitlab.com/gitlab-org/gitlab/-/blob/v16.11.10-ee/doc/api/merge_requests.md#list-project-merge-requests)
+- 新清單支援取消、空清單提示及失敗重試。分頁優先讀取 `Link rel=next`，其次使用 `X-Next-Page`。下一頁須為目前頁加一的安全整數。Link 須符合原站台、完整 API 路徑與既定篩選，GET 一律由本地路徑及篩選重建。Workpad 與 Draft MR 對帳沿用現有分頁方法。
+
+#### 工作區記憶與切換
+
+- 沿用 `workspaceState` 的 `gitlab-board` 設定，在擴充套件端新增可選的 Group ID 與完整路徑。舊設定可直接讀取，完成新設定時再補存 Group。只有完整正規化站台相同，包含協定、連接埠與部署子路徑，才可沿用已儲存的 PAT。上次 Group 與 Repo 須同時符合站台及已驗證帳號，且仍在 API 清單中，才加上標示。
+- 從目前看板開啟或啟動 Issue 時，依站台、帳號、Repo 和看板保存 IID。MR 依站台、帳號和 Repo 保存 IID。重開工作區時恢復看板，並在清單載到所存項目時標示上次選擇。Issue 開啟與啟動使用既有入口，偏好儲存失敗會另行提示。
+- 持工作區鎖先寫新 PAT 到 SecretStorage，再更新 Memento。成功後同步採用新設定並刷新 IssueTree，接著清理舊 PAT。更新失敗時維持舊設定快照並回復 Memento，確認回復後才清理新 PAT。回復也失敗時保留兩份 PAT 並回報。Issue 卡片與 MR 選單使用設定識別，跨非同步操作後重新核對，過期結果停止使用。 [VS Code Memento](https://github.com/microsoft/vscode/blob/1.100.0/src/vs/workbench/api/common/extHostMemento.ts#L36-L92)
+
+#### 驗收與交付
+
+- **AC-08** 驗證子群組、外部共享排除、Repo 身分、兩種分頁標頭、回跳頁、異常 Link、部署子路徑、權限錯誤、空清單、取消與換站 PAT。**AC-09** 驗證待辦與機密限制、跨頁 MR、fork 歸屬，以及 MR 選取只寫本機設定。**AC-10** 驗證兩個工作區獨立恢復、不同範圍的相同 ID、舊版相容、Memento 回復、舊卡片與延遲 MR 回應。
+- 允許變更 `vscode-extension/src/extension.ts`、`vscode-extension/src/gitlab.ts`、`vscode-extension/package.json`、`vscode-extension/README.md`、`vscode-extension/test/gitlab.test.cjs`、`vscode-extension/test/extension.test.cjs`、`harness/PLAN.md` 及 `harness/build-log.md`。
+- 核准後附加 `TASK-07`，記錄核准版本、Git 基準和原有變更，預覽允許路徑。先觀察新增回歸測試在舊版的失敗，再執行 `npm.cmd test`、`git diff --check` 及成對路徑參數的 `harness/validate_harness.py`。若既有 Junction 測試再遇到沙箱 `EPERM`，以一般 Windows 權限單獨驗證。完成紀錄填入 `Candidate`、`Command`、`Result` 和 `Evidence`，並再次執行驗證器。實機唯讀驗證依測試環境授權執行，未執行時記錄。 [階段交付程序](PROMPTS.md#prepare)

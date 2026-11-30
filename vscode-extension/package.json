@@ -44,6 +44,7 @@
     ],
     "commands": [
       { "command": "symphonyGitLabBoard.configure", "category": "Symphony GitLab Board", "title": "設定 GitLab 看板", "icon": "$(gear)" },
+      { "command": "symphonyGitLabBoard.selectMr", "category": "Symphony GitLab Board", "title": "選擇 Merge Request", "enablement": "symphonyGitLabBoard.connected" },
       { "command": "symphonyGitLabBoard.configureCodex", "category": "Symphony GitLab Board", "title": "選擇 Codex CLI", "icon": "$(tools)" },
       { "command": "symphonyGitLabBoard.configureChecks", "category": "Symphony GitLab Board", "title": "設定本機驗證命令" },
       { "command": "symphonyGitLabBoard.refresh", "category": "Symphony GitLab Board", "title": "重新整理看板與紀錄", "icon": "$(refresh)" },
@@ -62,6 +63,7 @@
       "view/title": [
         { "command": "symphonyGitLabBoard.refresh", "when": "view == symphonyGitLabBoard.issues || view == symphonyGitLabBoard.runs", "group": "navigation@1" },
         { "command": "symphonyGitLabBoard.configure", "when": "view == symphonyGitLabBoard.issues", "group": "navigation@2" },
+        { "command": "symphonyGitLabBoard.selectMr", "when": "view == symphonyGitLabBoard.issues && symphonyGitLabBoard.connected" },
         { "command": "symphonyGitLabBoard.configureCodex", "when": "view == symphonyGitLabBoard.runs", "group": "navigation@2" },
         { "command": "symphonyGitLabBoard.configureChecks", "when": "view == symphonyGitLabBoard.runs" }
       ],
@@ -77,6 +79,7 @@
         { "command": "symphonyGitLabBoard.openDiff", "when": "view == symphonyGitLabBoard.runs && viewItem =~ /hasRepo/" }
       ],
       "commandPalette": [
+        { "command": "symphonyGitLabBoard.selectMr", "when": "symphonyGitLabBoard.connected" },
         { "command": "symphonyGitLabBoard.run", "when": "false" },
         { "command": "symphonyGitLabBoard.cancel", "when": "false" },
         { "command": "symphonyGitLabBoard.retry", "when": "false" },
