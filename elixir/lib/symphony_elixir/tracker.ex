@@ -19,6 +19,13 @@ defmodule SymphonyElixir.Tracker do
     "memory" => SymphonyElixir.Tracker.Memory
   }
 
+  @provider_clients %{
+    "asana" => {SymphonyElixir.Asana.Client, [:endpoint, :project_gid]},
+    "github" => {SymphonyElixir.GitHub.Client, [:api_url, :repo]},
+    "gitlab" => {SymphonyElixir.GitLab.Client, [:api_url, :project_path]},
+    "jira" => {SymphonyElixir.Jira.Client, [:base_url, :project_key]}
+  }
+
   @callback fetch_issues_by_states([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   @callback fetch_issues_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   @callback agent_tool_specs() :: [map()]
@@ -83,6 +90,34 @@ defmodule SymphonyElixir.Tracker do
       end
     end
   end
+
+  @doc false
+  @spec resolve_settings(map()) :: {:ok, map(), String.t()} | {:error, term()}
+  def resolve_settings(%{kind: nil}), do: {:error, :missing_tracker_kind}
+
+  def resolve_settings(%{kind: kind} = settings) do
+    with {:ok, settings, scope_parts} <- resolve_provider(settings, @provider_clients[kind]),
+         :ok <- validate_config(settings) do
+      scope = :crypto.hash(:sha256, :erlang.term_to_binary([kind | scope_parts])) |> Base.encode16(case: :lower)
+      {:ok, settings, scope}
+    end
+  end
+
+  defp resolve_provider(settings, {client, scope_keys}) do
+    with {:ok, resolved} <- client.settings(settings) do
+      scope_parts = Enum.map(scope_keys, &Map.fetch!(resolved, &1))
+      {:ok, %{settings | resolved_provider: resolved}, normalize_scope_parts(settings.kind, scope_parts)}
+    end
+  end
+
+  defp resolve_provider(%{kind: "linear", endpoint: endpoint, project_slug: slug} = settings, nil) do
+    {:ok, settings, [endpoint, slug]}
+  end
+
+  defp resolve_provider(settings, nil), do: {:ok, settings, []}
+
+  defp normalize_scope_parts("jira", [url, key]), do: [url, String.upcase(key)]
+  defp normalize_scope_parts(_kind, parts), do: parts
 
   @spec adapter() :: module()
   def adapter do

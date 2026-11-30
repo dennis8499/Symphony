@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, ManagedAttempt, PathSafety, SSH}
 
   @initialize_id 1
   @thread_start_id 2
@@ -41,12 +41,28 @@ defmodule SymphonyElixir.Codex.AppServer do
     dynamic_tool_binding = DynamicTool.bind()
 
     with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
+         :ok <- validate_claimed_workspace(expanded_workspace),
+         {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
          {:ok, port} <- start_port(expanded_workspace, worker_host, dynamic_tool_binding) do
-      metadata = port_metadata(port, worker_host)
+      bind_session(port, expanded_workspace, worker_host, session_policies, dynamic_tool_binding)
+    end
+  end
 
-      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
-           {:ok, thread_id} <-
-             do_start_session(port, expanded_workspace, session_policies, dynamic_tool_binding) do
+  defp validate_claimed_workspace(path) do
+    case ManagedAttempt.context() do
+      %{workspace: %{path: expected}} when path != expected ->
+        {:error, {:invalid_workspace_cwd, :claimed_workspace_changed, path}}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp bind_session(port, workspace, worker_host, session_policies, dynamic_tool_binding) do
+    metadata = port_metadata(port, worker_host)
+
+    case do_start_session(port, workspace, session_policies, dynamic_tool_binding) do
+      {:ok, thread_id} ->
         {:ok,
          %{
            port: port,
@@ -56,16 +72,19 @@ defmodule SymphonyElixir.Codex.AppServer do
            thread_sandbox: session_policies.thread_sandbox,
            turn_sandbox_policy: session_policies.turn_sandbox_policy,
            thread_id: thread_id,
-           workspace: expanded_workspace,
+           workspace: workspace,
            worker_host: worker_host,
            dynamic_tool_binding: dynamic_tool_binding
          }}
-      else
-        {:error, reason} ->
-          stop_port(port)
-          {:error, reason}
-      end
+
+      {:error, _reason} = error ->
+        stop_port(port)
+        error
     end
+  catch
+    kind, reason ->
+      stop_port(port)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   @spec run_turn(session(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
@@ -195,27 +214,40 @@ defmodule SymphonyElixir.Codex.AppServer do
     if is_nil(executable) do
       {:error, :bash_not_found}
     else
+      {command, activity} = ManagedAttempt.command(local_launch_command(dynamic_tool_binding), workspace)
+
       port =
         Port.open(
           {:spawn_executable, String.to_charlist(executable)},
           [
             :binary,
             :exit_status,
-            :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding))],
+            args: [~c"-lc", String.to_charlist(command)],
             cd: String.to_charlist(workspace),
             env: tracker_secret_port_env(dynamic_tool_binding),
             line: @port_line_bytes
           ]
         )
 
+      ManagedAttempt.track(port, activity)
       {:ok, port}
     end
   end
 
   defp start_port(workspace, worker_host, dynamic_tool_binding) when is_binary(worker_host) do
-    remote_command = remote_launch_command(workspace, dynamic_tool_binding)
-    SSH.start_port(worker_host, remote_command, line: @port_line_bytes)
+    launch =
+      if ManagedAttempt.context() do
+        local_launch_command(dynamic_tool_binding)
+      else
+        remote_launch_command(workspace, dynamic_tool_binding)
+      end
+
+    {command, activity} = ManagedAttempt.command(launch, workspace)
+
+    with {:ok, port} <- SSH.start_port(worker_host, command, line: @port_line_bytes) do
+      ManagedAttempt.track(port, activity)
+      {:ok, port}
+    end
   end
 
   defp local_launch_command(dynamic_tool_binding) do
@@ -257,18 +289,18 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp port_metadata(port, worker_host) when is_port(port) do
-    base_metadata =
-      case :erlang.port_info(port, :os_pid) do
-        {:os_pid, os_pid} ->
-          %{codex_app_server_pid: to_string(os_pid)}
-
-        _ ->
-          %{}
-      end
+    base_metadata = if ManagedAttempt.tracked?(port), do: %{}, else: port_process_metadata(port)
 
     case worker_host do
       host when is_binary(host) -> Map.put(base_metadata, :worker_host, host)
       _ -> base_metadata
+    end
+  end
+
+  defp port_process_metadata(port) do
+    case :erlang.port_info(port, :os_pid) do
+      {:os_pid, os_pid} -> %{codex_app_server_pid: to_string(os_pid)}
+      _ -> %{}
     end
   end
 
@@ -377,7 +409,17 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp receive_loop(port, on_message, timeout_ms, pending_line, tool_executor, auto_approve_requests) do
+    nonce = get_in(ManagedAttempt.context(), [:claim, :nonce])
+
     receive do
+      {:stop_worker, ^nonce} when is_binary(nonce) ->
+        ManagedAttempt.note_stop(:requested)
+        {:error, :attempt_cancelled}
+
+      {:EXIT, sender, :shutdown} when is_binary(nonce) and is_pid(sender) ->
+        ManagedAttempt.note_stop(:shutdown)
+        {:error, :attempt_cancelled}
+
       {^port, {:data, {:eol, chunk}}} ->
         complete_line = pending_line <> to_string(chunk)
         handle_incoming(port, on_message, complete_line, timeout_ms, tool_executor, auto_approve_requests)
@@ -525,6 +567,9 @@ defmodule SymphonyElixir.Codex.AppServer do
       :approved ->
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
 
+      {:error, reason} ->
+        {:error, reason}
+
       :approval_required ->
         emit_message(
           on_message,
@@ -597,26 +642,20 @@ defmodule SymphonyElixir.Codex.AppServer do
     tool_name = tool_call_name(params)
     arguments = tool_call_arguments(params)
 
-    result =
-      tool_name
-      |> tool_executor.(arguments)
-      |> normalize_dynamic_tool_result()
+    with {:ok, output} <- ManagedAttempt.await_task(fn -> tool_executor.(tool_name, arguments) end) do
+      result = normalize_dynamic_tool_result(output)
+      send_message(port, %{"id" => id, "result" => result})
 
-    send_message(port, %{
-      "id" => id,
-      "result" => result
-    })
+      event =
+        case result do
+          %{"success" => true} -> :tool_call_completed
+          _ when is_nil(tool_name) -> :unsupported_tool_call
+          _ -> :tool_call_failed
+        end
 
-    event =
-      case result do
-        %{"success" => true} -> :tool_call_completed
-        _ when is_nil(tool_name) -> :unsupported_tool_call
-        _ -> :tool_call_failed
-      end
-
-    emit_message(on_message, event, %{payload: payload, raw: payload_string}, metadata)
-
-    :approved
+      emit_message(on_message, event, %{payload: payload, raw: payload_string}, metadata)
+      :approved
+    end
   end
 
   defp maybe_handle_approval_request(
@@ -897,7 +936,17 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp with_timeout_response(port, request_id, timeout_ms, pending_line) do
+    nonce = get_in(ManagedAttempt.context(), [:claim, :nonce])
+
     receive do
+      {:stop_worker, ^nonce} when is_binary(nonce) ->
+        ManagedAttempt.note_stop(:requested)
+        {:error, :attempt_cancelled}
+
+      {:EXIT, sender, :shutdown} when is_binary(nonce) and is_pid(sender) ->
+        ManagedAttempt.note_stop(:shutdown)
+        {:error, :attempt_cancelled}
+
       {^port, {:data, {:eol, chunk}}} ->
         complete_line = pending_line <> to_string(chunk)
         handle_response(port, request_id, complete_line, timeout_ms)
@@ -964,19 +1013,8 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp stop_port(port) when is_port(port) do
-    case :erlang.port_info(port) do
-      :undefined ->
-        :ok
-
-      _ ->
-        try do
-          Port.close(port)
-          :ok
-        rescue
-          ArgumentError ->
-            :ok
-        end
-    end
+    _ = ManagedAttempt.stop(port)
+    :ok
   end
 
   defp emit_message(on_message, event, details, metadata) when is_function(on_message, 1) do

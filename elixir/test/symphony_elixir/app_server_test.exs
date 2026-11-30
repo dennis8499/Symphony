@@ -1248,7 +1248,7 @@ defmodule SymphonyElixir.AppServerTest do
     end
   end
 
-  test "app server captures codex side output and logs it through Logger" do
+  test "local app server leaves diagnostic JSON and text on stderr" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -1279,6 +1279,7 @@ defmodule SymphonyElixir.AppServerTest do
             ;;
           4)
             printf '%s\\n' 'warning: this is stderr noise' >&2
+            printf '%s\\n' '{"method":"turn/failed","params":{}}' >&2
             printf '%s\\n' '{"method":"turn/completed"}'
             exit 0
             ;;
@@ -1317,7 +1318,7 @@ defmodule SymphonyElixir.AppServerTest do
 
       assert_received {:app_server_message, %{event: :turn_completed}}
       refute_received {:app_server_message, %{event: :malformed}}
-      assert log =~ "Codex turn stream output: warning: this is stderr noise"
+      refute log =~ "warning: this is stderr noise"
     after
       File.rm_rf(test_root)
     end
@@ -1496,7 +1497,7 @@ defmodule SymphonyElixir.AppServerTest do
     end
   end
 
-  test "app server launches over ssh for remote workers" do
+  test "app server launches over ssh with diagnostics separate from the protocol" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -1541,6 +1542,8 @@ defmodule SymphonyElixir.AppServerTest do
             printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-remote"}}}'
             ;;
           4)
+            printf '%s\\n' 'remote stderr diagnostic' >&2
+            printf '%s\\n' '{"method":"turn/failed","params":{}}' >&2
             printf '%s\\n' '{"method":"turn/completed"}'
             exit 0
             ;;

@@ -5,6 +5,32 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
   alias SymphonyElixir.Config.Schema.{Codex, StringOrMap}
   alias SymphonyElixir.Linear.Client
 
+  test "state limits ignore invalid individual entries and keep the configured positive limits" do
+    assert {:ok, settings} =
+             Schema.parse(%{
+               "tracker" => %{"kind" => "memory"},
+               "agent" => %{
+                 "max_concurrent_agents" => 9,
+                 "max_concurrent_agents_by_state" => %{" In Progress " => 2, "Todo" => 0, "Review" => "bad"}
+               }
+             })
+
+    assert settings.agent.max_concurrent_agents_by_state == %{"in progress" => 2}
+    assert settings.agent.max_concurrent_agents == 9
+  end
+
+  test "signed integer stall timeouts reload and noninteger settings keep the last good value" do
+    for timeout <- [-1, 0, 7] do
+      write_workflow_file!(Workflow.workflow_file_path(), codex_stall_timeout_ms: timeout)
+      assert :ok = Config.validate!()
+      assert Config.settings!().codex.stall_timeout_ms == timeout
+    end
+
+    write_workflow_file!(Workflow.workflow_file_path(), codex_stall_timeout_ms: "invalid")
+    assert {:error, {:invalid_workflow_config, _}} = Config.validate!()
+    assert Config.settings!().codex.stall_timeout_ms == 7
+  end
+
   test "workspace bootstrap can be implemented in after_create hook" do
     test_root =
       Path.join(

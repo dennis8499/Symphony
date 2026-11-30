@@ -4,8 +4,8 @@ defmodule SymphonyElixir.AgentRunner do
   """
 
   require Logger
+  alias SymphonyElixir.{AttemptClaim, Config, ManagedAttempt, PromptBuilder, Tracker, WorkflowStore, Workspace}
   alias SymphonyElixir.Codex.AppServer
-  alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
   @type worker_host :: String.t() | nil
@@ -25,13 +25,151 @@ defmodule SymphonyElixir.AgentRunner do
 
     Logger.info("Starting agent run for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
-    case run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
+    result =
+      case Keyword.get(opts, :claim) do
+        nil -> run_on_worker_host(issue, codex_update_recipient, opts, worker_host)
+        claim -> run_claimed(issue, codex_update_recipient, opts, worker_host, claim)
+      end
+
+    case result do
       :ok ->
         :ok
 
       {:error, reason} ->
         Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
         raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+    end
+  end
+
+  defp run_claimed(issue, recipient, opts, host, claim) do
+    ManagedAttempt.begin(claim)
+
+    if ManagedAttempt.stopping?() do
+      _ = AttemptClaim.release(claim)
+      :ok
+    else
+      path = Workspace.claim_path(issue, host)
+      :ok = AttemptClaim.record(claim, "preparing_workspace", host, path)
+
+      case AttemptClaim.workspace(claim, path, host, :prepare) do
+        {:ok, workspace} ->
+          ManagedAttempt.set_workspace(workspace)
+
+          try do
+            :ok = AttemptClaim.record(claim, "workspace_locked", host, workspace.path)
+            run_on_worker_host(issue, recipient, opts, host)
+          after
+            finish_claimed(issue, recipient, claim, workspace)
+          end
+
+        {:error, reason} when reason in [:workspace_occupied, :unverified_workspace_scope] ->
+          _ = AttemptClaim.release(claim)
+          exit({:attempt_blocked, reason})
+
+        {:error, _reason} ->
+          exit({:attempt_blocked, :workspace_claim_unconfirmed})
+      end
+    end
+  end
+
+  defp finish_claimed(issue, recipient, claim, workspace) do
+    _ = ManagedAttempt.stopping?()
+    ManagedAttempt.stop_remaining_ports()
+    if ManagedAttempt.context().uncertain, do: exit({:attempt_blocked, :execution_unconfirmed})
+
+    if path = ManagedAttempt.context().ready do
+      :ok = AttemptClaim.record(claim, "after_run", workspace.host, path)
+      Workspace.run_after_run_hook(path, issue, workspace.host)
+    end
+
+    if ManagedAttempt.context().uncertain, do: exit({:attempt_blocked, :hook_exit_unconfirmed})
+
+    disposition = await_disposition(issue, recipient, claim.nonce)
+    _ = ManagedAttempt.stopping?()
+    removed? = finish_workspace(workspace, disposition)
+
+    with :ok <- AttemptClaim.release_workspace(claim, workspace, removed?),
+         :ok <- AttemptClaim.release(claim) do
+      :ok
+    else
+      _ -> exit({:attempt_blocked, :cleanup_unconfirmed})
+    end
+  end
+
+  defp await_disposition(issue, recipient, nonce) do
+    _ = ManagedAttempt.stopping?()
+
+    if ManagedAttempt.context().stop == :shutdown or not is_pid(recipient) do
+      :keep
+    else
+      await_scheduler(issue, recipient, nonce)
+    end
+  end
+
+  defp await_scheduler(issue, recipient, nonce) do
+    monitor = Process.monitor(recipient)
+    send(recipient, {:attempt_ready, issue.id, self(), nonce})
+
+    try do
+      receive do
+        {:finish_worker, ^nonce, action} when action in [:keep, :remove] -> action
+        {:DOWN, ^monitor, :process, ^recipient, _reason} -> :keep
+        {:EXIT, pid, :shutdown} when is_pid(pid) -> :keep
+      end
+    after
+      Process.demonitor(monitor, [:flush])
+    end
+  end
+
+  defp finish_workspace(workspace, disposition) do
+    cond do
+      disposition == :remove ->
+        remove_claimed_workspace(workspace)
+        true
+
+      ManagedAttempt.context().partial ->
+        Workspace.remove_partial(workspace.path, workspace.host)
+        if ManagedAttempt.context().uncertain, do: exit({:attempt_blocked, :cleanup_unconfirmed})
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp remove_claimed_workspace(workspace) do
+    case Workspace.remove_recorded(workspace.path, workspace.host) do
+      {:ok, _} -> :ok
+      _ -> exit({:attempt_blocked, :cleanup_unconfirmed})
+    end
+  end
+
+  @doc false
+  @spec cleanup_claimed(AttemptClaim.t(), [{Path.t(), worker_host()}]) :: :ok | no_return()
+  def cleanup_claimed(claim, targets) do
+    ManagedAttempt.begin(claim)
+    Enum.each(targets, fn {path, host} -> cleanup_target(claim, path, host) end)
+    :ok = AttemptClaim.release(claim)
+  end
+
+  defp cleanup_target(claim, path, host) do
+    :ok = AttemptClaim.record(claim, "locating_terminal_workspace", host, path)
+
+    case AttemptClaim.workspace(claim, path, host, :cleanup) do
+      :absent ->
+        :ok
+
+      {:ok, workspace} ->
+        ManagedAttempt.set_workspace(workspace)
+        :ok = AttemptClaim.record(claim, "terminal_cleanup", host, workspace.path)
+        remove_claimed_workspace(workspace)
+        :ok = AttemptClaim.release_workspace(claim, workspace, true)
+
+      {:error, reason} when reason in [:workspace_occupied, :unverified_workspace_scope] ->
+        Logger.warning("Terminal workspace retained issue_id=#{claim.id} worker_host=#{host || "local"} reason=#{reason}")
+
+      {:error, _reason} ->
+        exit({:attempt_blocked, :cleanup_unconfirmed})
     end
   end
 
@@ -44,10 +182,14 @@ defmodule SymphonyElixir.AgentRunner do
 
         try do
           with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
-            run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host)
+            if ManagedAttempt.stopping?() do
+              :ok
+            else
+              run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host)
+            end
           end
         after
-          Workspace.run_after_run_hook(workspace, issue, worker_host)
+          unless ManagedAttempt.context(), do: Workspace.run_after_run_hook(workspace, issue, worker_host)
         end
 
       {:error, reason} ->
@@ -110,7 +252,7 @@ defmodule SymphonyElixir.AgentRunner do
            ) do
       Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
 
-      case continue_with_issue?(issue, issue_state_fetcher) do
+      case continue_in_scope(issue, issue_state_fetcher, Keyword.get(opts, :scope)) do
         {:continue, refreshed_issue} when turn_number < max_turns ->
           Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
 
@@ -136,6 +278,18 @@ defmodule SymphonyElixir.AgentRunner do
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  defp continue_in_scope(issue, issue_state_fetcher, nil), do: continue_with_issue?(issue, issue_state_fetcher)
+
+  defp continue_in_scope(issue, issue_state_fetcher, scope) do
+    with {:ok, %{scope: ^scope}} <- WorkflowStore.admission(),
+         {:ok, result} <- ManagedAttempt.await_task(fn -> continue_with_issue?(issue, issue_state_fetcher) end),
+         {:ok, %{scope: ^scope}} <- WorkflowStore.admission() do
+      result
+    else
+      _ -> {:done, issue}
     end
   end
 

@@ -17,10 +17,11 @@ defmodule SymphonyElixir.SSH do
         [
           :binary,
           :exit_status,
-          :stderr_to_stdout,
           args: Enum.map(ssh_args(host, command), &String.to_charlist/1)
         ]
         |> maybe_put_line_option(line_bytes)
+
+      port_opts = if Keyword.get(opts, :stderr_to_stdout, false), do: [:stderr_to_stdout | port_opts], else: port_opts
 
       {:ok, Port.open({:spawn_executable, String.to_charlist(executable)}, port_opts)}
     end

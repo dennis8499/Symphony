@@ -1,6 +1,33 @@
 defmodule SymphonyElixir.CoreTest do
   use SymphonyElixir.TestSupport
 
+  defmodule PausableGitHubClient do
+    def fetch_issues_by_states(["open"]) do
+      case Application.get_env(:symphony_elixir, :candidate_test_owner) do
+        nil -> {:ok, []}
+        owner -> pause_read(owner, :candidate_read, ["open"])
+      end
+    end
+
+    def fetch_issues_by_states(_states), do: {:ok, []}
+
+    def fetch_issues_by_ids(ids) do
+      owner = Application.fetch_env!(:symphony_elixir, :retry_test_owner)
+      pause_read(owner, :tracker_read, ids)
+    end
+
+    defp pause_read(owner, event, values) do
+      scope = SymphonyElixir.WorkflowStore.bound_snapshot().scope
+      send(owner, {event, self(), values, scope})
+
+      receive do
+        {:tracker_result, result} -> result
+      after
+        3_000 -> {:error, :fixture_timeout}
+      end
+    end
+  end
+
   test "config defaults and validation checks" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_kind: "memory",
@@ -98,6 +125,9 @@ defmodule SymphonyElixir.CoreTest do
 
     write_workflow_file!(Workflow.workflow_file_path(), tracker_kind: "123")
     assert {:error, {:unsupported_tracker_kind, "123"}} = Config.validate!()
+
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_kind: nil)
+    assert {:error, :missing_tracker_kind} = Config.validate!()
   end
 
   test "current WORKFLOW.md file is valid and complete" do
@@ -1048,15 +1078,16 @@ defmodule SymphonyElixir.CoreTest do
       |> Map.put(:retry_attempts, %{})
     end)
 
+    earliest_ms = System.monotonic_time(:millisecond)
     send(pid, {:DOWN, ref, :process, self(), :normal})
-    Process.sleep(50)
     state = :sys.get_state(pid)
+    latest_ms = System.monotonic_time(:millisecond)
 
     refute Map.has_key?(state.running, issue_id)
     assert MapSet.member?(state.completed, issue_id)
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
-    assert_due_in_range(due_at_ms, 500, 1_100)
+    assert_scheduled_delay(due_at_ms, 1_000, earliest_ms, latest_ms)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do
@@ -1089,14 +1120,15 @@ defmodule SymphonyElixir.CoreTest do
       |> Map.put(:retry_attempts, %{})
     end)
 
+    earliest_ms = System.monotonic_time(:millisecond)
     send(pid, {:DOWN, ref, :process, self(), :boom})
-    Process.sleep(50)
     state = :sys.get_state(pid)
+    latest_ms = System.monotonic_time(:millisecond)
 
     assert %{attempt: 3, due_at_ms: due_at_ms, identifier: "MT-559", error: "agent exited: :boom"} =
              state.retry_attempts[issue_id]
 
-    assert_due_in_range(due_at_ms, 39_500, 40_500)
+    assert_scheduled_delay(due_at_ms, 40_000, earliest_ms, latest_ms)
   end
 
   test "first abnormal worker exit waits before retrying" do
@@ -1128,14 +1160,15 @@ defmodule SymphonyElixir.CoreTest do
       |> Map.put(:retry_attempts, %{})
     end)
 
+    earliest_ms = System.monotonic_time(:millisecond)
     send(pid, {:DOWN, ref, :process, self(), :boom})
-    Process.sleep(50)
     state = :sys.get_state(pid)
+    latest_ms = System.monotonic_time(:millisecond)
 
     assert %{attempt: 1, due_at_ms: due_at_ms, identifier: "MT-560", error: "agent exited: :boom"} =
              state.retry_attempts[issue_id]
 
-    assert_due_in_range(due_at_ms, 9_000, 10_500)
+    assert_scheduled_delay(due_at_ms, 10_000, earliest_ms, latest_ms)
   end
 
   test "stale retry timer messages do not consume newer retry entries" do
@@ -1176,6 +1209,265 @@ defmodule SymphonyElixir.CoreTest do
              identifier: "MT-561",
              error: "agent exited: :boom"
            } = :sys.get_state(pid).retry_attempts[issue_id]
+  end
+
+  test "an invalid workflow pauses a due active retry at the same attempt even when slots are full" do
+    write_workflow_file!(Workflow.workflow_file_path(), tracker_kind: "memory", max_concurrent_agents: 1)
+    assert {:ok, snapshot} = WorkflowStore.admission()
+    issue = %Issue{id: "paused-retry", identifier: "MT-PAUSED-RETRY", title: "Retry", state: "Todo", dispatchable: true}
+    peer = %{issue | id: "paused-peer", identifier: "MT-PAUSED-PEER"}
+    pid = start_supervised!({Orchestrator, name: Module.concat(__MODULE__, :PausedRetryOrchestrator)})
+    workspace = Path.join(Path.dirname(Workflow.workflow_file_path()), issue.identifier)
+    token = put_due_retry(pid, issue, snapshot.scope, %{workspace_path: workspace, worker_host: "prior-host"})
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [issue, peer])
+
+    :sys.replace_state(pid, fn state ->
+      entry = %{issue: peer, scope: snapshot.scope, started_at: DateTime.utc_now()}
+      %{state | running: %{peer.id => entry}}
+    end)
+
+    File.write!(Workflow.workflow_file_path(), "---\ntracker: [\n---\n")
+    assert {:error, _, _} = WorkflowStore.admission()
+    send(pid, {:retry_issue, issue.id, token})
+
+    assert %{attempt: 2, retry_token: new_token, error: error, workspace_path: ^workspace, worker_host: "prior-host"} =
+             :sys.get_state(pid).retry_attempts[issue.id]
+
+    assert is_reference(new_token)
+    assert new_token != token
+    assert error =~ "workflow validation"
+    refute Map.has_key?(:sys.get_state(pid).running, issue.id)
+  end
+
+  test "a valid tracker change during a retry lookup discards the old response" do
+    {file, _, issue, snapshot, scheduler, token} = start_pausable_retry(__MODULE__.ChangedRetry)
+    send(scheduler, {:retry_issue, issue.id, token})
+    assert_receive {:tracker_read, ^scheduler, [id], scope}, 1_000
+    assert id == issue.id and scope == snapshot.scope
+
+    write_github_workflow(file, "new-owner/tasks", "fixture-token", "new", "replacement", "workspace-write")
+    assert {:ok, current} = WorkflowStore.admission()
+    assert current.scope != snapshot.scope
+    send(scheduler, {:tracker_result, {:ok, [issue]}})
+
+    state = :sys.get_state(scheduler)
+    refute Map.has_key?(state.running, id)
+    refute Map.has_key?(state.retry_attempts, id)
+    refute MapSet.member?(state.claimed, id)
+  end
+
+  test "a workflow revision change during the candidate poll suppresses dispatch" do
+    file = Workflow.workflow_file_path()
+    root = Path.dirname(file)
+    enable_pausable_github([:github_client_module, :retry_test_owner, :candidate_test_owner])
+    Application.put_env(:symphony_elixir, :candidate_test_owner, self())
+    write_github_workflow(file, "fixture/tasks", "fixture-token", root, "previous", "workspace-write")
+    assert {:ok, snapshot} = WorkflowStore.admission()
+    scheduler = start_supervised!({Orchestrator, name: __MODULE__.CandidateReload})
+    assert_receive {:candidate_read, ^scheduler, ["open"], scope}, 1_000
+    assert scope == snapshot.scope
+
+    write_github_workflow(file, "fixture/tasks", "fixture-token", root, "updated", "workspace-write")
+    assert {:ok, current} = WorkflowStore.admission()
+    assert current.scope == snapshot.scope and current.revision != snapshot.revision
+    issue = %Issue{id: "candidate-reload", identifier: "MT-CANDIDATE", title: "Stale", state: "open", dispatchable: true}
+    send(scheduler, {:tracker_result, {:ok, [issue]}})
+
+    assert :sys.get_state(scheduler).running == %{}
+    refute_received {:tracker_read, ^scheduler, _, _}
+    refute File.exists?(Path.join(root, issue.identifier))
+  end
+
+  test "an invalid workflow and a tracker read failure keep one retry at the current attempt" do
+    {file, workspace, issue, _snapshot, scheduler, token} = start_pausable_retry(__MODULE__.FailedRetry)
+    File.write!(file, "---\ntracker: [\n---\n")
+    send(scheduler, {:retry_issue, issue.id, token})
+    assert_receive {:tracker_read, ^scheduler, [_id], _scope}, 1_000
+    send(scheduler, {:tracker_result, {:error, :fixture_read_failed}})
+
+    state = :sys.get_state(scheduler)
+    assert %{attempt: 2, workspace_path: ^workspace, timer_ref: timer, retry_token: new_token} = state.retry_attempts[issue.id]
+    assert is_integer(Process.read_timer(timer))
+    assert new_token != token
+    assert map_size(state.retry_attempts) == 1
+    refute Map.has_key?(state.running, issue.id)
+  end
+
+  test "an invalid reload still applies the last good terminal result during final retry revalidation" do
+    {file, workspace, issue, snapshot, scheduler, token} = start_pausable_retry(__MODULE__.TerminalRetry)
+    assert {:ok, claim} = SymphonyElixir.AttemptClaim.acquire(snapshot.scope, issue, nil)
+    assert {:ok, locked} = SymphonyElixir.AttemptClaim.workspace(claim, workspace, nil, :prepare)
+    File.mkdir_p!(workspace)
+    assert :ok = SymphonyElixir.AttemptClaim.release_workspace(claim, locked, false)
+    assert :ok = SymphonyElixir.AttemptClaim.release(claim)
+
+    send(scheduler, {:retry_issue, issue.id, token})
+    assert_receive {:tracker_read, ^scheduler, [_id], _scope}, 1_000
+    send(scheduler, {:tracker_result, {:ok, [issue]}})
+    assert_receive {:tracker_read, ^scheduler, [_id], _scope}, 1_000
+    File.write!(file, "---\ntracker: [\n---\n")
+    send(scheduler, {:tracker_result, {:ok, [%{issue | state: "closed"}]}})
+
+    refute Map.has_key?(:sys.get_state(scheduler).retry_attempts, issue.id)
+    assert eventually_value(fn -> if not File.exists?(workspace), do: true end)
+
+    assert eventually_value(fn ->
+             if not SymphonyElixir.AttemptClaim.held?(snapshot.scope, issue.id), do: true
+           end)
+  end
+
+  test "an invalid reload between worker spawn and admission preserves the retry workspace" do
+    file = Workflow.workflow_file_path()
+    new_root = Path.join(Path.dirname(file), "new-root")
+    workspace = Path.join(Path.dirname(file), "old-root/MT-ADMISSION")
+    write_workflow_file!(file, tracker_kind: "memory", workspace_root: new_root)
+    assert {:ok, snapshot} = WorkflowStore.admission()
+    worker_supervisor = start_supervised!({Task.Supervisor, name: __MODULE__.AdmissionTasks})
+    scheduler = start_supervised!({Orchestrator, name: __MODULE__.Admission, task_supervisor: worker_supervisor})
+    issue = %Issue{id: "admission-race", identifier: "MT-ADMISSION", title: "Retry", state: "Todo", dispatchable: true}
+    retry = put_due_retry(scheduler, issue, snapshot.scope, %{workspace_path: workspace})
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [issue])
+
+    :sys.suspend(worker_supervisor)
+
+    try do
+      send(scheduler, {:retry_issue, issue.id, retry})
+
+      assert eventually_value(fn ->
+               {:messages, messages} = Process.info(worker_supervisor, :messages)
+               if Enum.any?(messages, &match?({:"$gen_call", _, _}, &1)), do: true
+             end)
+
+      File.write!(file, "---\ntracker: [\n---\n")
+      assert {:error, _, _} = WorkflowStore.admission()
+    after
+      :sys.resume(worker_supervisor)
+    end
+
+    assert %{attempt: 2, workspace_path: ^workspace} =
+             eventually_value(fn -> :sys.get_state(scheduler).retry_attempts[issue.id] end)
+
+    refute File.exists?(new_root)
+  end
+
+  test "Jira project key casing keeps the same durable tracker scope" do
+    file = Workflow.workflow_file_path()
+
+    upper = """
+    ---
+    tracker:
+      kind: jira
+      active_states: [Open]
+      terminal_states: [Closed]
+      provider:
+        base_url: https://jira.invalid
+        email: fixture@example.invalid
+        api_token: fixture-token
+        project_key: TASKS
+    ---
+    """
+
+    File.write!(file, upper)
+    assert {:ok, original} = WorkflowStore.admission()
+    File.write!(file, String.replace(upper, "project_key: TASKS", "project_key: tasks"))
+    assert {:ok, revised} = WorkflowStore.admission()
+    assert original.revision != revised.revision
+    assert original.scope == revised.scope
+  end
+
+  defp start_pausable_retry(name) do
+    file = Workflow.workflow_file_path()
+    root = Path.dirname(file)
+    workspace = Path.join(root, "MT-PAUSABLE")
+    enable_pausable_github([:github_client_module, :retry_test_owner, :log_file])
+    Application.put_env(:symphony_elixir, :log_file, Path.join(root, "logs/symphony.log"))
+
+    write_github_workflow(file, "old-owner/tasks", "fixture-token", root, "fixture", "workspace-write")
+    assert {:ok, snapshot} = WorkflowStore.admission()
+    scheduler = start_supervised!({Orchestrator, name: name})
+    issue = %Issue{id: "pausable", identifier: "MT-PAUSABLE", title: "Retry", state: "open", dispatchable: true}
+    token = put_due_retry(scheduler, issue, snapshot.scope, %{workspace_path: workspace})
+    {file, workspace, issue, snapshot, scheduler, token}
+  end
+
+  defp enable_pausable_github(keys) do
+    prior = Enum.map(keys, &{&1, Application.get_env(:symphony_elixir, &1)})
+    on_exit(fn -> Enum.each(prior, fn {key, value} -> restore_app_env(key, value) end) end)
+    Application.put_env(:symphony_elixir, :github_client_module, PausableGitHubClient)
+    Application.put_env(:symphony_elixir, :retry_test_owner, self())
+  end
+
+  test "a retry from another tracker scope cannot delete a same ID terminal workspace" do
+    {file, workspace, issue, _snapshot, pid, token} = start_pausable_retry(__MODULE__.PriorScopeRetryOrchestrator)
+    File.mkdir_p!(workspace)
+    File.write!(Path.join(workspace, "retain"), "old tracker")
+    write_workflow_file!(file, tracker_kind: "memory", workspace_root: Path.dirname(workspace))
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [%{issue | state: "Done"}])
+    send(pid, {:retry_issue, issue.id, token})
+
+    state = :sys.get_state(pid)
+    refute MapSet.member?(state.claimed, issue.id)
+    refute Map.has_key?(state.retry_attempts, issue.id)
+    assert File.read!(Path.join(workspace, "retain")) == "old tracker"
+    refute_received {:tracker_read, ^pid, _, _}
+  end
+
+  test "a bound workflow keeps the resolved tracker, prompt, policy and workspace after reload" do
+    file = Workflow.workflow_file_path()
+    old_root = Path.join(Path.dirname(file), "old")
+    new_root = Path.join(Path.dirname(file), "new")
+    old_repo = "previous-owner/tasks"
+    new_repo = "current-owner/tasks"
+
+    write_github_workflow(file, old_repo, "old-fixture-token", old_root, "previous prompt", "workspace-write")
+    assert {:ok, prior} = WorkflowStore.admission()
+
+    write_github_workflow(file, new_repo, "new-fixture-token", new_root, "current prompt", "read-only")
+    assert {:ok, current} = WorkflowStore.admission()
+    assert prior.revision != current.revision
+    assert prior.scope != current.scope
+    assert Config.workflow_prompt() == "current prompt"
+    assert Config.local_workspace_root() == new_root
+
+    WorkflowStore.with_snapshot(prior, fn ->
+      assert Config.workflow_prompt() == "previous prompt"
+      assert Config.local_workspace_root() == old_root
+      assert Config.settings!().codex.thread_sandbox == "workspace-write"
+      assert Tracker.bind_agent_tools().tracker_settings.resolved_provider.token == "old-fixture-token"
+      assert Tracker.bind_agent_tools().tracker_settings.resolved_provider.repo == old_repo
+    end)
+
+    assert Config.settings!().tracker.resolved_provider.repo == new_repo
+  end
+
+  defp write_github_workflow(path, repo, token, root, prompt, sandbox) do
+    File.write!(path, """
+    ---
+    tracker:
+      kind: github
+      active_states: [open]
+      terminal_states: [closed]
+      provider:
+        repo: #{repo}
+        token: #{token}
+    workspace:
+      root: #{root}
+    codex:
+      thread_sandbox: #{sandbox}
+    ---
+    #{prompt}
+    """)
+  end
+
+  defp put_due_retry(pid, issue, scope, metadata) do
+    token = make_ref()
+    retry = Map.merge(%{attempt: 2, retry_token: token, identifier: issue.identifier, scope: scope}, metadata)
+
+    :sys.replace_state(pid, fn state ->
+      %{state | claimed: MapSet.put(state.claimed, issue.id), retry_attempts: %{issue.id => retry}}
+    end)
+
+    token
   end
 
   test "manual refresh coalesces repeated requests and ignores superseded ticks" do
@@ -1255,11 +1547,8 @@ defmodule SymphonyElixir.CoreTest do
     assert Orchestrator.select_worker_host_for_test(state, "worker-a") == "worker-a"
   end
 
-  defp assert_due_in_range(due_at_ms, min_remaining_ms, max_remaining_ms) do
-    remaining_ms = due_at_ms - System.monotonic_time(:millisecond)
-
-    assert remaining_ms >= min_remaining_ms
-    assert remaining_ms <= max_remaining_ms
+  defp assert_scheduled_delay(due_at_ms, delay_ms, earliest_ms, latest_ms) do
+    assert (due_at_ms - delay_ms) in earliest_ms..latest_ms
   end
 
   defp restore_app_env(key, nil), do: Application.delete_env(:symphony_elixir, key)

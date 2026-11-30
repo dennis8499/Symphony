@@ -410,7 +410,11 @@ defmodule SymphonyElixir.Jira.Client do
     end
   end
 
-  defp settings(tracker_settings) when is_map(tracker_settings) do
+  @doc false
+  @spec settings(map()) :: {:ok, map()} | {:error, term()}
+  def settings(%{resolved_provider: resolved}) when is_map(resolved), do: {:ok, resolved}
+
+  def settings(tracker_settings) when is_map(tracker_settings) do
     provider = provider_settings(tracker_settings)
     base_url = resolve_setting(provider["base_url"], System.get_env("JIRA_BASE_URL"))
     email = resolve_setting(provider["email"], System.get_env("JIRA_EMAIL"))

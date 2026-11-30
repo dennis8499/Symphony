@@ -242,56 +242,168 @@ codex:
   arguments, missing auth, and transport failures return `"success" => false` with
   `{"error": {"message": ...}}`, while top-level GraphQL errors preserve the response body with
   `"success" => false`.
-  For portable reporting, map missing/invalid token, project, endpoint, assignee, or viewer errors
-  to `tracker_config` or `tracker_auth`, request failures to `tracker_transport`, non-200 responses to
-  `tracker_response` (`429` is `tracker_rate_limited`), GraphQL/unknown payload failures to
-  `tracker_payload`, and missing cursors to `tracker_pagination`; logs and tool responses carry the
-  human-readable provider detail.
+  For portable reporting use `missing_tracker_secret` for the missing token and
+  `invalid_tracker_config` for project, endpoint, assignee or viewer identity errors. Map request
+  failures to `tracker_request`, non-200 responses to `tracker_status` or `tracker_rate_limited`
+  for 429, GraphQL or unknown payload errors to `tracker_response`, and a missing cursor to
+  `tracker_pagination`. Include the provider error, request reason or status in the message.
 
 ### GitHub Issues adapter
 
-- Config: use `tracker.kind: github` with required `tracker.provider.repo` in `owner/repo` form,
-  optional `token` (defaults to `GITHUB_TOKEN` and accepts `$VAR`), and optional `api_url`
-  (default `https://api.github.com`, HTTPS only). Set explicit `active_states` and
-  `terminal_states`; active entries may be `open` and terminal entries may be `closed`.
-- Reads and identity: polling is scoped to the configured repository; `issue.id` is the
-  repository issue number, `issue.identifier` is `GH-<number>`, hidden or deleted `404` issues are
-  omitted on refresh, and pull requests returned by the Issues API are not dispatchable.
-- Tool and auth: `github_api` accepts a relative REST `path` plus optional `params` and JSON
-  `body`; Symphony executes it host-side with the session-bound token, removes configured tracker
-  credentials and provider authentication aliases from the Codex child, and leaves raw tool access
-  limited by that token's GitHub permissions.
+- Use `tracker.kind: github`. Under `tracker.provider`, set `repo` in `owner/repo` form or use
+  `GITHUB_REPO`. Set `token` or use `GITHUB_TOKEN`. Both fields accept `$VAR`. The HTTPS
+  `api_url` defaults to `https://api.github.com`. Set `tracker.active_states` to `[open]` and
+  `tracker.terminal_states` to `[closed]` for standard issue routing.
+- The repository issue number becomes the string `issue.id`, with `GH-<number>` as the
+  identifier. `native_ref` retains `id`, `node_id`, `number` and `repo` when present. Body,
+  HTML URL and assignee login populate optional fields. The adapter marks pull requests
+  as undispatchable and uses an empty blocker list.
+- Polling requests 100 records per page through the first short page. ID refreshes request
+  one issue number at a time and omit `404` results.
+- The credential environment filter removes `GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITHUB_ENTERPRISE_TOKEN`, `GH_ENTERPRISE_TOKEN` and custom token references.
+- Settings errors include `invalid_github_api_url`, `missing_github_repo`, `invalid_github_repo`,
+  `missing_github_token`, `missing_github_active_states`, `missing_github_terminal_states` and
+  `invalid_github_states`. An unexpected response returns `github_unknown_payload`, and an
+  unusable lookup ID returns `invalid_github_issue_id`.
 
 ### Jira Cloud adapter
 
-- Config: use `tracker.kind: jira` with provider `base_url`, `email`, `api_token`, and required
-  `project_key`; the first three default to `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN`
-  and accept `$VAR`. Set explicit Jira-native `active_states` and `terminal_states`.
-- Issues and reads: candidate reads and ID refreshes stay scoped to the configured project and
-  requested statuses; `issue.id` is Jira's immutable ID and `issue.identifier` is the issue key.
-- Blockers: inward `Blocks` links populate `blocked_by`; issues in Jira's `new` status category
-  wait until blockers reach configured terminal states, while in-progress categories keep running.
-- Tool: `jira_rest` sends relative `/rest/api/3/` requests host-side with configured Basic auth,
-  strips token environment variables from Codex, and can reach whatever the Jira credential can.
+- Use `tracker.kind: jira` with `tracker.provider.base_url`, `email`, `api_token` and
+  `project_key`. All accept `$VAR`. The corresponding defaults are `JIRA_BASE_URL`,
+  `JIRA_EMAIL`, `JIRA_API_TOKEN` and no project default. Set explicit Jira-native
+  `tracker.active_states` and `tracker.terminal_states`.
+- Jira's immutable ID and issue key become `issue.id` and `issue.identifier`. `native_ref` is
+  `nil`. The adapter extracts description text from Atlassian Document Format where present,
+  uses the assignee account ID and maps inward `Blocks` links to `blocked_by`. The `new`
+  status category waits for blockers to reach configured terminal states. With a missing status
+  category, `Todo` and `To Do` use that same rule.
+- Candidate JQL filters the configured project and requested statuses, with up to 100 records
+  per page and continuation tokens. ID refreshes request batches of up to 100 immutable IDs
+  and recheck each result's project.
+- The service uses Basic auth and removes `JIRA_API_TOKEN` and custom token references from
+  the worker environment.
+- Settings errors include `invalid_jira_base_url`, `missing_jira_email`, `missing_jira_api_token`,
+  `missing_jira_project_key`, `missing_jira_active_states`, `missing_jira_terminal_states` and
+  `invalid_jira_states`. Response errors include `jira_unknown_payload` and
+  `jira_missing_next_page_token`.
 
 ### Asana adapter
 
-- Config: use `tracker.kind: asana` with required `tracker.provider.project_gid`, optional
-  `endpoint` (default `https://app.asana.com/api/1.0`), and `api_key` (defaults to `ASANA_PAT` and
-  accepts `$VAR`); `active_states` and `terminal_states` are project section names.
-- Scope: Symphony polls tasks in the configured project, treats their section as state, and omits
-  deleted or out-of-project tasks during ID refreshes.
-- Tool: `asana_api` sends relative Asana REST requests host-side with the configured auth; Symphony
-  strips `ASANA_PAT` and configured token variables from the Codex child, while raw tool calls are
-  not limited to the configured project.
+- Use `tracker.kind: asana` with required `tracker.provider.project_gid`, which accepts `$VAR`. HTTPS `endpoint`
+  defaults to `https://app.asana.com/api/1.0` and `api_key` accepts `$VAR` or defaults to
+  `ASANA_PAT`. Set `tracker.active_states` and `tracker.terminal_states` to project section names.
+- The task GID becomes `issue.id`, with `ASANA-<gid>` as the identifier. `native_ref` carries
+  `task_gid`, `project_gid` and the optional `section_gid`. The selected project's section
+  supplies the state. The adapter uses notes, permalink, assignee GID and tags where present.
+  Incomplete tasks outside the `section` resource subtype are dispatchable.
+- Task pages request 100 records and follow the returned offset. ID refreshes request each GID
+  individually and omit deleted and out-of-project tasks. The adapter uses an empty blocker list.
+- The credential environment filter removes `ASANA_PAT` and custom token references.
+- Settings errors include `invalid_asana_endpoint`, `missing_asana_api_key`,
+  `missing_asana_project_gid`, `missing_asana_active_states`, `missing_asana_terminal_states`
+  and `invalid_asana_states`. Response errors include `asana_unknown_payload` and
+  `asana_missing_next_page_offset`.
 
 ### GitLab adapter
 
-- Configure `tracker.kind: gitlab` with `tracker.provider.project_path`, optional `api_url`, and
-  `api_key` (default `GITLAB_PAT`); use `opened` and `closed` tracker states.
-- Symphony reads project issues by IID and exposes route-safe `GL-<iid>` identifiers.
-- `gitlab_api` forwards raw GitLab REST requests with host-side auth and keeps configured tracker
-  credentials and provider authentication aliases out of the Codex child.
+- Use `tracker.kind: gitlab` with `tracker.provider.project_path` or `GITLAB_PROJECT_PATH`.
+  Set `api_key` or `GITLAB_PAT`. Both fields accept `$VAR`. HTTPS `api_url` defaults to
+  `https://gitlab.com/api/v4`. Use `[opened]` and `[closed]` for the state lists.
+- The project's IID becomes the string `issue.id`, with `GL-<iid>` as the identifier.
+  `native_ref` retains available `id`, `iid`, `project_id`, `project_path` and `references`.
+  All normalized issues are dispatchable. Optional data includes description, web URL and the
+  primary assignee's ID or username. The adapter uses an empty blocker list.
+- Project issue reads request 100 records per page through the first short page. ID refreshes
+  request one IID at a time and omit `404` results.
+- The credential environment filter removes `GITLAB_PAT`, `GITLAB_ACCESS_TOKEN`,
+  `GITLAB_TOKEN`, `OAUTH_TOKEN` and custom token references.
+- Settings errors include `invalid_gitlab_api_url`, `missing_gitlab_project_path`,
+  `invalid_gitlab_project_path`, `missing_gitlab_api_key`, `missing_gitlab_active_states`,
+  `missing_gitlab_terminal_states` and `invalid_gitlab_states`. An unexpected response returns
+  `gitlab_unknown_payload`, and an unusable lookup ID returns `invalid_gitlab_issue_id`.
+
+### In-memory adapter
+
+`tracker.kind: memory` reads a list of normalized issues supplied by the host application
+under the `memory_tracker_issues` application setting, which defaults to `[]`. The adapter
+keeps `Issue` structs and filters by state or ID. It uses the supplied identity, state,
+routing flag and native reference. Default active states are `Todo` and `In Progress`.
+Default terminal states are `Closed`, `Cancelled`, `Canceled`, `Duplicate` and `Done`.
+The adapter requires no provider configuration, authentication or pagination and advertises
+no provider tools.
+
+### REST tracker tool contracts
+
+The options object requires `method` and `path`, and permits the optional object shown below
+and a JSON `body`. The advertised schemas disallow additional properties. The service sends
+requests with session-bound credentials and can read or mutate any resource that the credential
+and API path allow. Project and repository selectors scope scheduler reads.
+
+| Tool | Methods | API-relative `path` | Optional object |
+| --- | --- | --- | --- |
+| `github_api` | `GET`, `POST`, `PATCH`, `PUT`, `DELETE` | Path beginning with `/` | `params` |
+| `jira_rest` | `GET`, `POST`, `PUT`, `DELETE` | Path beginning with `/rest/api/3/` | `query` |
+| `asana_api` | `GET`, `POST`, `PUT`, `DELETE` | Path beginning with `/` | `query` |
+| `gitlab_api` | `GET`, `POST`, `PUT`, `DELETE` | Path beginning with `/` | `query` |
+
+Each REST tool emits `success`, JSON-string `output` and text `contentItems`. HTTP results put
+`status` and `body` in `output` and set `success` for 2xx. Invalid arguments, missing settings,
+and transport failures set `success` to `false` and return an `error.message` with the reason
+when available. Jira, Asana, GitHub and GitLab HTTP requests use a 30-second connection timeout.
+
+### Normalization and portable errors
+
+The REST adapters preserve the provider's state spelling, use `nil` priority and parse valid RFC
+3339 timestamps. They trim and lowercase labels or tags, drop blank or unusable entries and
+remove duplicates. Missing optional scalars use `nil` and missing labels use `[]`. Candidate
+lists omit malformed issues. Malformed in-scope issues during ID refresh cause a provider
+payload error. The scheduler applies `tracker.required_labels` in addition to adapter routing.
+
+| Native read or configuration error | Portable category and message |
+| --- | --- |
+| Required token missing, such as `missing_github_token` or `missing_gitlab_api_key` | `missing_tracker_secret`, identify the credential setting |
+| Other `missing_*` and `invalid_*` configuration errors listed above | `invalid_tracker_config`, identify the invalid or absent field |
+| `{:*_api_request, reason}` for each REST provider | `tracker_request`, include the provider and transport reason |
+| `{:*_api_status, 429}` | `tracker_rate_limited`, include the provider and HTTP status |
+| `{:*_api_status, status}` for other statuses | `tracker_status`, include the provider and HTTP status, with 401 and 403 identifying authentication or authorization failures |
+| `*_unknown_payload` and invalid lookup ID or method errors | `tracker_response`, identify the unusable response, ID or method |
+| `jira_missing_next_page_token` and `asana_missing_next_page_offset` | `tracker_pagination`, identify the missing continuation marker |
+
+### Reload and process recovery
+
+Each dispatch checks an effective workflow revision before querying and again before starting
+a worker. Invalid changes keep the last effective configuration for reconciliation. A pending
+retry pauses at its current attempt. A Tracker scope change retires old claims and leaves the
+old checkout intact. Invalid individual per-state limits are skipped. A nonpositive
+`codex.stall_timeout_ms` disables stall detection. Codex diagnostics remain on the host's
+stderr for both local and SSH sessions.
+
+The service reserves the issue under `managed-issue-claims/` beside its effective log file.
+The per-workspace lock and scope record live under `.symphony@attempts/<workspace-key>/`
+on the actual worker host. When moving the service or its effective log directory, stop it and
+move its unresolved issue records with the service data before starting it again.
+
+An unconfirmed stop leaves both records in place and shows the reason in scheduler status or
+logs. Stop the service and verify the recorded scope, issue, hostname, canonical workspace,
+and nonce before clearing any of these records. Confirm that the controlled process group
+has exited on the original host and check which hooks ran. Preserve the record if the host
+or hook outcome remains uncertain. Late receipts help confirm the original execution.
+An interrupted setup can also leave a lock without a nonce and requires the same verification.
+The per-command `.started` record identifies the process group and nonce. Its corresponding
+`.done` record confirms exit. Check the execution identity and original host because the OS can
+reuse process group IDs.
+Host-side tool calls run in a task that can stop with its worker. A provider can still apply an
+HTTP write it received before cancellation. Workflow instructions own mutation idempotency.
+
+Existing workspace directories whose scope cannot be verified are retained. To adopt one,
+stop the service and verify its original tracker scope from previous configuration or execution
+records. Confirm the actual host and canonical path, that no process is using it, and that
+there is no unresolved claim. Record the verified scope in the `scope` file under that
+workspace's control directory. Obtain the scope from `WorkflowStore.admission/0` using the
+verified workflow on the service host, and report only the snapshot's `scope` field. Store
+the file alongside the workspace lock with service-owner permissions. A separate
+`workspace.root` gives a new tracker scope an independent location.
 
 ## Web dashboard
 

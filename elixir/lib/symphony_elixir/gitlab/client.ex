@@ -293,7 +293,11 @@ defmodule SymphonyElixir.GitLab.Client do
     end
   end
 
-  defp settings(tracker_settings) when is_map(tracker_settings) do
+  @doc false
+  @spec settings(map()) :: {:ok, map()} | {:error, term()}
+  def settings(%{resolved_provider: resolved}) when is_map(resolved), do: {:ok, resolved}
+
+  def settings(tracker_settings) when is_map(tracker_settings) do
     provider = provider_settings(tracker_settings)
     api_url = provider["api_url"] || @default_api_url
     project_path = resolve_setting(provider["project_path"], System.get_env("GITLAB_PROJECT_PATH"))

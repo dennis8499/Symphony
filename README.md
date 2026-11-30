@@ -34,6 +34,9 @@ help with the setup:
 > Set up Symphony for my repository based on
 > https://github.com/openai/symphony/blob/main/elixir/README.md
 
+For development on Symphony itself, [the repository workflow](harness/PROMPTS.md) explains how
+to verify a change and hand off an approved phase with its evidence.
+
 ### Manual runs from a GitLab Issue Board
 
 [Symphony GitLab Board](vscode-extension/README.md) is a Windows desktop VS Code extension for

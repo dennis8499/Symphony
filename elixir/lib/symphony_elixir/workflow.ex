@@ -34,15 +34,7 @@ defmodule SymphonyElixir.Workflow do
         }
 
   @spec current() :: {:ok, loaded_workflow()} | {:error, term()}
-  def current do
-    case Process.whereis(WorkflowStore) do
-      pid when is_pid(pid) ->
-        WorkflowStore.current()
-
-      _ ->
-        load()
-    end
-  end
+  def current, do: WorkflowStore.current()
 
   @spec load() :: {:ok, loaded_workflow()} | {:error, term()}
   def load do
@@ -60,7 +52,9 @@ defmodule SymphonyElixir.Workflow do
     end
   end
 
-  defp parse(content) do
+  @doc false
+  @spec parse(binary()) :: {:ok, loaded_workflow()} | {:error, term()}
+  def parse(content) do
     {front_matter_lines, prompt_lines} = split_front_matter(content)
 
     case front_matter_yaml_to_map(front_matter_lines) do

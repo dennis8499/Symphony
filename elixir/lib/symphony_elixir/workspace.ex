@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Workspace do
   """
 
   require Logger
-  alias SymphonyElixir.{Config, PathSafety, SSH}
+  alias SymphonyElixir.{Config, ManagedAttempt, PathSafety, SSH}
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
 
@@ -18,15 +18,24 @@ defmodule SymphonyElixir.Workspace do
     try do
       safe_id = workspace_key(issue_or_identifier)
 
-      with {:ok, workspace} <- workspace_path_for_issue(safe_id, worker_host),
-           :ok <- validate_workspace_path(workspace, worker_host),
-           {:ok, workspace, created?} <- ensure_workspace(workspace, worker_host) do
-        case maybe_run_after_create_hook(workspace, issue_context, created?, worker_host) do
+      with {:ok, workspace, created?} <- prepare_workspace(safe_id, worker_host),
+           :ok <- ManagedAttempt.ready(workspace) do
+        result =
+          with :ok <- before_managed_operation() do
+            maybe_run_after_create_hook(workspace, issue_context, created?, worker_host)
+          end
+
+        case result do
           :ok ->
             {:ok, workspace}
 
           {:error, _reason} = error ->
-            cleanup_failed_new_workspace(workspace, created?, worker_host)
+            if created? and ManagedAttempt.context() do
+              ManagedAttempt.partial(workspace)
+            else
+              cleanup_failed_new_workspace(workspace, created?, worker_host)
+            end
+
             error
         end
       end
@@ -35,6 +44,32 @@ defmodule SymphonyElixir.Workspace do
         Logger.error("Workspace creation failed #{issue_log_context(issue_context)} worker_host=#{worker_host_for_log(worker_host)} error=#{Exception.message(error)}")
         {:error, error}
     end
+  end
+
+  @doc false
+  @spec claim_path(map() | String.t(), worker_host()) :: Path.t()
+  def claim_path(issue, nil), do: Path.join(Config.local_workspace_root(), workspace_key(issue))
+  def claim_path(issue, _host), do: Path.join(Config.settings!().workspace.root, workspace_key(issue))
+
+  @doc false
+  @spec remove_partial(Path.t(), worker_host()) :: :ok
+  def remove_partial(workspace, host), do: cleanup_failed_new_workspace(workspace, true, host)
+
+  defp prepare_workspace(key, host) do
+    case ManagedAttempt.context() do
+      %{workspace: %{path: path, host: ^host, created?: created?}} ->
+        {:ok, path, created?}
+
+      nil ->
+        with {:ok, workspace} <- workspace_path_for_issue(key, host),
+             :ok <- validate_workspace_path(workspace, host) do
+          ensure_workspace(workspace, host)
+        end
+    end
+  end
+
+  defp before_managed_operation do
+    if ManagedAttempt.stopping?(), do: {:error, :attempt_cancelled}, else: :ok
   end
 
   defp ensure_workspace(workspace, nil) do
@@ -113,6 +148,14 @@ defmodule SymphonyElixir.Workspace do
   def remove(workspace, worker_host) when is_binary(worker_host) do
     maybe_run_before_remove_hook(workspace, worker_host)
 
+    if match?(%{uncertain: true}, ManagedAttempt.context()) do
+      {:error, :execution_unconfirmed, ""}
+    else
+      remove_remote_workspace(workspace, worker_host)
+    end
+  end
+
+  defp remove_remote_workspace(workspace, worker_host) do
     script =
       [
         remote_shell_assign("workspace", workspace),
@@ -120,7 +163,7 @@ defmodule SymphonyElixir.Workspace do
       ]
       |> Enum.join("\n")
 
-    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms) do
+    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms, cancellable?: false) do
       {:ok, {_output, 0}} ->
         {:ok, []}
 
@@ -158,7 +201,12 @@ defmodule SymphonyElixir.Workspace do
 
   defp remove_local_workspace(workspace) do
     maybe_run_before_remove_hook(workspace, nil)
-    File.rm_rf(workspace)
+
+    if match?(%{uncertain: true}, ManagedAttempt.context()) do
+      {:error, :execution_unconfirmed, ""}
+    else
+      File.rm_rf(workspace)
+    end
   end
 
   @spec remove_issue_workspaces(term()) :: :ok
@@ -319,7 +367,7 @@ defmodule SymphonyElixir.Workspace do
   defp cleanup_failed_new_workspace(workspace, true, worker_host) when is_binary(worker_host) do
     script = [remote_shell_assign("workspace", workspace), "rm -rf \"$workspace\""] |> Enum.join("\n")
 
-    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms) do
+    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms, cancellable?: false) do
       {:ok, {_output, 0}} ->
         :ok
 
@@ -361,40 +409,47 @@ defmodule SymphonyElixir.Workspace do
         :ok
 
       command ->
-        script =
-          [
-            remote_shell_assign("workspace", workspace),
-            "if [ -d \"$workspace\" ]; then",
-            "  cd \"$workspace\"",
-            "  #{command}",
-            "fi"
-          ]
-          |> Enum.join("\n")
+        issue_context = %{issue_id: nil, issue_identifier: Path.basename(workspace)}
+        remote_before_remove(command, workspace, issue_context, worker_host) |> ignore_hook_failure()
+    end
+  end
 
-        run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms)
-        |> case do
-          {:ok, {output, status}} ->
-            handle_hook_command_result(
-              {output, status},
-              workspace,
-              %{issue_id: nil, issue_identifier: Path.basename(workspace)},
-              "before_remove"
-            )
+  defp remote_before_remove(command, workspace, issue_context, worker_host) do
+    if ManagedAttempt.context() do
+      run_hook(command, workspace, issue_context, "before_remove", worker_host)
+    else
+      script = remote_shell_assign("workspace", workspace) <> "\nif [ -d \"$workspace\" ]; then\n  cd \"$workspace\"\n  #{command}\nfi"
 
-          {:error, {:workspace_hook_timeout, "before_remove", _timeout_ms} = reason} ->
-            {:error, reason}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
-        |> ignore_hook_failure()
+      case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms) do
+        {:ok, result} -> handle_hook_command_result(result, workspace, issue_context, "before_remove")
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
   defp ignore_hook_failure(:ok), do: :ok
   defp ignore_hook_failure({:error, _reason}), do: :ok
 
-  defp run_hook(command, workspace, issue_context, hook_name, nil) do
+  defp run_hook(command, workspace, issue_context, hook_name, worker_host) do
+    if ManagedAttempt.context() do
+      timeout = Config.settings!().hooks.timeout_ms
+      cancellable? = hook_name not in ["after_run", "before_remove"]
+      Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace}")
+
+      case ManagedAttempt.run(worker_host, command, timeout, workspace: workspace, cancellable?: cancellable?) do
+        {:ok, result} ->
+          handle_hook_command_result(result, workspace, issue_context, hook_name)
+
+        {:error, reason} ->
+          Logger.warning("Workspace hook stopped hook=#{hook_name} #{issue_log_context(issue_context)} reason=#{inspect(reason)}")
+          {:error, reason}
+      end
+    else
+      run_unmanaged_hook(command, workspace, issue_context, hook_name, worker_host)
+    end
+  end
+
+  defp run_unmanaged_hook(command, workspace, issue_context, hook_name, nil) do
     timeout_ms = Config.settings!().hooks.timeout_ms
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
@@ -417,7 +472,7 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp run_hook(command, workspace, issue_context, hook_name, worker_host) when is_binary(worker_host) do
+  defp run_unmanaged_hook(command, workspace, issue_context, hook_name, worker_host) when is_binary(worker_host) do
     timeout_ms = Config.settings!().hooks.timeout_ms
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=#{worker_host}")
@@ -544,8 +599,16 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp run_remote_command(worker_host, script, timeout_ms)
+  defp run_remote_command(worker_host, script, timeout_ms, opts \\ [])
        when is_binary(worker_host) and is_binary(script) and is_integer(timeout_ms) and timeout_ms > 0 do
+    if ManagedAttempt.context() do
+      ManagedAttempt.run(worker_host, script, timeout_ms, opts)
+    else
+      run_unmanaged_remote_command(worker_host, script, timeout_ms)
+    end
+  end
+
+  defp run_unmanaged_remote_command(worker_host, script, timeout_ms) do
     task =
       Task.async(fn ->
         SSH.run(worker_host, script, stderr_to_stdout: true)

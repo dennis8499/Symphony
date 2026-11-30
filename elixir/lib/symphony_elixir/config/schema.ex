@@ -54,6 +54,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:project_slug, :string)
       field(:assignee, :string)
       field(:provider, :map, default: %{})
+      field(:resolved_provider, :map, virtual: true)
       field(:secret_environment_names, {:array, :string}, default: [])
       field(:required_labels, {:array, :string}, default: [])
       field(:active_states, {:array, :string})
@@ -223,7 +224,6 @@ defmodule SymphonyElixir.Config.Schema do
       end)
       |> validate_number(:turn_timeout_ms, greater_than: 0)
       |> validate_number(:read_timeout_ms, greater_than: 0)
-      |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
     end
   end
 
@@ -357,9 +357,9 @@ defmodule SymphonyElixir.Config.Schema do
   def normalize_state_limits(nil), do: %{}
 
   def normalize_state_limits(limits) when is_map(limits) do
-    Enum.reduce(limits, %{}, fn {state_name, limit}, acc ->
-      Map.put(acc, normalize_issue_state(to_string(state_name)), limit)
-    end)
+    for {state_name, limit} <- limits, is_integer(limit) and limit > 0, into: %{} do
+      {normalize_issue_state(to_string(state_name)), limit}
+    end
   end
 
   @doc false

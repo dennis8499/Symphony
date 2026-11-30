@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, AttemptClaim, Config, StatusDashboard, Tracker, WorkflowStore, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -69,6 +69,7 @@ defmodule SymphonyElixir.Orchestrator do
           codex_rate_limits: nil
         }
 
+        Process.put({__MODULE__, :task_supervisor}, state.task_supervisor)
         run_terminal_workspace_cleanup()
         state = schedule_tick(state, 0)
 
@@ -187,6 +188,18 @@ defmodule SymphonyElixir.Orchestrator do
 
   def handle_info({:codex_worker_update, _issue_id, _update}, state), do: {:noreply, state}
 
+  def handle_info({:attempt_ready, id, pid, nonce}, %State{} = state) do
+    case state.running[id] do
+      %{pid: ^pid, claim: %{nonce: ^nonce}} = entry ->
+        action = if entry[:stop] == :terminal, do: :remove, else: :keep
+        send(pid, {:finish_worker, nonce, action})
+        {:noreply, put_in(state.running[id], Map.put(entry, :finalized_as, action))}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:retry_issue, issue_id, retry_token}, state) do
     result =
       case pop_retry_attempt_state(state, issue_id, retry_token) do
@@ -205,7 +218,66 @@ defmodule SymphonyElixir.Orchestrator do
     {:noreply, state}
   end
 
-  defp handle_agent_down(:normal, state, issue_id, running_entry, session_id) do
+  defp handle_agent_down(reason, state, id, %{claim: claim} = entry, session_id) do
+    case reason do
+      {:attempt_blocked, error} ->
+        block_issue_from_entry(state, id, entry, "managed attempt retained: #{inspect(error)}")
+
+      _ ->
+        if AttemptClaim.held?(claim.scope, id) do
+          block_issue_from_entry(state, id, entry, "managed attempt stopped without confirmation")
+        else
+          finish_stopped_attempt(entry[:stop], reason, state, id, entry, session_id)
+        end
+    end
+  end
+
+  defp handle_agent_down(reason, state, id, entry, session_id) do
+    handle_unstopped_agent_down(reason, state, id, entry, session_id)
+  end
+
+  defp finish_stopped_attempt(:release, _reason, state, id, _entry, _session), do: release_issue_claim(state, id)
+
+  defp finish_stopped_attempt(:terminal, _reason, state, id, %{finalized_as: :remove}, _session) do
+    release_issue_claim(state, id)
+  end
+
+  defp finish_stopped_attempt(:terminal, _reason, state, id, entry, _session) do
+    if snapshot = entry[:cleanup_snapshot] do
+      metadata = terminal_workspace_metadata(entry)
+      WorkflowStore.with_snapshot(snapshot, fn -> cleanup_issue_workspace(entry.issue, metadata) end)
+    end
+
+    release_issue_claim(state, id)
+  end
+
+  defp finish_stopped_attempt({:retry, error}, _reason, state, id, entry, _session) do
+    schedule_issue_retry(state, id, next_retry_attempt_from_running(entry), %{
+      identifier: entry.identifier,
+      issue_url: entry.issue.url,
+      scope: entry.scope,
+      worker_host: entry.worker_host,
+      workspace_path: entry.workspace_path,
+      error: error
+    })
+  end
+
+  defp finish_stopped_attempt({:block, error}, _reason, state, id, entry, _session) do
+    block_issue_from_entry(state, id, entry, error)
+  end
+
+  defp finish_stopped_attempt(nil, reason, state, id, entry, session_id) do
+    handle_unstopped_agent_down(reason, state, id, entry, session_id)
+  end
+
+  defp terminal_workspace_metadata(%{workspace_path: nil, retry_metadata: %{workspace_path: path} = retry} = entry)
+       when is_binary(path) do
+    %{entry | workspace_path: path, worker_host: retry[:worker_host]}
+  end
+
+  defp terminal_workspace_metadata(entry), do: entry
+
+  defp handle_unstopped_agent_down(:normal, state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, :normal)
     else
@@ -217,13 +289,29 @@ defmodule SymphonyElixir.Orchestrator do
         identifier: running_entry.identifier,
         issue_url: running_entry.issue.url,
         delay_type: :continuation,
+        scope: running_entry[:scope],
         worker_host: Map.get(running_entry, :worker_host),
         workspace_path: Map.get(running_entry, :workspace_path)
       })
     end
   end
 
-  defp handle_agent_down(reason, state, issue_id, running_entry, session_id) do
+  defp handle_unstopped_agent_down(:workflow_admission_changed, state, issue_id, entry, _session_id) do
+    metadata =
+      Map.merge(
+        %{
+          identifier: entry.identifier,
+          issue_url: entry.issue.url,
+          scope: entry.scope,
+          worker_host: entry.worker_host
+        },
+        entry.retry_metadata
+      )
+
+    enqueue_paused_retry(state, issue_id, max(entry.retry_attempt, 1), metadata)
+  end
+
+  defp handle_unstopped_agent_down(reason, state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, reason)
     else
@@ -248,58 +336,90 @@ defmodule SymphonyElixir.Orchestrator do
       identifier: running_entry.identifier,
       issue_url: running_entry.issue.url,
       error: "agent exited: #{inspect(reason)}",
+      scope: running_entry[:scope],
       worker_host: Map.get(running_entry, :worker_host),
       workspace_path: Map.get(running_entry, :workspace_path)
     })
   end
 
   defp maybe_dispatch(%State{} = state) do
+    case WorkflowStore.admission() do
+      {:ok, snapshot} ->
+        WorkflowStore.with_snapshot(snapshot, fn -> poll_snapshot(state, snapshot, true) end)
+
+      {:error, _reason, nil} ->
+        state
+
+      {:error, _reason, snapshot} ->
+        WorkflowStore.with_snapshot(snapshot, fn -> poll_snapshot(state, snapshot, false) end)
+    end
+  end
+
+  defp poll_snapshot(state, snapshot, dispatch?) do
     state =
       state
-      |> reconcile_running_issues()
-      |> reconcile_blocked_issues()
+      |> refresh_runtime_config()
+      |> retire_other_scopes(snapshot.scope)
+      |> reconcile_running_issues(snapshot)
+      |> reconcile_blocked_issues(snapshot)
 
-    with :ok <- Config.validate!(),
-         {:ok, issues} <- Tracker.fetch_issues_by_states(Config.settings!().tracker.active_states),
-         true <- available_slots(state) > 0 do
-      choose_issues(issues, state)
+    if dispatch? and available_slots(state) > 0 and current_admission?(snapshot) do
+      case Tracker.fetch_issues_by_states(snapshot.settings.tracker.active_states) do
+        {:ok, issues} ->
+          choose_issues(issues, state, snapshot)
+
+        {:error, reason} ->
+          Logger.error("Failed to fetch from issue tracker: #{inspect(reason)}")
+          state
+      end
     else
-      {:error, :missing_linear_api_token} ->
-        Logger.error("Tracker API token missing in WORKFLOW.md")
-        state
+      state
+    end
+  end
 
-      {:error, :missing_linear_project_slug} ->
-        Logger.error("Tracker project scope missing in WORKFLOW.md")
-        state
+  defp retire_other_scopes(state, scope) do
+    state =
+      Enum.reduce(state.running, state, fn {id, entry}, acc ->
+        if matching_scope?(entry, scope), do: acc, else: terminate_running_issue(acc, id, false)
+      end)
 
-      {:error, :missing_tracker_kind} ->
-        Logger.error("Tracker kind missing in WORKFLOW.md")
+    Enum.reduce(Map.merge(state.blocked, state.retry_attempts), state, fn {id, entry}, acc ->
+      if matching_scope?(entry, scope), do: acc, else: release_issue_claim(acc, id)
+    end)
+  end
 
-        state
+  defp matching_scope?(entry, scope), do: Map.get(entry, :scope) in [nil, scope]
 
-      {:error, {:unsupported_tracker_kind, kind}} ->
-        Logger.error("Unsupported tracker kind in WORKFLOW.md: #{inspect(kind)}")
+  defp current_admission?(snapshot) do
+    case WorkflowStore.admission() do
+      {:ok, current} -> current.revision == snapshot.revision
+      _ -> false
+    end
+  end
 
-        state
+  defp effective_snapshot({:ok, snapshot}), do: snapshot
+  defp effective_snapshot({:error, _reason, snapshot}), do: snapshot
 
-      {:error, {:invalid_workflow_config, message}} ->
-        Logger.error("Invalid WORKFLOW.md config: #{message}")
-        state
+  defp same_effective_snapshot?(snapshot) do
+    case effective_snapshot(WorkflowStore.admission()) do
+      %{revision: revision} -> revision == snapshot.revision
+      nil -> false
+    end
+  end
 
-      {:error, {:missing_workflow_file, path, reason}} ->
-        Logger.error("Missing WORKFLOW.md at #{path}: #{inspect(reason)}")
-        state
+  defp reconcile_running_issues(%State{} = state, snapshot) do
+    state = reconcile_stalled_running_issues(state)
+    running_ids = Enum.filter(Map.keys(state.running), &matching_scope?(state.running[&1], snapshot.scope))
 
-      {:error, :workflow_front_matter_not_a_map} ->
-        Logger.error("Failed to parse WORKFLOW.md: workflow front matter must decode to a map")
-        state
-
-      {:error, {:workflow_parse_error, reason}} ->
-        Logger.error("Failed to parse WORKFLOW.md: #{inspect(reason)}")
-        state
-
+    with true <- running_ids != [],
+         {:ok, issues} <- Tracker.fetch_issues_by_ids(running_ids),
+         true <- same_effective_snapshot?(snapshot) do
+      issues
+      |> reconcile_running_issue_states(state, active_state_set(), terminal_state_set())
+      |> reconcile_missing_running_issue_ids(running_ids, issues)
+    else
       {:error, reason} ->
-        Logger.error("Failed to fetch from issue tracker: #{inspect(reason)}")
+        Logger.debug("Failed to refresh running issue states: #{inspect(reason)}; keeping active workers")
         state
 
       false ->
@@ -307,52 +427,22 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp reconcile_running_issues(%State{} = state) do
-    state = reconcile_stalled_running_issues(state)
-    running_ids = Map.keys(state.running)
-
-    if running_ids == [] do
-      state
-    else
-      case Tracker.fetch_issues_by_ids(running_ids) do
-        {:ok, issues} ->
-          issues
-          |> reconcile_running_issue_states(
-            state,
-            active_state_set(),
-            terminal_state_set()
-          )
-          |> reconcile_missing_running_issue_ids(running_ids, issues)
-
-        {:error, reason} ->
-          Logger.debug("Failed to refresh running issue states: #{inspect(reason)}; keeping active workers")
-
-          state
-      end
-    end
-  end
-
-  defp reconcile_blocked_issues(%State{} = state) do
+  defp reconcile_blocked_issues(%State{} = state, snapshot) do
     blocked_ids = Map.keys(state.blocked)
 
-    if blocked_ids == [] do
-      state
+    with true <- blocked_ids != [],
+         {:ok, issues} <- Tracker.fetch_issues_by_ids(blocked_ids),
+         true <- same_effective_snapshot?(snapshot) do
+      issues
+      |> reconcile_blocked_issue_states(state, active_state_set(), terminal_state_set())
+      |> reconcile_missing_blocked_issue_ids(blocked_ids, issues)
     else
-      case Tracker.fetch_issues_by_ids(blocked_ids) do
-        {:ok, issues} ->
-          issues
-          |> reconcile_blocked_issue_states(
-            state,
-            active_state_set(),
-            terminal_state_set()
-          )
-          |> reconcile_missing_blocked_issue_ids(blocked_ids, issues)
+      {:error, reason} ->
+        Logger.debug("Failed to refresh blocked issue states: #{inspect(reason)}; keeping blocked issues")
+        state
 
-        {:error, reason} ->
-          Logger.debug("Failed to refresh blocked issue states: #{inspect(reason)}; keeping blocked issues")
-
-          state
-      end
+      false ->
+        state
     end
   end
 
@@ -377,7 +467,12 @@ defmodule SymphonyElixir.Orchestrator do
           term()
   def handle_retry_issue_lookup_for_test(%Issue{} = issue, %State{} = state, issue_id, attempt, metadata)
       when is_binary(issue_id) and is_integer(attempt) and attempt >= 0 and is_map(metadata) do
-    {:noreply, updated_state} = handle_retry_issue_lookup(issue, state, issue_id, attempt, metadata)
+    admission = WorkflowStore.admission()
+    snapshot = effective_snapshot(admission)
+
+    {:noreply, updated_state} =
+      handle_retry_issue_lookup(issue, state, issue_id, attempt, metadata, snapshot, admission)
+
     updated_state
   end
 
@@ -464,6 +559,9 @@ defmodule SymphonyElixir.Orchestrator do
         Logger.info("Blocked issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; releasing block")
         release_issue_claim(state, issue.id)
 
+      claim_wait_complete?(state.blocked[issue.id]) ->
+        release_issue_claim(state, issue.id)
+
       active_issue_state?(issue.state, active_states) ->
         refresh_blocked_issue_state(state, issue)
 
@@ -474,6 +572,12 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_blocked_issue_state(_issue, state, _active_states, _terminal_states), do: state
+
+  defp claim_wait_complete?(%{waiting_for_claim: true, scope: scope, issue_id: id}) do
+    not AttemptClaim.held?(scope, id)
+  end
+
+  defp claim_wait_complete?(_entry), do: false
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do
@@ -556,6 +660,9 @@ defmodule SymphonyElixir.Orchestrator do
       nil ->
         release_issue_claim(state, issue_id)
 
+      %{claim: _claim} = entry ->
+        request_attempt_stop(state, issue_id, entry, if(cleanup_workspace, do: :terminal, else: :release))
+
       %{pid: pid, ref: ref, identifier: identifier} = running_entry ->
         state = record_session_completion_totals(state, running_entry)
 
@@ -578,6 +685,27 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
+  defp request_attempt_stop(state, id, entry, disposition) do
+    if is_nil(entry[:stop]), do: send(entry.pid, {:stop_worker, entry.claim.nonce})
+    entry = Map.put(entry, :stop, stop_disposition(entry[:stop], disposition))
+
+    entry =
+      if disposition == :terminal do
+        Map.put_new(entry, :cleanup_snapshot, WorkflowStore.bound_snapshot())
+      else
+        entry
+      end
+
+    put_in(state.running[id], entry)
+  end
+
+  defp stop_disposition(:terminal, _), do: :terminal
+  defp stop_disposition(_, :terminal), do: :terminal
+  defp stop_disposition(:release, _), do: :release
+  defp stop_disposition(_, :release), do: :release
+  defp stop_disposition(nil, disposition), do: disposition
+  defp stop_disposition(disposition, _), do: disposition
+
   defp reconcile_stalled_running_issues(%State{} = state) do
     timeout_ms = Config.settings!().codex.stall_timeout_ms
 
@@ -598,10 +726,27 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp maybe_restart_stalled_issue(state, issue_id, running_entry, now, timeout_ms) do
-    if Map.has_key?(state.blocked, issue_id) do
+    if Map.has_key?(state.blocked, issue_id) or running_entry[:stop] do
       state
     else
       restart_stalled_issue(state, issue_id, running_entry, now, timeout_ms)
+    end
+  end
+
+  defp restart_stalled_issue(state, issue_id, %{claim: _} = entry, now, timeout_ms) do
+    elapsed = stall_elapsed_ms(entry, now)
+
+    if is_integer(elapsed) and elapsed > timeout_ms do
+      disposition =
+        if input_required_blocker?(entry) do
+          {:block, blocker_error(entry, "stalled while waiting for operator input")}
+        else
+          {:retry, "stalled for #{elapsed}ms without codex activity"}
+        end
+
+      request_attempt_stop(state, issue_id, entry, disposition)
+    else
+      state
     end
   end
 
@@ -630,6 +775,7 @@ defmodule SymphonyElixir.Orchestrator do
         |> schedule_issue_retry(issue_id, next_attempt, %{
           identifier: identifier,
           issue_url: running_entry.issue.url,
+          scope: running_entry[:scope],
           error: "stalled for #{elapsed_ms}ms without codex activity"
         })
       end
@@ -759,6 +905,8 @@ defmodule SymphonyElixir.Orchestrator do
       issue_id: issue_id,
       identifier: Map.get(running_entry, :identifier, issue_id),
       issue: Map.get(running_entry, :issue),
+      scope: Map.get(running_entry, :scope),
+      waiting_for_claim: Map.get(running_entry, :waiting_for_claim, false),
       worker_host: Map.get(running_entry, :worker_host),
       workspace_path: Map.get(running_entry, :workspace_path),
       session_id: running_entry_session_id(running_entry),
@@ -778,7 +926,7 @@ defmodule SymphonyElixir.Orchestrator do
     }
   end
 
-  defp choose_issues(issues, state) do
+  defp choose_issues(issues, state, snapshot) do
     active_states = active_state_set()
     terminal_states = terminal_state_set()
 
@@ -786,7 +934,7 @@ defmodule SymphonyElixir.Orchestrator do
     |> sort_issues_for_dispatch()
     |> Enum.reduce(state, fn issue, state_acc ->
       if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
-        dispatch_issue(state_acc, issue)
+        dispatch_issue(state_acc, issue, snapshot)
       else
         state_acc
       end
@@ -904,15 +1052,14 @@ defmodule SymphonyElixir.Orchestrator do
     |> MapSet.new()
   end
 
-  defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
-    case refresh_issue_for_dispatch(issue) do
-      {:ok, %Issue{} = refreshed_issue} ->
-        do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host)
-
-      {:skip, _reason} ->
-        state
-
-      {:error, _reason} ->
+  defp dispatch_issue(%State{} = state, issue, snapshot) do
+    with true <- current_admission?(snapshot),
+         {:ok, %Issue{} = refreshed} <- refresh_issue_for_dispatch(issue),
+         true <- dispatch_slots_available?(refreshed, state),
+         true <- current_admission?(snapshot) do
+      do_dispatch_issue(state, refreshed, nil, snapshot)
+    else
+      _ ->
         state
     end
   end
@@ -937,25 +1084,44 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp do_dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host) do
+  defp do_dispatch_issue(%State{} = state, issue, attempt, snapshot, retry_metadata \\ %{}) do
     recipient = self()
+    preferred_worker_host = retry_metadata[:worker_host]
 
-    case select_worker_host(state, preferred_worker_host) do
-      :no_worker_capacity ->
+    case {AttemptClaim.held?(snapshot.scope, issue.id), select_worker_host(state, preferred_worker_host)} do
+      {true, _} ->
+        wait_for_issue_claim(state, issue, snapshot.scope)
+
+      {false, :no_worker_capacity} ->
         Logger.debug("No SSH worker slots available for #{issue_context(issue)} preferred_worker_host=#{inspect(preferred_worker_host)}")
         state
 
-      worker_host ->
-        spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host)
+      {false, worker_host} ->
+        case AttemptClaim.acquire(snapshot.scope, issue, worker_host) do
+          {:ok, claim} ->
+            spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host, snapshot, claim, retry_metadata)
+
+          {:error, :eexist} ->
+            wait_for_issue_claim(state, issue, snapshot.scope)
+
+          {:error, reason} ->
+            block_issue_from_entry(state, issue.id, %{issue: issue, identifier: issue.identifier, scope: snapshot.scope}, "could not reserve attempt: #{inspect(reason)}")
+        end
     end
   end
 
-  defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host) do
-    case Task.Supervisor.start_child(state.task_supervisor, fn ->
-           AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
-         end) do
+  defp wait_for_issue_claim(state, issue, scope) do
+    entry = %{issue: issue, identifier: issue.identifier, scope: scope, waiting_for_claim: true}
+    block_issue_from_entry(state, issue.id, entry, "waiting for the workspace owner to release its issue reservation")
+  end
+
+  defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host, snapshot, claim, retry_metadata) do
+    run = fn -> run_reserved_attempt(issue, recipient, attempt, worker_host, snapshot, claim) end
+
+    case Task.Supervisor.start_child(state.task_supervisor, run) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
+        send(pid, {:admit_worker, claim.nonce})
 
         Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
 
@@ -965,6 +1131,9 @@ defmodule SymphonyElixir.Orchestrator do
             ref: ref,
             identifier: issue.identifier,
             issue: issue,
+            scope: snapshot.scope,
+            claim: claim,
+            retry_metadata: retry_metadata,
             worker_host: worker_host,
             workspace_path: nil,
             session_id: nil,
@@ -991,15 +1160,42 @@ defmodule SymphonyElixir.Orchestrator do
         }
 
       {:error, reason} ->
+        _ = AttemptClaim.release(claim)
         Logger.error("Unable to spawn agent for #{issue_context(issue)}: #{inspect(reason)}")
         next_attempt = if is_integer(attempt), do: attempt + 1, else: nil
 
-        schedule_issue_retry(state, issue.id, next_attempt, %{
-          identifier: issue.identifier,
-          issue_url: issue.url,
-          error: "failed to spawn agent: #{inspect(reason)}",
-          worker_host: worker_host
-        })
+        schedule_issue_retry(
+          state,
+          issue.id,
+          next_attempt,
+          Map.merge(retry_metadata, %{
+            identifier: issue.identifier,
+            issue_url: issue.url,
+            error: "failed to spawn agent: #{inspect(reason)}",
+            scope: snapshot.scope,
+            worker_host: worker_host
+          })
+        )
+    end
+  end
+
+  defp run_reserved_attempt(issue, recipient, attempt, worker_host, snapshot, claim) do
+    nonce = claim.nonce
+
+    admitted? =
+      receive do
+        {:admit_worker, ^nonce} -> current_admission?(snapshot)
+      after
+        2_000 -> false
+      end
+
+    if admitted? do
+      WorkflowStore.with_snapshot(snapshot, fn ->
+        AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host, scope: snapshot.scope, claim: claim)
+      end)
+    else
+      _ = AttemptClaim.release(claim)
+      exit(:workflow_admission_changed)
     end
   end
 
@@ -1065,6 +1261,7 @@ defmodule SymphonyElixir.Orchestrator do
             due_at_ms: due_at_ms,
             identifier: identifier,
             issue_url: issue_url,
+            scope: Map.get(metadata, :scope) || Map.get(previous_retry, :scope),
             error: error,
             worker_host: worker_host,
             workspace_path: workspace_path
@@ -1078,6 +1275,7 @@ defmodule SymphonyElixir.Orchestrator do
         metadata = %{
           identifier: Map.get(retry_entry, :identifier),
           issue_url: Map.get(retry_entry, :issue_url),
+          scope: Map.get(retry_entry, :scope),
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
           workspace_path: Map.get(retry_entry, :workspace_path)
@@ -1091,26 +1289,56 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_retry_issue(%State{} = state, issue_id, attempt, metadata) do
-    case Tracker.fetch_issues_by_ids([issue_id]) do
-      {:ok, issues} ->
-        issues
-        |> find_issue_by_id(issue_id)
-        |> handle_retry_issue_lookup(state, issue_id, attempt, metadata)
+    with %{scope: scope} = snapshot <- effective_snapshot(WorkflowStore.admission()),
+         true <- matching_scope?(metadata, scope) do
+      WorkflowStore.with_snapshot(snapshot, fn ->
+        refresh_retry_issue(state, issue_id, attempt, Map.put(metadata, :scope, scope), snapshot)
+      end)
+    else
+      false ->
+        {:noreply, release_issue_claim(state, issue_id)}
 
-      {:error, reason} ->
-        Logger.warning("Retry poll failed for issue_id=#{issue_id} issue_identifier=#{metadata[:identifier] || issue_id}: #{inspect(reason)}")
-
-        {:noreply,
-         schedule_issue_retry(
-           state,
-           issue_id,
-           attempt + 1,
-           Map.merge(metadata, %{error: "retry poll failed: #{inspect(reason)}"})
-         )}
+      nil ->
+        {:noreply, enqueue_paused_retry(state, issue_id, attempt, metadata)}
     end
   end
 
-  defp handle_retry_issue_lookup(%Issue{} = issue, state, issue_id, attempt, metadata) do
+  defp refresh_retry_issue(state, issue_id, attempt, metadata, snapshot) do
+    state = refresh_runtime_config(state)
+    result = Tracker.fetch_issues_by_ids([issue_id])
+    admission = WorkflowStore.admission()
+
+    case effective_snapshot(admission) do
+      %{scope: scope} when scope != snapshot.scope ->
+        {:noreply, release_issue_claim(state, issue_id)}
+
+      %{revision: revision} when revision == snapshot.revision ->
+        handle_retry_result(result, state, issue_id, attempt, metadata, snapshot, admission)
+
+      _ ->
+        {:noreply, enqueue_paused_retry(state, issue_id, attempt, metadata)}
+    end
+  end
+
+  defp handle_retry_result({:ok, issues}, state, issue_id, attempt, metadata, snapshot, admission) do
+    issue = find_issue_by_id(issues, issue_id)
+    handle_retry_issue_lookup(issue, state, issue_id, attempt, metadata, snapshot, admission)
+  end
+
+  defp handle_retry_result({:error, _reason}, state, id, attempt, metadata, _snapshot, {:error, _, _}) do
+    {:noreply, enqueue_paused_retry(state, id, attempt, metadata)}
+  end
+
+  defp handle_retry_result({:error, reason}, state, id, attempt, metadata, _snapshot, {:ok, _}) do
+    metadata = Map.put(metadata, :error, "retry poll failed: #{inspect(reason)}")
+    {:noreply, schedule_issue_retry(state, id, attempt + 1, metadata)}
+  end
+
+  defp enqueue_paused_retry(state, id, attempt, metadata) do
+    schedule_issue_retry(state, id, attempt, Map.put(metadata, :error, "workflow validation changed before dispatch"))
+  end
+
+  defp handle_retry_issue_lookup(%Issue{} = issue, state, issue_id, attempt, metadata, snapshot, admission) do
     terminal_states = terminal_state_set()
 
     cond do
@@ -1121,7 +1349,10 @@ defmodule SymphonyElixir.Orchestrator do
         {:noreply, release_issue_claim(state, issue_id)}
 
       retry_candidate_issue?(issue, terminal_states) ->
-        handle_active_retry(state, issue, attempt, metadata)
+        case admission do
+          {:ok, _} -> handle_active_retry(state, issue, attempt, metadata, snapshot)
+          {:error, _, _} -> {:noreply, enqueue_paused_retry(state, issue_id, attempt, metadata)}
+        end
 
       true ->
         Logger.debug("Issue left active states, removing claim issue_id=#{issue_id} issue_identifier=#{issue.identifier}")
@@ -1130,44 +1361,80 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp handle_retry_issue_lookup(nil, state, issue_id, _attempt, _metadata) do
+  defp handle_retry_issue_lookup(nil, state, issue_id, _attempt, _metadata, _snapshot, _admission) do
     Logger.debug("Issue no longer visible, removing claim issue_id=#{issue_id}")
     {:noreply, release_issue_claim(state, issue_id)}
   end
 
-  defp cleanup_issue_workspace(identifier, worker_host \\ nil)
+  defp cleanup_issue_workspace(issue_or_identifier, metadata \\ %{}) do
+    case {WorkflowStore.bound_snapshot(), issue_or_identifier} do
+      {%{scope: scope} = snapshot, %Issue{} = issue} ->
+        if matching_scope?(metadata, scope) do
+          start_guarded_cleanup(snapshot, issue, metadata)
+        end
 
-  defp cleanup_issue_workspace(issue_or_identifier, metadata) when is_map(metadata) do
+      _ ->
+        cleanup_unmanaged_workspace(issue_or_identifier, metadata)
+    end
+  end
+
+  defp start_guarded_cleanup(snapshot, issue, metadata) do
+    case AttemptClaim.acquire(snapshot.scope, issue, metadata[:worker_host]) do
+      {:ok, claim} ->
+        launch_guarded_cleanup(snapshot, claim, cleanup_targets(issue, metadata, snapshot))
+
+      {:error, reason} ->
+        Logger.warning("Terminal cleanup deferred #{issue_context(issue)} reason=#{inspect(reason)}")
+    end
+  end
+
+  defp launch_guarded_cleanup(snapshot, claim, targets) do
+    supervisor = Process.get({__MODULE__, :task_supervisor}, SymphonyElixir.TaskSupervisor)
+
+    cleanup = fn -> WorkflowStore.with_snapshot(snapshot, fn -> AgentRunner.cleanup_claimed(claim, targets) end) end
+
+    case Task.Supervisor.start_child(supervisor, cleanup) do
+      {:ok, _pid} -> :ok
+      {:error, _reason} -> AttemptClaim.release(claim)
+    end
+  end
+
+  defp cleanup_targets(issue, metadata, snapshot) do
+    case {metadata[:workspace_path], metadata[:worker_host], snapshot.settings.worker.ssh_hosts} do
+      {path, host, _} when is_binary(path) -> [{path, host}]
+      {_, host, _} when is_binary(host) -> [{Workspace.claim_path(issue, host), host}]
+      {_, _, []} -> [{Workspace.claim_path(issue, nil), nil}]
+      {_, _, hosts} -> Enum.map(hosts, &{Workspace.claim_path(issue, &1), &1})
+    end
+  end
+
+  defp cleanup_unmanaged_workspace(issue_or_identifier, metadata) do
     case Map.get(metadata, :workspace_path) do
       workspace_path when is_binary(workspace_path) and workspace_path != "" ->
         Workspace.remove_recorded(workspace_path, Map.get(metadata, :worker_host))
 
       _ ->
-        cleanup_issue_workspace(issue_or_identifier, Map.get(metadata, :worker_host))
+        Workspace.remove_issue_workspaces(issue_or_identifier, Map.get(metadata, :worker_host))
     end
   end
 
-  defp cleanup_issue_workspace(%Issue{} = issue, worker_host) do
-    Workspace.remove_issue_workspaces(issue, worker_host)
-  end
-
-  defp cleanup_issue_workspace(identifier, worker_host) when is_binary(identifier) do
-    Workspace.remove_issue_workspaces(identifier, worker_host)
-  end
-
-  defp cleanup_issue_workspace(_issue_or_identifier, _worker_host), do: :ok
-
   defp run_terminal_workspace_cleanup do
-    case Tracker.fetch_issues_by_states(Config.settings!().tracker.terminal_states) do
-      {:ok, issues} ->
-        issues
-        |> Enum.each(fn
-          %Issue{} = issue ->
-            cleanup_issue_workspace(issue)
+    case effective_snapshot(WorkflowStore.admission()) do
+      nil -> :ok
+      snapshot -> WorkflowStore.with_snapshot(snapshot, fn -> run_terminal_workspace_cleanup(snapshot) end)
+    end
+  end
 
-          _ ->
-            :ok
-        end)
+  defp run_terminal_workspace_cleanup(snapshot) do
+    with {:ok, issues} <- Tracker.fetch_issues_by_states(snapshot.settings.tracker.terminal_states),
+         true <- same_effective_snapshot?(snapshot) do
+      Enum.each(issues, fn
+        %Issue{} = issue -> cleanup_issue_workspace(issue)
+        _ -> :ok
+      end)
+    else
+      false ->
+        :ok
 
       {:error, reason} ->
         Logger.warning("Skipping startup terminal workspace cleanup; failed to fetch terminal issues: #{inspect(reason)}")
@@ -1178,32 +1445,12 @@ defmodule SymphonyElixir.Orchestrator do
     StatusDashboard.notify_update()
   end
 
-  defp handle_active_retry(state, issue, attempt, metadata) do
+  defp handle_active_retry(state, issue, attempt, metadata, snapshot) do
     if retry_candidate_issue?(issue, terminal_state_set()) and
          dispatch_slots_available?(issue, state) and
          worker_slots_available?(state, metadata[:worker_host]) do
-      case refresh_issue_for_dispatch(issue) do
-        {:ok, %Issue{} = refreshed_issue} ->
-          {:noreply, do_dispatch_issue(state, refreshed_issue, attempt, metadata[:worker_host])}
-
-        {:skip, :missing} ->
-          {:noreply, release_issue_claim(state, issue.id)}
-
-        {:skip, %Issue{} = refreshed_issue} ->
-          handle_retry_issue_lookup(refreshed_issue, state, issue.id, attempt, metadata)
-
-        {:error, reason} ->
-          {:noreply,
-           schedule_issue_retry(
-             state,
-             issue.id,
-             attempt + 1,
-             Map.merge(metadata, %{
-               identifier: issue.identifier,
-               error: "retry dispatch refresh failed: #{inspect(reason)}"
-             })
-           )}
-      end
+      result = refresh_issue_for_dispatch(issue)
+      commit_retry_lookup(result, issue, state, attempt, metadata, snapshot)
     else
       Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
 
@@ -1218,6 +1465,45 @@ defmodule SymphonyElixir.Orchestrator do
          })
        )}
     end
+  end
+
+  defp commit_retry_lookup(result, issue, state, attempt, metadata, snapshot) do
+    admission = WorkflowStore.admission()
+
+    case effective_snapshot(admission) do
+      %{scope: scope} when scope != snapshot.scope ->
+        {:noreply, release_issue_claim(state, issue.id)}
+
+      %{revision: revision} when revision == snapshot.revision ->
+        finalize_retry(result, issue, state, attempt, metadata, snapshot, admission)
+
+      _ ->
+        {:noreply, enqueue_paused_retry(state, issue.id, attempt, metadata)}
+    end
+  end
+
+  defp finalize_retry({:ok, issue}, _previous, state, attempt, metadata, snapshot, {:ok, _}) do
+    if dispatch_slots_available?(issue, state) do
+      {:noreply, do_dispatch_issue(state, issue, attempt, snapshot, metadata)}
+    else
+      {:noreply, schedule_issue_retry(state, issue.id, attempt + 1, Map.put(metadata, :error, "no available orchestrator slots"))}
+    end
+  end
+
+  defp finalize_retry({:skip, :missing}, issue, state, _attempt, _metadata, _snapshot, _admission) do
+    {:noreply, release_issue_claim(state, issue.id)}
+  end
+
+  defp finalize_retry({:skip, issue}, previous, state, attempt, metadata, snapshot, admission) do
+    handle_retry_issue_lookup(issue, state, previous.id, attempt, metadata, snapshot, admission)
+  end
+
+  defp finalize_retry(_result, issue, state, attempt, metadata, _snapshot, {:error, _, _}) do
+    {:noreply, enqueue_paused_retry(state, issue.id, attempt, metadata)}
+  end
+
+  defp finalize_retry({:error, reason}, issue, state, attempt, metadata, _snapshot, {:ok, _}) do
+    {:noreply, schedule_issue_retry(state, issue.id, attempt + 1, Map.put(metadata, :error, "retry dispatch refresh failed: #{inspect(reason)}"))}
   end
 
   defp release_issue_claim(%State{} = state, issue_id) do

@@ -322,7 +322,11 @@ defmodule SymphonyElixir.Asana.Client do
     end
   end
 
-  defp settings(tracker_settings) when is_map(tracker_settings) do
+  @doc false
+  @spec settings(map()) :: {:ok, map()} | {:error, term()}
+  def settings(%{resolved_provider: resolved}) when is_map(resolved), do: {:ok, resolved}
+
+  def settings(tracker_settings) when is_map(tracker_settings) do
     provider = provider_settings(tracker_settings)
     endpoint = provider["endpoint"] || @default_endpoint
     api_key = resolve_setting(provider["api_key"], System.get_env("ASANA_PAT"))

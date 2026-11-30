@@ -30,9 +30,11 @@ hooks:
 agent:
   max_concurrent_agents: 10
   max_turns: 20
+  # Optional state-specific limits use positive integers and normalized state names.
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server
   approval_policy: never
+  # Set stall_timeout_ms to zero or a negative integer to disable stall detection.
   thread_sandbox: workspace-write
   turn_sandbox_policy:
     type: workspaceWrite
