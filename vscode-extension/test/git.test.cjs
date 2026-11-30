@@ -20,7 +20,7 @@ function git(cwd, ...args) {
   }).trimEnd();
 }
 
-async function repos(t, deep = false) {
+async function repos(t, { deep = false, remoteUrl = url } = {}) {
   const temp = await realpath(tmpdir());
   const root = await mkdtemp(join(temp, 'symphony-git-test-'));
   t.after(async () => {
@@ -40,12 +40,15 @@ async function repos(t, deep = false) {
   git(origin, 'commit', '--no-gpg-sign', '-m', 'Seed fixture');
   const input = join(root, 'base.bundle');
   git(origin, 'bundle', 'create', input, 'refs/heads/main');
-  t.mock.method(transport, 'gitTlsOptions', async () => []);
+  const caFile = join(root, 'fixture-ca.pem');
+  t.mock.method(transport, 'gitTlsOptions', async () => [['http.sslCAInfo', caFile]]);
   const operations = [];
   t.mock.method(transport, 'runRemoteGit', async (_executable, args, cwd, env, _signal, remote, operation) => {
-    assert.equal(remote, url);
-    assert.equal(env.GIT_CONFIG_KEY_0, 'http.' + url + '.extraHeader');
-    assert.equal(env.GIT_CONFIG_VALUE_0, 'Authorization: Basic ' + Buffer.from('oauth2:synthetic-pat').toString('base64'));
+    assert.equal(remote, remoteUrl);
+    const config = Object.fromEntries(Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, index) =>
+      [env['GIT_CONFIG_KEY_' + index], env['GIT_CONFIG_VALUE_' + index]]));
+    assert.equal(config['http.' + remoteUrl + '.extraHeader'],
+      'Authorization: Basic ' + Buffer.from('oauth2:synthetic-pat').toString('base64'));
     assert.ok(args.includes('credential.helper='));
     assert.ok(args.includes('http.followRedirects=false'));
     assert.ok(args.every(arg => !arg.includes('synthetic-pat')));
@@ -64,10 +67,43 @@ async function repos(t, deep = false) {
     }
   });
   const repo = new GitRepository(isolated, executable);
-  const base = await repo.pin(url, 'main', branch, 'synthetic-pat', signal);
+  const base = await repo.pin(remoteUrl, 'main', branch, 'synthetic-pat', signal);
   await repo.checkout(base, branch, signal);
   assert.equal(base, git(origin, 'rev-parse', 'HEAD'));
-  return { root, origin, isolated, repo, base, operations };
+  return { root, origin, isolated, repo, base, caFile, operations };
+}
+
+for (const [protocol, remoteUrl] of [
+  ['https', url],
+  ['http', 'http://gitlab.example.test:8929/git=lab/group/project.git'],
+]) {
+  test('fetches and pushes over ' + protocol.toUpperCase() + ' with URL-scoped authentication', async t => {
+    const { origin, isolated, repo, base, caFile, operations } = await repos(t, { remoteUrl });
+    const configKey = 'http.' + remoteUrl + '.';
+    git(isolated, 'config', configKey + 'followRedirects', 'true');
+    if (protocol === 'https') git(isolated, 'config', configKey + 'sslVerify', 'false');
+
+    await repo.push(remoteUrl, branch, base, 'synthetic-pat', signal);
+    assert.deepEqual(operations, ['fetch', 'push']);
+    assert.equal(git(origin, 'rev-parse', 'refs/heads/' + branch), base);
+    assert.equal(transport.gitTlsOptions.mock.callCount(), protocol === 'https' ? 2 : 0);
+
+    for (const call of transport.runRemoteGit.mock.calls) {
+      const [file, args, cwd, env, , remote, operation] = call.arguments;
+      assert.equal(env.GIT_ALLOW_PROTOCOL, protocol);
+      const encodedToken = Buffer.from('oauth2:synthetic-pat').toString('base64');
+      assert.ok(args.every(arg => !arg.includes(encodedToken)));
+      const configArgs = args.slice(0, args.indexOf(operation));
+      const option = key => execFileSync(file, [...configArgs, 'config', '--get-urlmatch', key, remote], {
+        cwd, env, encoding: 'utf8', windowsHide: true,
+      }).trimEnd();
+      assert.equal(option('http.followRedirects'), 'false');
+      if (protocol === 'https') {
+        assert.equal(option('http.sslVerify'), 'true');
+        assert.equal(option('http.sslCAInfo'), caFile);
+      }
+    }
+  });
 }
 
 test('fixes the base, commits the verified tree, and pushes only the recorded SHA', async t => {
@@ -279,7 +315,7 @@ test('copies the original base to a fresh repo when the prior checkout index is 
 
 test('prepares and commits in Windows workspaces with a long isolated Git config path',
   { skip: process.platform !== 'win32' }, async t => {
-    const { isolated, repo, base } = await repos(t, true);
+    const { isolated, repo, base } = await repos(t, { deep: true });
     assert.ok(join(isolated, '.git', 'symphony-global-config').length > 260);
     assert.equal(await repo.pinnedBase(signal), base);
     await writeFile(join(isolated, 'new.txt'), 'verified change\n');

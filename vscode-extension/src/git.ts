@@ -359,21 +359,27 @@ export class GitRepository {
   private async remote(url: string, token: string, operation: 'fetch' | 'push', args: string[], signal: AbortSignal,
     beforeWrite?: () => Promise<void>) {
     await this.assertPath();
-    const tls = await gitTlsOptions(this.executable, this.path, url, cleanEnvironment(), signal);
+    const protocol = new URL(url).protocol;
+    if (protocol !== 'http:' && protocol !== 'https:') throw new Error('GitLab Git 網址須使用 HTTP 或 HTTPS。');
+    const isHttps = protocol === 'https:';
+    const tls = isHttps ? await gitTlsOptions(this.executable, this.path, url, cleanEnvironment(), signal) : [];
     const auth = 'Authorization: Basic ' + Buffer.from('oauth2:' + token, 'utf8').toString('base64');
-    const options = [...tls, ['http.' + url + '.extraHeader', auth]];
-    const env = { ...this.environment(), LC_ALL: 'C', GIT_CONFIG_COUNT: String(options.length) };
-    const authEnv: NodeJS.ProcessEnv = env;
+    const urlConfig = 'http.' + url + '.';
+    const options: [string, string][] = [...tls, [urlConfig + 'extraHeader', auth], [urlConfig + 'followRedirects', 'false']];
+    if (isHttps) options.push([urlConfig + 'sslVerify', 'true']);
+    const env: NodeJS.ProcessEnv = {
+      ...this.environment(), LC_ALL: 'C', GIT_ALLOW_PROTOCOL: protocol.slice(0, -1), GIT_CONFIG_COUNT: String(options.length),
+    };
     options.forEach(([key, value], index) => {
-      authEnv['GIT_CONFIG_KEY_' + index] = key;
-      authEnv['GIT_CONFIG_VALUE_' + index] = value;
+      env['GIT_CONFIG_KEY_' + index] = key;
+      env['GIT_CONFIG_VALUE_' + index] = value;
     });
     await beforeWrite?.();
     await this.assertPath();
     signal.throwIfAborted();
     await runRemoteGit(this.executable, [
       ...this.gitOptions(), '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'credential.helper=',
-      '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', operation, ...args,
-    ], this.path, authEnv, signal, url, operation);
+      operation, ...args,
+    ], this.path, env, signal, url, operation);
   }
 }

@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { GitLabClient, cloneUrl, issueUrl, selectColumns, withVerification, workpadBody } = require('../out/gitlab');
+const { GitLabClient, cloneUrl, issueUrl, mrUrl, normalizeBaseUrl, selectColumns, withVerification, workpadBody } = require('../out/gitlab');
 
 const base = 'https://gitlab.example.test/gitlab';
+const httpBase = 'http://gitlab.example.test:8929/gitlab';
 const token = 'synthetic-pat';
 const board = { id: 'gid://gitlab/Board/12', name: 'Development' };
 const id = number => 'gid://gitlab/List/' + number;
@@ -110,28 +111,89 @@ test('rejects errors inside successful GraphQL HTTP responses', async () => {
   await assert.rejects(gitlab.lists(config), error => /GraphQL/.test(error.message) && !error.message.includes(token));
 });
 
-test('uses a scoped PAT and canonical Git URL while refusing redirects', async () => {
-  const requests = [];
-  const clone = base + '/group/project.git';
-  const gitlab = new GitLabClient(base, token, async (url, options) => {
-    requests.push(url);
-    assert.equal(options.headers['PRIVATE-TOKEN'], token);
-    assert.equal(options.redirect, 'manual');
-    if (url.endsWith('/personal_access_tokens/self')) return rest({ active: true, revoked: false, scopes: ['api'], user_id: 5 });
-    if (url.endsWith('/projects/group%2Fproject')) return rest({
-      id: 23, path_with_namespace: 'group/project', http_url_to_repo: clone, default_branch: 'main',
+test('normalizes complete GitLab site URLs for HTTP and HTTPS', () => {
+  assert.equal(normalizeBaseUrl(' HTTP://GITLAB.example.test:8929/gitlab/// '), httpBase);
+  assert.equal(normalizeBaseUrl(' https://GITLAB.example.test/gitlab/ '), base);
+});
+
+test('rejects malformed GitLab site addresses before connecting', async t => {
+  const invalid = [
+    ['missing scheme', 'gitlab.example.test'],
+    ['missing slashes', 'https:gitlab.example.test'],
+    ['missing authority', 'http:///gitlab.example.test'],
+    ['unsupported protocol', 'ssh://gitlab.example.test'],
+    ['invalid port', 'http://gitlab.example.test:65536/gitlab'],
+    ['embedded credentials', 'http://user:secret@gitlab.example.test'],
+    ['empty user info', 'https://@gitlab.example.test'],
+    ['query string', 'http://gitlab.example.test/gitlab?example=value'],
+    ['empty query string', 'https://gitlab.example.test/gitlab?'],
+    ['fragment', 'http://gitlab.example.test/gitlab#fragment'],
+    ['empty fragment', 'https://gitlab.example.test/gitlab#'],
+  ];
+  for (const [name, address] of invalid) {
+    await t.test(name, () => assert.throws(() => normalizeBaseUrl(address), /站台網址/));
+  }
+});
+
+for (const [protocol, site] of [['HTTPS', base], ['HTTP', httpBase]]) {
+  test('uses a scoped PAT over ' + protocol + ' and refuses redirects', async () => {
+    const requests = [];
+    const projectUrl = site + '/group/project';
+    const project = { id: 23, path: 'group/project', cloneUrl: projectUrl + '.git' };
+    const tokenUrl = site + '/api/v4/personal_access_tokens/self';
+    const projectApiUrl = site + '/api/v4/projects/group%2Fproject';
+    const graphUrl = site + '/api/graphql';
+    const issueApiUrl = site + '/api/v4/projects/23/issues/42';
+    const gitlab = new GitLabClient(site + '/', token, async (url, options) => {
+      requests.push([url, options.method, options.redirect, options.headers['PRIVATE-TOKEN'], options.headers.Authorization]);
+      if (url === tokenUrl) return rest({ active: true, revoked: false, scopes: ['api'], user_id: 5 });
+      if (url === projectApiUrl) return rest({
+        id: project.id, path_with_namespace: project.path, http_url_to_repo: project.cloneUrl, default_branch: 'main',
+      });
+      if (url === graphUrl) return graph({ project: { boards: page([board]) } });
+      return new Response(null, { status: 302, headers: { location: 'https://elsewhere.test' } });
     });
-    return new Response(null, { status: 302, headers: { location: 'https://elsewhere.test' } });
+    const connected = await gitlab.connect(project.path);
+    assert.deepEqual(connected, { baseUrl: site, projectId: project.id, projectPath: project.path, userId: 5 });
+    assert.deepEqual(await gitlab.boards(connected), [board]);
+    assert.equal(issueUrl(connected, 42), projectUrl + '/-/issues/42');
+    assert.equal(mrUrl(connected, 7), projectUrl + '/-/merge_requests/7');
+    assert.equal(cloneUrl(connected, project), project.cloneUrl);
+
+    const differentPort = new URL(project.cloneUrl);
+    differentPort.port = '8081';
+    const differentProtocol = protocol === 'HTTPS' ? 'http:' : 'https:';
+    const mismatches = [
+      { id: 24 },
+      { path: 'group/other' },
+      { cloneUrl: project.cloneUrl.replace('gitlab.example.test', 'elsewhere.test') },
+      { cloneUrl: project.cloneUrl.replace(/^https?:/, differentProtocol) },
+      { cloneUrl: differentPort.href },
+      { cloneUrl: project.cloneUrl.replace('/project.git', '/other.git') },
+    ];
+    for (const mismatch of mismatches) {
+      assert.throws(() => cloneUrl(connected, { ...project, ...mismatch }), /正式站台網址/);
+    }
+    await assert.rejects(gitlab.issue(23, 42), { message: /正式站台網址.*HTTP 302/ });
+    assert.deepEqual(requests, [
+      [tokenUrl, 'GET', 'manual', token, undefined],
+      [projectApiUrl, 'GET', 'manual', token, undefined],
+      [graphUrl, 'POST', 'manual', undefined, 'Bearer ' + token],
+      [issueApiUrl, 'GET', 'manual', token, undefined],
+    ]);
+
+    const readOnly = new GitLabClient(site, token,
+      async () => rest({ active: true, revoked: false, scopes: ['read_api'], user_id: 5 }));
+    await assert.rejects(readOnly.userId(), /api 範圍/);
   });
-  const connected = await gitlab.connect('group/project');
-  assert.equal(connected.projectId, 23);
-  assert.equal(issueUrl(connected, 42), base + '/group/project/-/issues/42');
-  assert.throws(() => cloneUrl(connected, { id: 23, path: 'group/project', cloneUrl: 'https://elsewhere.test/project.git' }), /網址已變更/);
-  await assert.rejects(gitlab.issue(23, 42), /HTTP 302/);
-  assert.equal(requests.length, 3);
-  const readOnly = new GitLabClient(base, token,
-    async () => rest({ active: true, revoked: false, scopes: ['read_api'], user_id: 5 }));
-  await assert.rejects(readOnly.userId(), /api 範圍/);
+}
+
+test('reports GitLab connection errors for the configured protocol', async () => {
+  const fail = async () => { throw new Error(token); };
+  await assert.rejects(new GitLabClient(httpBase, token, fail).userId(),
+    { message: '無法連線到 GitLab，請確認站台網址與網路。' });
+  await assert.rejects(new GitLabClient(base, token, fail).userId(),
+    { message: '無法連線到 GitLab，請確認網路與 HTTPS 憑證。' });
 });
 
 test('updates only the marked Workpad owned by the active account', async () => {

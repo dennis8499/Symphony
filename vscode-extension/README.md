@@ -6,12 +6,14 @@
 
 1. 在 Windows 桌面版 VS Code 1.100 以上，使用「從 VSIX 安裝」載入擴充套件，並開啟受信任的本機資料夾。
 2. 安裝 Git for Windows 2.32 以上並設定 Git 提交者姓名及電子郵件。準備具 App Server 介面的原生 Codex CLI 0.170.0 以上，完成 Codex 登入和 Windows 沙箱設定。
-3. 在 **Symphony GitLab Board** 側欄選擇 **設定 GitLab 看板**。輸入 HTTPS 網址、專案 ID 或完整路徑，以及範圍為 `api` 的 Personal Access Token。帳號須能移動 Issue、推送功能分支及建立 MR。權杖保存在 VS Code SecretStorage。
+3. 在 **Symphony GitLab Board** 側欄選擇 **設定 GitLab 看板**。輸入 GitLab 正式站台網址、專案 ID 或完整路徑，以及範圍為 `api` 的 Personal Access Token。帳號須能移動 Issue、推送功能分支及建立 MR。權杖保存在 VS Code SecretStorage。
 4. 選擇專案看板和三個欄位。待辦可使用 `Open` 或標籤欄位，處理中及待審各使用一個不同的標籤欄位。
 5. 在 **執行紀錄** 選擇 **選擇 Codex CLI**，指定已登入的原生 `codex.exe`。也可在首次執行時選擇。
 6. 在目標倉庫的預設分支提交 `WORKFLOW.md`。可在 VS Code 工作區設定 `symphonyGitLabBoard.workflowPath`，指定同一提交中的倉庫相對路徑。
 
-自管站台若使用內部 CA，請讓 VS Code Extension Host 和 Git 信任該 CA。可在啟動 VS Code 前設定 `NODE_EXTRA_CA_CERTS`。Git 使用 Schannel 時可將 CA 加入 Windows 信任庫，使用 OpenSSL 時可設定站台的 `http.sslCAInfo`。
+站台網址可使用 HTTP 或 HTTPS，也可含連接埠和部署子路徑，例如 `https://gitlab.example.com` 或 `http://gitlab.example.test:8929/gitlab`。GitLab 公告的專案 Git 網址須符合所填站台及協定。HTTP 會以未加密的連線傳送權杖。
+
+HTTPS 自管站台若使用內部 CA，請讓 VS Code Extension Host 和 Git 信任該 CA。可在啟動 VS Code 前設定 `NODE_EXTRA_CA_CERTS`。Git 使用 Schannel 時可將 CA 加入 Windows 信任庫，使用 OpenSSL 時可設定站台的 `http.sslCAInfo`。
 
 ## 目標倉庫的工作流程
 

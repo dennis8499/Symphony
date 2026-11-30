@@ -318,17 +318,21 @@ class BoardExtension {
     this.configuring = true;
     try {
       const previous = this.connection();
-      const baseUrl = await vscode.window.showInputBox({
-        title: 'GitLab HTTPS 站台', value: previous?.baseUrl, ignoreFocusOut: true,
+      const address = await vscode.window.showInputBox({
+        title: 'GitLab 站台網址（HTTP 或 HTTPS）', value: previous?.baseUrl, ignoreFocusOut: true,
+        placeHolder: 'https://gitlab.example.com 或 http://gitlab.example.test:8929/gitlab',
         validateInput: value => { try { normalizeBaseUrl(value); } catch (error) { return safeError(error); } },
       });
-      if (baseUrl === undefined) return;
+      if (address === undefined) return;
+      const baseUrl = normalizeBaseUrl(address);
       const project = await vscode.window.showInputBox({
         title: 'GitLab 專案 ID 或完整路徑', value: previous?.projectPath, placeHolder: 'group/project', ignoreFocusOut: true,
       });
       if (project === undefined) return;
-      const input = await vscode.window.showInputBox({ title: '具 api 範圍的 GitLab Personal Access Token',
-        password: true, ignoreFocusOut: true });
+      const input = await vscode.window.showInputBox({
+        title: '具 api 範圍的 GitLab Personal Access Token', password: true, ignoreFocusOut: true,
+        prompt: baseUrl.startsWith('http://') ? 'HTTP 會以未加密的連線傳送權杖。' : undefined,
+      });
       if (input === undefined) return;
       const token = input.trim();
       const client = new GitLabClient(baseUrl, token);

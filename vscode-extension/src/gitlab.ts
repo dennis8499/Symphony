@@ -100,7 +100,7 @@ export class GitLabHttpError extends Error {
   constructor(readonly status: number) {
     const reason = status === 401 || status === 403 ? '權杖無效或帳號權限不足'
       : status === 404 ? '資源不存在或帳號無法讀取'
-      : status >= 300 && status < 400 ? '站台重新導向，請使用 GitLab 的正式 HTTPS 網址'
+      : status >= 300 && status < 400 ? '站台重新導向，請使用 GitLab 的正式站台網址'
       : status === 429 ? '請求過於頻繁，請稍後重試' : 'GitLab 未接受請求';
     super(reason + '（HTTP ' + status + '）。');
   }
@@ -112,15 +112,17 @@ export function isRejectedWrite(error: unknown): boolean {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  try {
-    const url = new URL(raw.trim());
-    if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) {
+  const input = raw.trim();
+  const authority = /^https?:\/\/([^/]+)/i.exec(input)?.[1];
+  if (authority && !authority.includes('@') && !/[\\?#\r\n\t]/.test(input)) {
+    try {
+      const url = new URL(input);
       return url.origin + url.pathname.replace(/\/+$/, '');
+    } catch {
+      // Use the same setup guidance for invalid addresses.
     }
-  } catch {
-    // Display the same setup guidance for an invalid URL or protocol.
   }
-  throw new Error('請輸入 GitLab 的 HTTPS 站台網址。');
+  throw new Error('請輸入 GitLab 的完整 HTTP 或 HTTPS 站台網址。');
 }
 
 function object(value: unknown): Dict {
@@ -264,7 +266,7 @@ export function mrUrl(connection: Connection, iid: number): string {
 export function cloneUrl(connection: Connection, project: Project): string {
   const expected = projectUrl(connection) + '.git';
   if (project.id !== connection.projectId || project.path !== connection.projectPath || project.cloneUrl !== expected) {
-    throw new Error('GitLab 專案路徑或 HTTPS Git 網址已變更，請重新設定看板。');
+    throw new Error('GitLab 專案路徑或 Git 網址已變更，請使用 GitLab 的正式站台網址重新設定看板。');
   }
   return expected;
 }
@@ -644,7 +646,9 @@ export class GitLabClient {
       });
     } catch {
       signal?.throwIfAborted();
-      throw new Error(timeout.aborted ? 'GitLab 請求逾時。' : '無法連線到 GitLab，請確認網路與 HTTPS 憑證。');
+      if (timeout.aborted) throw new Error('GitLab 請求逾時。');
+      const checks = this.baseUrl.startsWith('https://') ? '網路與 HTTPS 憑證' : '站台網址與網路';
+      throw new Error('無法連線到 GitLab，請確認' + checks + '。');
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
