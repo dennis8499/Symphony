@@ -1,0 +1,99 @@
+:root {
+  color-scheme: light dark;
+  --border: var(--vscode-panel-border, var(--vscode-editorWidget-border));
+  --muted: var(--vscode-descriptionForeground);
+  --surface: var(--vscode-sideBar-background);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+  font: var(--vscode-font-size) var(--vscode-font-family);
+}
+
+[hidden] { display: none !important; }
+
+button, input, select {
+  font: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, var(--border));
+  border-radius: 4px;
+  padding: 6px 9px;
+}
+
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: var(--vscode-list-hoverBackground); }
+button:disabled { cursor: default; opacity: .55; }
+:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
+
+button.primary {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border-color: var(--vscode-button-border, transparent);
+}
+
+button.primary:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
+
+.shell { height: 100vh; display: flex; flex-direction: column; }
+.masthead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; }
+h1, h2 { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 1.35em; }
+h2 { font-size: 1.55em; }
+
+.toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.toolbar button { max-width: 100%; overflow-wrap: anywhere; }
+
+.tabs { display: flex; gap: 8px; padding: 0 20px; border-bottom: 1px solid var(--border); }
+.tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: inherit; }
+.tabs [aria-selected="true"] { border-bottom-color: var(--vscode-focusBorder); font-weight: 600; }
+
+.workspace { display: grid; grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr); min-height: 0; flex: 1; }
+.list-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); background: var(--surface); }
+.list-controls { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.list-controls input { width: 100%; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: end; }
+.filter { display: flex; flex-direction: column; gap: 3px; max-width: 100%; }
+.filter span { color: var(--muted); font-size: .9em; }
+.filter select { max-width: min(100%, 240px); text-overflow: ellipsis; }
+.facet { display: flex; gap: 4px; align-items: end; min-width: 0; }
+
+.rows { overflow: auto; min-height: 0; flex: 1; list-style: none; padding: 0; margin: 0; }
+.row {
+  position: relative;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  border-inline-start: 3px solid transparent;
+}
+.row.selected { border-inline-start-color: var(--vscode-focusBorder); }
+.row:hover { background: var(--vscode-list-hoverBackground); }
+.row-title { display: block; background: transparent; border: 0; padding: 4px 2px; text-align: start; font-weight: 600; overflow-wrap: anywhere; }
+.row .preview { margin-top: 5px; font-size: .9em; padding: 3px 6px; }
+.project, .row-meta { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.row-meta { margin-top: 3px; }
+.list-status { border-top: 1px solid var(--border); padding: 8px 14px 12px; }
+.status { color: var(--muted); margin: 4px 0 8px; overflow-wrap: anywhere; }
+.error { color: var(--vscode-errorForeground); }
+
+.detail-pane { min-width: 0; overflow: auto; padding: 20px; }
+.detail-info { display: grid; gap: 6px; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 16px 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.description { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px 0; border-top: 1px solid var(--border); line-height: 1.55; }
+.actions { margin-top: 10px; }
+.back { display: none; margin-bottom: 12px; }
+.welcome { padding: 12px 20px; }
+
+@media (max-width: 720px) {
+  .masthead { align-items: start; flex-direction: column; }
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .list-pane { border-right: 0; }
+  .detail-pane { display: none; }
+  .show-detail .list-pane { display: none; }
+  .show-detail .detail-pane { display: block; }
+  .back { display: inline-block; }
+}

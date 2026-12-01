@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { GitLabClient, cloneUrl, issueUrl, mrUrl, normalizeBaseUrl, selectColumns, withVerification, workpadBody } = require('../out/gitlab');
+const fixture = require('./gitlab-fixture.cjs');
 
 const base = 'https://gitlab.example.test/gitlab';
 const httpBase = 'http://gitlab.example.test:8929/gitlab';
@@ -18,6 +19,71 @@ const closed = { id: id(16), title: 'Closed', listType: 'closed', position: null
 const issue = { iid: 42, title: 'Add fixture', state: 'opened', labels: ['Bug'], confidential: false };
 const rest = data => Response.json(data);
 const graph = data => Response.json({ data });
+
+test('group pages keep same-numbered work in distinct projects and omit external projects', async () => {
+  const group = { id: 4, fullPath: 'group' };
+  const paths = ['group/first', 'group/subgroup/second', 'group-other/shared'];
+  const client = new GitLabClient(base, token, async request => {
+    const url = new URL(request);
+    assert.equal(url.pathname, '/gitlab/api/v4/groups/4/issues');
+    assert.equal(url.searchParams.get('scope'), 'assigned_to_me');
+    assert.equal(url.searchParams.get('per_page'), '100');
+    return rest(paths.map((path, index) => ({
+      ...issue, id: 101 + index, project_id: 22 + index, references: { full: path + '#42' },
+    })));
+  });
+  const result = await client.groupIssuesPage(group, { scope: 'assigned_to_me', state: 'opened' });
+  assert.deepEqual(result.items.map(item => [item.projectId, item.projectPath, item.iid]), [
+    [22, paths[0], 42],
+    [23, paths[1], 42],
+  ]);
+});
+
+test('Group MR roles use the authenticated user and keep deleted fork history under the target project', async () => {
+  const requested = [];
+  const client = new GitLabClient(base, fixture.token, async (request, options) => {
+    requested.push(new URL(request));
+    return fixture.fixtureResponse(request, options);
+  });
+  const group = { id: 4, fullPath: 'team' };
+  const reviewer = await client.groupMergeRequestsPage(group, 5, { role: 'reviewer', state: 'opened' });
+  assert.deepEqual(reviewer.items.map(item => [item.projectId, item.iid, item.draft]), [[22, 7, true]]);
+  assert.equal(requested.at(-1).searchParams.get('reviewer_id'), '5');
+  assert.equal(requested.at(-1).searchParams.get('assignee_id'), null);
+  const assigned = await client.groupMergeRequestsPage(group, 5, { role: 'assigned', state: 'opened' });
+  assert.deepEqual(assigned.items.map(item => [item.projectId, item.iid]), [[23, 7]]);
+  assert.equal(requested.at(-1).searchParams.get('assignee_id'), '5');
+  assert.equal(requested.at(-1).searchParams.get('reviewer_id'), null);
+  const merged = await client.groupMergeRequestsPage(group, 5, { role: 'all', state: 'merged' });
+  assert.deepEqual(merged.items.map(item => [item.projectId, item.iid]), [[23, 8]]);
+  assert.equal(requested.at(-1).searchParams.get('scope'), 'all');
+  assert.equal(requested.at(-1).searchParams.get('non_archived'), 'true');
+  const { detail, project } = await client.groupWorkDetail(group, merged.items[0]);
+  assert.equal(project.path, 'team/subgroup/second');
+  assert.equal(detail.id, 203);
+  assert.equal(detail.state, 'merged');
+});
+
+test('Group details stop on mismatched project paths or changed work item identity', async () => {
+  const group = { id: 4, fullPath: 'team' };
+  const route = [];
+  let moved = false;
+  const client = new GitLabClient(base, fixture.token, async (request, options) => {
+    const path = new URL(request).pathname;
+    route.push(path);
+    if (moved && path.endsWith('/projects/22')) {
+      return rest({ id: 22, path_with_namespace: 'unrelated/first', http_url_to_repo: base + '/unrelated/first.git' });
+    }
+    if (path.endsWith('/projects/22/issues/42')) return rest({ ...fixture.issues[0], id: 2000 });
+    return fixture.fixtureResponse(request, options);
+  });
+  const { items: [item] } = await client.groupIssuesPage(group, { scope: 'all', state: 'opened' });
+  await assert.rejects(client.groupWorkDetail(group, item), /資料格式/);
+  moved = true;
+  const count = route.length;
+  await assert.rejects(client.groupWorkDetail(group, item), /專案已變更/);
+  assert.deepEqual(route.slice(count), ['/gitlab/api/v4/projects/22']);
+});
 
 function writeStateFixture(body = workpadBody('current')) {
   const sha = 'a'.repeat(40);

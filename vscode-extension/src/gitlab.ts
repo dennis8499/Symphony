@@ -54,6 +54,39 @@ export interface GitLabGroup {
   fullPath: string;
 }
 
+export type WorkGroup = Pick<GitLabGroup, 'id' | 'fullPath'>;
+export type IssueQuery = { scope: 'assigned_to_me' | 'all'; state: 'opened' | 'closed' | 'all' };
+export type MrQuery = {
+  role: 'all' | 'reviewer' | 'assigned';
+  state: IssueQuery['state'] | 'merged';
+};
+
+export interface WorkOption { id: number; title: string }
+
+interface WorkIdentity {
+  id: number;
+  projectId: number;
+  projectPath: string;
+}
+
+export interface WorkIssue extends WorkIdentity, IssueCard {
+  kind: 'issue';
+  labels: string[];
+  assignees: string[];
+  milestone?: WorkOption;
+}
+
+export interface WorkMr extends WorkIdentity, MergeRequestChoice {
+  kind: 'mr';
+  source?: string;
+  target?: string;
+  draft: boolean;
+}
+
+export type WorkItem = WorkIssue | WorkMr;
+export type WorkKind = WorkItem['kind'];
+export type WorkDetail = WorkItem & { description: string };
+
 export type ProjectChoice = Pick<Project, 'id' | 'path'>;
 
 export interface MergeRequestChoice {
@@ -214,6 +247,44 @@ function parseIssue(value: unknown): IssueCard {
     confidential: typeof data.confidential === 'boolean' ? data.confidential : undefined };
 }
 
+function parseGroup(value: unknown): GitLabGroup {
+  const fields = object(value);
+  return { id: positiveId(fields.id), name: requiredString(fields.name), fullPath: namespacePath(fields.full_path) };
+}
+
+function parseWorkOption(value: unknown): WorkOption {
+  const fields = object(value);
+  return { id: positiveId(fields.id), title: requiredString(fields.title) };
+}
+
+function parseWorkItem(value: unknown, kind: WorkKind): WorkItem {
+  const fields = object(value);
+  const iid = positiveId(fields.iid);
+  const projectId = positiveId(fields.project_id);
+  const suffix = (kind === 'issue' ? '#' : '!') + iid;
+  const reference = requiredString(object(fields.references).full);
+  if (!reference.endsWith(suffix)) throw invalidData();
+  const identity = { id: positiveId(fields.id), projectId, projectPath: namespacePath(reference.slice(0, -suffix.length)) };
+  if (kind === 'issue') {
+    return {
+      kind, ...identity, ...parseIssue(fields),
+      labels: array(fields.labels ?? []).map(requiredString),
+      assignees: array(fields.assignees ?? (fields.assignee ? [fields.assignee] : [])).map(value => {
+        const user = object(value);
+        return requiredString(user.name || user.username);
+      }),
+      milestone: fields.milestone == null ? undefined : parseWorkOption(fields.milestone),
+    };
+  }
+  if (positiveId(fields.target_project_id) !== projectId) throw invalidData();
+  return {
+    kind, ...identity, iid, title: requiredString(fields.title), state: requiredString(fields.state),
+    source: typeof fields.source_branch === 'string' ? fields.source_branch : undefined,
+    target: typeof fields.target_branch === 'string' ? fields.target_branch : undefined,
+    draft: fields.draft === true || fields.work_in_progress === true,
+  };
+}
+
 function parseList(value: unknown): BoardList {
   const data = object(value);
   const kind = data.listType;
@@ -361,15 +432,96 @@ export class GitLabClient {
     const groups = new Map<number, GitLabGroup>();
     let cursor: string | undefined;
     for (let count = 0; count < groupPageLimit; count++) {
-      const page: Page<GitLabGroup> = await this.directoryPage('/groups', { all_available: 'false' }, value => {
-        const fields = object(value);
-        return { id: positiveId(fields.id), name: requiredString(fields.name), fullPath: namespacePath(fields.full_path) };
-      }, cursor, signal);
+      const page: Page<GitLabGroup> = await this.directoryPage('/groups', { all_available: 'false' }, parseGroup, cursor, signal);
       for (const group of page.items) groups.set(group.id, group);
       if (!page.next) return [...groups.values()];
       cursor = page.next;
     }
     throw new Error('GitLab Group 清單超過 ' + groupPageLimit + ' 頁，無法載入完整清單。');
+  }
+
+  async group(groupId: number, signal?: AbortSignal): Promise<GitLabGroup> {
+    const { data } = await this.rest('GET', '/groups/' + positiveId(groupId) + '?with_projects=false', signal);
+    const group = parseGroup(data);
+    if (group.id !== groupId) throw invalidData();
+    return group;
+  }
+
+  groupIssuesPage(group: WorkGroup, query: IssueQuery, cursor?: string, signal?: AbortSignal): Promise<Page<WorkIssue>> {
+    return this.groupWorkPage(group, 'issues', { scope: query.scope, state: query.state },
+      item => parseWorkItem(item, 'issue') as WorkIssue, cursor, signal);
+  }
+
+  groupMergeRequestsPage(group: WorkGroup, userId: number, query: MrQuery, cursor?: string,
+    signal?: AbortSignal): Promise<Page<WorkMr>> {
+    const filters: Record<string, string> = { scope: 'all', state: query.state };
+    if (query.role !== 'all') filters[query.role === 'reviewer' ? 'reviewer_id' : 'assignee_id'] = String(positiveId(userId));
+    return this.groupWorkPage(group, 'merge_requests', filters,
+      item => parseWorkItem(item, 'mr') as WorkMr, cursor, signal);
+  }
+
+  private async groupWorkPage<T extends WorkItem>(group: WorkGroup, route: 'issues' | 'merge_requests',
+    filters: Record<string, string>, parse: (value: unknown) => T, cursor?: string, signal?: AbortSignal): Promise<Page<T>> {
+    const path = namespacePath(group.fullPath);
+    const page = await this.directoryPage('/groups/' + positiveId(group.id) + '/' + route,
+      { ...filters, non_archived: 'true' }, parse, cursor, signal);
+    return { ...page, items: page.items.filter(item => item.projectPath.startsWith(path + '/')) };
+  }
+
+  async groupWorkDetail(group: WorkGroup, item: WorkItem, signal?: AbortSignal): Promise<{ detail: WorkDetail; project: Project }> {
+    signal?.throwIfAborted();
+    const project = await this.project(item.projectId, signal);
+    signal?.throwIfAborted();
+    if (project.id !== item.projectId || project.path !== item.projectPath
+      || !project.path.startsWith(namespacePath(group.fullPath) + '/')) {
+      throw new Error('GitLab 專案已變更，請重新整理 Group 清單。');
+    }
+    const path = item.kind === 'issue' ? 'issues' : 'merge_requests';
+    const { data } = await this.rest('GET', '/projects/' + project.id + '/' + path + '/' + positiveId(item.iid), signal);
+    const current = parseWorkItem(data, item.kind);
+    if (current.id !== item.id || current.iid !== item.iid || current.projectId !== project.id
+      || current.projectPath !== project.path) throw invalidData();
+    return { detail: { ...current, description: markdown(object(data).description ?? null) }, project };
+  }
+
+  groupMilestonesPage(groupId: number, cursor?: string, signal?: AbortSignal): Promise<Page<WorkOption>> {
+    return this.directoryPage('/groups/' + positiveId(groupId) + '/milestones', { include_descendants: 'true' },
+      parseWorkOption, cursor, signal);
+  }
+
+  groupBoardsPage(groupId: number, cursor?: string, signal?: AbortSignal): Promise<Page<WorkOption>> {
+    return this.directoryPage('/groups/' + positiveId(groupId) + '/boards', {}, value => {
+      const board = object(value);
+      const id = positiveId(board.id);
+      return { id, title: typeof board.name === 'string' && board.name.trim() ? board.name : '看板 #' + id };
+    }, cursor, signal);
+  }
+
+  async groupBoardListsPage(group: WorkGroup, id: number, after?: string, signal?: AbortSignal): Promise<Page<string>> {
+    const boardId = 'gid://gitlab/Board/' + positiveId(id);
+    const query = 'query SymphonyGroupBoardLists($path: ID!, $board: BoardID!, $after: String) {' +
+      ' group(fullPath: $path) { board(id: $board) { id hideBacklogList hideClosedList lists(first: 100, after: $after)' +
+      ' { nodes { id listType } pageInfo { hasNextPage endCursor } } } } }';
+    const data = await this.graphql(query, { path: namespacePath(group.fullPath), board: boardId, after }, signal);
+    const board = object(object(data.group).board);
+    if (globalId(board.id, 'Board') !== boardId) throw invalidData();
+    const page = parsePage(board.lists, value => {
+      const item = object(value);
+      return { id: globalId(item.id, 'List'), type: requiredString(item.listType).toLowerCase() };
+    });
+    const visible = page.items.filter(item =>
+      !(item.type === 'backlog' && board.hideBacklogList === true) && !(item.type === 'closed' && board.hideClosedList === true));
+    return { items: visible.map(item => item.id), next: page.next };
+  }
+
+  async groupBoardIssuesPage(listId: string, after?: string, signal?: AbortSignal): Promise<Page<number>> {
+    const query = 'query SymphonyGroupBoardIssues($list: ListID!, $after: String) {' +
+      ' boardList(id: $list) { id issues(first: 100, after: $after) {' +
+      ' nodes { id } pageInfo { hasNextPage endCursor } } } }';
+    const data = await this.graphql(query, { list: globalId(listId, 'List'), after }, signal);
+    const list = object(data.boardList);
+    if (globalId(list.id, 'List') !== listId) throw invalidData();
+    return parsePage(list.issues, item => globalIdNumber(object(item).id, 'Issue'));
   }
 
   listGroupProjectsPage(groupId: number, cursor?: string, signal?: AbortSignal): Promise<Page<ProjectChoice>> {

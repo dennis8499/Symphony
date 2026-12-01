@@ -65,3 +65,37 @@ Elixir README 逐項記錄 Linear、GitHub、Jira、Asana、GitLab 和測試用 
 - **AC-08** 驗證子群組、外部共享排除、Repo 身分、兩種分頁標頭、回跳頁、異常 Link、部署子路徑、權限錯誤、空清單、取消與換站 PAT。**AC-09** 驗證待辦與機密限制、跨頁 MR、fork 歸屬，以及 MR 選取只寫本機設定。**AC-10** 驗證兩個工作區獨立恢復、不同範圍的相同 ID、舊版相容、Memento 回復、舊卡片與延遲 MR 回應。
 - 允許變更 `vscode-extension/src/extension.ts`、`vscode-extension/src/gitlab.ts`、`vscode-extension/package.json`、`vscode-extension/README.md`、`vscode-extension/test/gitlab.test.cjs`、`vscode-extension/test/extension.test.cjs`、`harness/PLAN.md` 及 `harness/build-log.md`。
 - 核准後附加 `TASK-07`，記錄核准版本、Git 基準和原有變更，預覽允許路徑。先觀察新增回歸測試在舊版的失敗，再執行 `npm.cmd test`、`git diff --check` 及成對路徑參數的 `harness/validate_harness.py`。若既有 Junction 測試再遇到沙箱 `EPERM`，以一般 Windows 權限單獨驗證。完成紀錄填入 `Candidate`、`Command`、`Result` 和 `Evidence`，並再次執行驗證器。實機唯讀驗證依測試環境授權執行，未執行時記錄。 [階段交付程序](PROMPTS.md#prepare)
+
+## TASK-08 / REQ-11、REQ-12、REQ-13 / AC-11、AC-12、AC-13
+
+使用者於 2026-12-01 回覆「請開始執行」，核准通過兩輪獨立唯讀最終審查的 TASK-08 v2。基準為 `main` 的 `d94875aa184804211c741788d934c1fc5369721d`，原工作樹乾淨。
+
+### Symphony VS Code 的 GitLab Group 工作台 v2
+
+在受信任的 Windows 本機 VS Code 工作區，採用 **連線 GitLab → 選擇 Group → 選取 Issue 或 MR** 的流程。清單、搜尋、預覽及唯讀詳情比照 GitlabWorkSpace 的操作方式，採用 Symphony 自己的版面和 VS Code 主題。
+
+#### 清單與詳情
+
+- 「連線 GitLab」與「選擇 Group」各有原生入口。側欄「我的工作」分成 Issue 與 MR，顯示完整專案路徑及編號，提供搜尋、重新整理和工作台入口。保留既有 `issues` 檢視與 `configure`、`selectMr` 命令。`selectMr` 從 Group 清單選取並開啟詳情。
+- Issue 預設為指派給自己的未結案項目，可切換全部及其他狀態，並依專案、標籤、里程碑或 Group Board 篩選。MR 預設為全部開啟中的項目，可切換「指定我為 Reviewer」「指派給我」及狀態。全部涵蓋 Group 與子群組中有權限讀取的未封存專案。
+- 搜尋涵蓋已載入的標題、專案路徑與編號。點列項開啟詳情，Issue 另有快速預覽。詳情顯示描述原文、狀態與相關屬性，MR 也顯示來源與目標分支及 Draft。兩者皆可在 GitLab 開啟。窄版返回清單時保留搜尋、篩選、選取和捲動位置。
+
+#### 資料與狀態
+
+- 使用 GitLab CE 16.11.10 的 Group Issue 與 MR API，每頁最多 100 筆，沿用既有分頁驗證。以類型、專案 ID 和 IID 辨識項目。MR 依目標專案歸屬，涵蓋外部 fork 及來源已刪除的歷史 MR。依完整專案路徑確認 Group 歸屬並排除外部共享。開啟詳情或外部連結前核對項目及專案身分，再組成 GitLab 網址。
+- 里程碑與 Group Board 按需讀取。Group Board 透過 REST 取得名單、GraphQL 分頁取得可見欄位的實際成員，再依全域 Issue ID 比對。清單標示部分結果。讀取失敗時保留已確認的資料，可續載、重試或清除篩選。
+- 側欄、Quick Pick 與工作台共用分頁及 60 秒快取。依工作區、正規化站台、帳號及 Group ID 保存篩選和選取。恢復 Group 時核對最新路徑，改名後重新讀取並保留偏好。切換或刷新時以請求世代淘汰舊結果，詳情和操作另核對當前選取。Webview 使用本機資源與 CSP，以文字節點呈現 GitLab 內容。擴充套件主機驗證訊息和列項，PAT 由 SecretStorage 管理。
+
+#### 執行與升級
+
+- 將登入與專案看板設定拆開保存。遷移舊連線、看板及已保存的 Group。舊設定缺 Group 時，登入狀態可直接用於選 Group。舊選取在確認帳號及專案歸屬後轉入。新 PAT 先寫入，設定保存成功後才採用並清理舊 PAT。儲存失敗時保留原連線並回復設定，回復結果不明時保留兩份憑證。
+- Issue 詳情的「執行 Symphony」自動帶入所屬專案。首次才選專案看板及待辦、處理中、待審欄位，詳情也提供重設入口。啟動前核對專案 ID、路徑及 Git URL，確認專案未封存、Issue 開啟且明確為非機密、卡片只在待辦欄位，並再次核對 Group、帳號及選取。接續既有人工核准、Workpad 和 Draft MR。確認卡片移動後使清單快取失效，保留選取。
+- 歷史執行依 `run.settings` 使用原站台、帳號、專案及看板。符合既有續行條件時，可套用同專案、同路徑和同看板修正後的欄位。
+
+#### 驗收與交付
+
+- **AC-11** 驗證子群組、跨專案同號、fork、來源已刪除的 MR、外部共享排除、Group 改名、分頁以及切換帳號、篩選和手動刷新時的過期回應。
+- **AC-12** 在 `vscode-extension` 執行 `node .\test\gitlab-fixture.cjs`，以回環介面的臨時連接埠、假 PAT 和暫存工作區進行 F5 驗收。涵蓋選 Group、兩種清單、搜尋、篩選、預覽及詳情、重開、鍵盤、窄版及高對比。自動驗證看板實際成員和 Webview 對過期或未載入項目的拒絕。
+- **AC-13** 驗證舊設定遷移與回復、專案看板重設、啟動資格、選取途中切換，以及歷史執行依原設定重試與核准。
+- 路徑為 `vscode-extension` 的 `src/{extension,gitlab,workItems,workbench}.ts`、`media/workbench.{js,css}`、`package.json`、`README.md`、`test/{gitlab.test,extension.test,gitlab-fixture}.cjs`，以及 `harness/{PLAN.md,context/phase-08.md,build-log.md}`。
+- 記錄回歸測試和 `npm.cmd test`、`git diff --check`、`python -B harness/validate_harness.py --repo .` 路徑及交付驗證。基準 187 項中 186 項通過，1 項遇 Windows 沙箱 junction `EPERM`，交付時單獨核對。真實 GitLab 寫入、提交、推送及部署各自取得授權。

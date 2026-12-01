@@ -188,3 +188,24 @@
 - Command: v3.3.2 交付審查重驗。`docker inspect`、匿名 REST GET 與唯讀 GraphQL、隔離 Chromium 實際點卡、`winapp ui list-windows --json`、`git diff --check` 與 `python -B harness/validate_harness.py --repo .`。
 - Result: 兩位獨立審查員完成第 1 輪。AC-01、AC-02 重驗通過，訪客查到同一張 #1 且正文相符。整體 2/6，換碼及 Template 舊工作保全仍阻擋。
 - Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T15:48:33+08:00 | TASK-08 | In progress
+
+- Candidate: d94875aa184804211c741788d934c1fc5369721d
+- Command: 檢查 Git 狀態、預覽核准路徑並保存在工作區外的基準。
+- Result: 使用者核准 TASK-08 v2。工作樹起始乾淨，核准範圍共 14 條路徑。
+- Evidence: harness/context/phase-08.md
+
+## 2026-12-01T16:58:03+08:00 | TASK-08 | Complete
+
+- Candidate: sha256:471aa729dc118da7397784403db2995ddb9f591ef787e3fefb3a096f85da94e4
+- Command: 從 `vscode-extension` 執行 `npm.cmd run compile`、`node --test test/extension.test.cjs test/gitlab.test.cjs` 和一般 Windows 權限的 `npm.cmd test`。以回環 fixture 和隔離 Extension Development Host 執行介面驗收。執行 `git -c core.autocrlf=false diff --check` 與 `py -3 -B harness/validate_harness.py --repo .` 路徑及紀錄驗證。
+- Result: 編譯通過。窄測 69/69、全套 204/204、介面驗收 8/8。14 條路徑皆符合核准範圍。三輪獨立審查及最後定點複核確認 AC-11 至 AC-13，已確認的阻擋缺陷均已修正與驗證。
+- Evidence: harness/context/phase-08.md
+
+## 2026-12-01T17:20:53+08:00 | TASK-08 | Complete
+
+- Candidate: sha256:bddfcd62a7c09e46350a0993cec7b3b78cb669a45726b3cb077ffe06bd2e5f38
+- Command: 執行兩輪 `delivery-review`。在擴充套件目錄以 `npm.cmd run compile`、`node --test test/extension.test.cjs test/gitlab.test.cjs`、一般 Windows 權限 `npm.cmd test` 及隔離 Extension Development Host 的本機 fixture 測試新候選。從專案根目錄執行 `git -c core.autocrlf=false diff --check` 和 `py -3 -B harness/validate_harness.py --repo .`。
+- Result: EX-003 與 CR-005 通過兩項回歸測試的紅綠對照。新候選之擴充套件窄測 71/71、全套 206/206、F5 介面驗收 8/8。第二輪兩位獨立評審確認 AC-11 至 AC-13 通過，剩餘阻擋 0 項。14 條變更路徑均符合範圍。
+- Evidence: harness/context/phase-08.md
