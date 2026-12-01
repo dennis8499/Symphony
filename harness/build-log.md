@@ -118,3 +118,73 @@
 - Evidence: vscode-extension/test/extension.test.cjs
 - Review ledger: CR-002 (P3, AC-09 and AC-10) was confirmed in round 1 as an acceptance blocker. A shared Memento acknowledgement allowed a confirmation from the former Repo to appear on the newly configured board. Round 2 verified the current connection again immediately before notification and preserved the old Repo's saved selection in its original scope. CR-001 (P2) remains VERIFIED. Independent execution and code reviews passed 3/3 required acceptance criteria with no remaining blockers. The code reviewer used the delivery-review procedure because the environment does not provide the separate review-agent skill.
 - Scope and limits: This recheck changed the MR notification guard and its regression test. Real GitLab verification was skipped pending an authorized test environment.
+
+## 2026-11-30T22:38:15+08:00 | GitLab Demo v3.2.2 第一階段手動驗收 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 本機匿名 REST 與 GraphQL 查詢、WinApp 視窗及瀏覽器正文查驗、`git diff 5b904b4 --check`。
+- Result: 公開 Demo、訪客實際開卡、VS Code 開卡及從原具名工作區重新開啟這四項驗收均通過。Issue 網址及可見正文一致。舊碼已盤點，其他用途待確認。Template 保留原視窗，待確認可安全切換。產品基準相同。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T09:31:50+08:00 | GitLab Demo v3.3.1 手動驗收 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 按核准的原容器 ID 執行 `docker start`，匿名重驗 REST／GraphQL。以 `code --new-window` 恢復 Template 單一資料夾，實測 Chrome 測試欄、Windows 同帳號加密和 Demo 掩碼欄。
+- Result: 原 GitLab 和既有 Demo 已恢復，Template 以原路徑另開，舊工作保全待核實。安全傳遞的測試值已通過並取消設定。實際換碼停在發碼前，待帳號本人登入及核對原連線回復途徑。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T09:47:14+08:00 | GitLab Demo v3.3.1 交付審查 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: `docker inspect`、匿名 REST GET 與唯讀 GraphQL、隔離 Chromium 實際點卡及正文比對、`winapp ui list-windows --json`、`git -c core.autocrlf=false diff --check` 與 `python -B harness/validate_harness.py --repo .`。
+- Result: 第一輪獨立審查完成，AC-01、AC-02 通過，共 2/6。訪客實際開啟 #1，網址、標題及 75 字元正文相符。新碼發行、設定和重開待驗，舊碼停用及 Template 舊工作保全仍阻擋。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-02 | Complete
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 核對原容器 `docker inspect`、匿名 REST 與唯讀 GraphQL、隔離 Chromium 看板實際點卡。
+- Result: 原容器及 Demo 身分相符，匿名查詢和網頁為 HTTP 200，通過 AC-01、AC-02。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-01 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 核對指定具名 Demo 視窗、工作區本機根目錄與連線設定。
+- Result: 具名工作區身分已核對，待新碼儲存後重開同檔。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-03 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 從訪客 Board 1 的 Open 點擊 #1，核對實際網址、標題與匿名 REST 正文。
+- Result: 訪客驗收通過，VS Code 的換碼後開卡與比對待驗。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-04 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 用 Chrome 合成欄、Windows CurrentUser 加解密、VS Code 掩碼欄、合成負向預檢及「沿用已儲存 PAT」查驗。
+- Result: 合成測試通過並取消；原連線可認證且回傳 Group 32。帳號持有人登入、ID 1 對應與安全重輸待核實，停在發碼前。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-05 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 查 VS Code 最近項目與已知備份，`code --new-window` 從原路徑開啟 Template 並核對「關閉資料夾」。
+- Result: 原路徑單一資料夾視窗已恢復，舊工作區有身分紀錄，舊工作保全仍待核實。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:30:25+08:00 | TASK-06 | Blocked
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: 核對工作區檔、視窗和精確 workspaceState 連線參照指紋。
+- Result: 原具名 Demo 不變，換碼後持久化及重開未驗。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
+
+## 2026-12-01T10:44:41+08:00 | TASK-02 | Complete
+
+- Candidate: 5b904b45dd067402f258548327104b0654630c18
+- Command: v3.3.2 交付審查重驗。`docker inspect`、匿名 REST GET 與唯讀 GraphQL、隔離 Chromium 實際點卡、`winapp ui list-windows --json`、`git diff --check` 與 `python -B harness/validate_harness.py --repo .`。
+- Result: 兩位獨立審查員完成第 1 輪。AC-01、AC-02 重驗通過，訪客查到同一張 #1 且正文相符。整體 2/6，換碼及 Template 舊工作保全仍阻擋。
+- Evidence: elixir/tmp/symphony-gitlab-demo-1d666831/REVIEW.md
