@@ -1,0 +1,244 @@
+import { request as httpsRequest } from "node:https";
+import type { IncomingHttpHeaders } from "node:http";
+import { issues, projects, type Issue, type Project } from "./core";
+
+export interface GitLabUser {
+  id: number;
+  username: string;
+  name: string;
+  email?: string;
+  bot?: boolean;
+}
+
+export interface Group { id: number; full_path: string; }
+export interface MergeRequest {
+  iid: number;
+  web_url: string;
+  source_project_id: number;
+  target_project_id: number;
+  source_branch: string;
+  target_branch: string;
+  sha: string | null;
+  draft: boolean;
+  state: string;
+}
+
+export interface Snapshot {
+  group: Group;
+  projects: Map<number, Project>;
+  issues: Map<string, Issue>;
+}
+
+type Query = Record<string, string | number | boolean>;
+export type Transport = (url: URL, method: string, token: string, body: string | undefined,
+  signal: AbortSignal, ca?: string) => Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>;
+
+export class GitLabError extends Error {
+  constructor(readonly status: number, readonly resource: string, readonly retryAfter?: number) {
+    super(`GitLab returned HTTP ${status} for ${resource}.`);
+  }
+  get unavailable(): boolean { return this.status === 403 || this.status === 404; }
+  get transient(): boolean { return this.status === 429 || this.status >= 500; }
+}
+
+export class TransientError extends Error {}
+
+export function instanceUrl(value: string): URL {
+  let url: URL;
+  try { url = new URL(value.trim()); } catch { throw new Error("Enter the GitLab HTTPS base URL."); }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error("Enter a GitLab HTTPS base URL without credentials or query parameters.");
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/";
+  return url;
+}
+
+function retryDelay(header: string | undefined): number | undefined {
+  if (!header) { return undefined; }
+  if (/^\d+$/.test(header)) { return Number(header) * 1000; }
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+const sendHttps: Transport = (url, method, token, body, signal, ca) => new Promise((resolve, reject) => {
+  const headers: Record<string, string | number> = { "Private-Token": token, Accept: "application/json" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = Buffer.byteLength(body);
+  }
+  const req = httpsRequest(url, { method, headers, signal, ca }, (res) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    res.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 32 * 1024 * 1024) {
+        res.destroy(new Error("GitLab response exceeds 32 MiB."));
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    res.on("error", reject);
+    res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+  });
+  req.on("error", reject);
+  req.end(body);
+});
+
+export class GitLab {
+  readonly base: URL;
+
+  constructor(url: string, private readonly token: string, private readonly ca?: string,
+    private readonly transport: Transport = sendHttps) {
+    this.base = instanceUrl(url);
+    if (!/^[\x21-\x7e]+$/.test(token)) { throw new Error("Enter a valid GitLab Personal Access Token."); }
+  }
+
+  safeLink(value: string): string | undefined {
+    try {
+      const url = new URL(value);
+      if (url.origin === this.base.origin && url.pathname.startsWith(this.base.pathname) && !url.username && !url.password) {
+        return url.href;
+      }
+    } catch { /* Invalid URLs cannot be opened. */ }
+    return undefined;
+  }
+
+  repoUrl(project: Project): string {
+    const expected = new URL(project.path.split("/").map(encodeURIComponent).join("/") + ".git", this.base);
+    const actual = new URL(project.remoteUrl);
+    if (!this.safeLink(actual.href) || actual.search || actual.hash || actual.pathname !== expected.pathname) {
+      throw new Error("The project clone URL does not match the configured GitLab instance and project path.");
+    }
+    return actual.href;
+  }
+
+  gitHeader(): string {
+    return `Authorization: Basic ${Buffer.from(`oauth2:${this.token}`).toString("base64")}`;
+  }
+
+  private async request<T>(resource: string, signal: AbortSignal, query: Query = {}, body?: object): Promise<{
+    data: T; headers: IncomingHttpHeaders;
+  }> {
+    const url = new URL(`api/v4/${resource}`, this.base);
+    for (const [key, value] of Object.entries(query)) { url.searchParams.set(key, String(value)); }
+    let response;
+    try {
+      response = await this.transport(url, body === undefined ? "GET" : "POST", this.token,
+        body === undefined ? undefined : JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(15_000)]), this.ca);
+    } catch (error) {
+      signal.throwIfAborted();
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code && /CERT|SELF_SIGNED|VERIFY|TLS/.test(code)) {
+        throw new Error("GitLab TLS validation failed. Check the server certificate and the configured CA bundle.");
+      }
+      throw new TransientError("Could not complete the GitLab request. Check the instance URL and connection.");
+    }
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error("GitLab redirected the request. Use its canonical HTTPS base URL.");
+    }
+    if (response.status < 200 || response.status >= 300) {
+      // Use the resource category rather than a server response that may contain private data.
+      throw new GitLabError(response.status, resource.split("/")[0] ?? "API", retryDelay(headerValue(response.headers["retry-after"])));
+    }
+    try { return { data: JSON.parse(response.body) as T, headers: response.headers }; }
+    catch { throw new Error("GitLab returned an invalid JSON response."); }
+  }
+
+  private async pages<T>(resource: string, signal: AbortSignal, query: Query): Promise<T[]> {
+    const items: T[] = [];
+    let page = 1;
+    while (page <= 5000) {
+      const { data, headers } = await this.request<T[]>(resource, signal, { ...query, page, per_page: 100 });
+      if (!Array.isArray(data)) { throw new Error("GitLab returned an invalid page."); }
+      items.push(...data);
+      const next = headerValue(headers["x-next-page"]);
+      const link = headerValue(headers.link);
+      if (next === "" || (next === undefined && !/rel="next"/.test(link ?? "") && (link !== undefined || data.length < 100))) {
+        return items;
+      }
+      if (next !== undefined && (!/^\d+$/.test(next) || Number(next) <= page)) {
+        throw new Error("GitLab returned a non-advancing pagination cursor.");
+      }
+      // Rebuild the URL from the original endpoint even when GitLab supplies a Link header.
+      page = next === undefined ? page + 1 : Number(next);
+    }
+    throw new Error("The GitLab result exceeds the supported pagination limit.");
+  }
+
+  async user(signal: AbortSignal): Promise<GitLabUser> {
+    const { data } = await this.request<GitLabUser & { commit_email?: string; public_email?: string }>("user", signal);
+    if (!Number.isSafeInteger(data.id) || data.id <= 0 || !data.username || data.bot === true) {
+      throw new Error("Use a Personal Access Token for your GitLab user account.");
+    }
+    return { id: data.id, username: data.username, name: data.name || data.username,
+      email: data.commit_email || data.email || data.public_email };
+  }
+
+  async group(id: string | number, signal: AbortSignal): Promise<Group> {
+    const { data } = await this.request<Group>(`groups/${encodeURIComponent(String(id))}`, signal);
+    if (!Number.isSafeInteger(data.id) || data.id <= 0 || !data.full_path) { throw new Error("Invalid GitLab Group response."); }
+    return data;
+  }
+
+  async snapshot(groupId: number, userId: number, signal: AbortSignal): Promise<Snapshot> {
+    const group = await this.group(groupId, signal);
+    const rawProjects = await this.pages<unknown>(`groups/${groupId}/projects`, signal,
+      { with_shared: false, include_subgroups: true, archived: false, order_by: "id", sort: "asc" });
+    const visible = new Map(projects(group.full_path, rawProjects).map((project) => [project.id, project]));
+    const assigned = new Map<string, Issue>();
+    for (const project of visible.values()) {
+      try {
+        const payload = await this.pages<unknown>(`projects/${project.id}/issues`, signal,
+          { state: "opened", assignee_id: userId, scope: "all", order_by: "created_at", sort: "asc" });
+        for (const issue of issues(userId, project.id, payload)) { assigned.set(issue.key, issue); }
+      } catch (error) {
+        if (!(error instanceof GitLabError && error.unavailable)) { throw error; }
+        visible.delete(project.id);
+      }
+    }
+    return { group, projects: visible, issues: assigned };
+  }
+
+  async verifyIssue(groupId: number, userId: number, issue: Pick<Issue, "projectId" | "iid">,
+    signal: AbortSignal, requireReady = true): Promise<{ project: Project; issue: Issue }> {
+    const group = await this.group(groupId, signal);
+    const { data: rawProject } = await this.request<unknown>(`projects/${issue.projectId}`, signal);
+    const project = projects(group.full_path, [rawProject]).find((entry) => entry.id === issue.projectId);
+    if (!project) { throw new Error("The project is outside the active Group or issues are disabled."); }
+    const { data: rawIssue } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal);
+    const verified = issues(userId, project.id, [rawIssue]).find((entry) => entry.iid === issue.iid);
+    if (!verified || (requireReady && !verified.ready)) { throw new Error("The issue no longer meets the dispatch conditions."); }
+    return { project, issue: verified };
+  }
+
+  async branch(projectId: number, branch: string, signal: AbortSignal): Promise<string | undefined> {
+    try {
+      const { data } = await this.request<{ commit: { id: string } }>(
+        `projects/${projectId}/repository/branches/${encodeURIComponent(branch)}`, signal);
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.commit?.id ?? "")) { throw new Error("GitLab returned an invalid branch head."); }
+      return data.commit.id;
+    } catch (error) {
+      if (error instanceof GitLabError && error.status === 404) { return undefined; }
+      throw error;
+    }
+  }
+
+  async mergeRequests(projectId: number, source: string, target: string, signal: AbortSignal): Promise<MergeRequest[]> {
+    const items = await this.pages<MergeRequest>(`projects/${projectId}/merge_requests`, signal,
+      { state: "all", scope: "all", source_branch: source, target_branch: target });
+    return items.filter((mr) => mr.source_project_id === projectId && mr.target_project_id === projectId &&
+      mr.source_branch === source && mr.target_branch === target);
+  }
+
+  async createDraft(projectId: number, source: string, target: string, issue: Issue,
+    signal: AbortSignal): Promise<MergeRequest> {
+    const title = Array.from(`Draft: ${issue.title.replace(/[\r\n]+/g, " ").trim()}`).slice(0, 255).join("");
+    const { data } = await this.request<MergeRequest>(`projects/${projectId}/merge_requests`, signal, {},
+      { source_branch: source, target_branch: target, title, description: `Related issue #${issue.iid}` });
+    return data;
+  }
+}

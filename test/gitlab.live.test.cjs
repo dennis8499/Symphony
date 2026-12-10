@@ -1,0 +1,146 @@
+const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
+const { mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { request } = require("node:https");
+const { tmpdir } = require("node:os");
+const { setTimeout: delay } = require("node:timers/promises");
+const path = require("node:path");
+const { test } = require("node:test");
+const { Git } = require("../dist/git");
+const { GitLab, TransientError } = require("../dist/gitlab");
+const { publishDraft } = require("../dist/publish");
+
+function fixtureApi(base, ca, token) {
+  return (resource, method = "GET", value) => new Promise((resolve, reject) => {
+    const url = new URL(`api/v4/${resource}`, base);
+    const body = value === undefined ? undefined : JSON.stringify(value);
+    const headers = { "Private-Token": token, Accept: "application/json" };
+    if (body !== undefined) { headers["Content-Type"] = "application/json"; headers["Content-Length"] = Buffer.byteLength(body); }
+    const req = request(url, { ca, method, headers, signal: AbortSignal.timeout(30_000) }, (res) => {
+      res.setEncoding("utf8");
+      let chunks = "";
+      res.on("error", reject);
+      res.on("data", (chunk) => { chunks += chunk; });
+      res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode > 299) {
+          reject(Object.assign(new Error(`Fixture ${method} ${url.pathname} returned ${res.statusCode}.`), { status: res.statusCode }));
+        }
+        else {
+          try { resolve(JSON.parse(chunks)); } catch { reject(new Error(`Invalid fixture response for ${url.pathname}.`)); }
+        }
+      });
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+async function waitForAccess(actor, resource) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try { return await actor.api(resource); }
+    catch (error) {
+      // GitLab's Sidekiq worker updates project authorizations after membership and sharing writes.
+      if (![403, 404].includes(error.status) || Date.now() >= deadline) { throw error; }
+      await delay(1000);
+    }
+  }
+}
+
+test("GitLab CE 16.11.10 honors Group membership and publishes one approved draft under the developer PAT", { timeout: 120_000 }, async (t) => {
+  const base = new URL(process.env.SYMPHONY_GITLAB_TEST_URL || "https://localhost:18443/");
+  assert.equal(base.protocol, "https:");
+  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(base.hostname), "Use a disposable loopback GitLab fixture");
+  const tokenFile = process.env.SYMPHONY_GITLAB_TEST_ADMIN_FILE;
+  const caFile = process.env.SYMPHONY_GITLAB_TEST_CA_FILE;
+  assert.ok(tokenFile && caFile, "Set SYMPHONY_GITLAB_TEST_ADMIN_FILE and SYMPHONY_GITLAB_TEST_CA_FILE for the fixture");
+  const [adminToken, ca] = await Promise.all([readFile(tokenFile, "utf8"), readFile(caFile, "utf8")]);
+  const admin = fixtureApi(base, ca, adminToken.trim());
+  assert.match((await admin("version")).version, /^16\.11\.10(?:-ce)?$/);
+  const suffix = randomUUID().slice(0, 8);
+  const expiry = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+
+  async function actor(role) {
+    const username = `symphony_${role}_${suffix}`;
+    const person = await admin("users", "POST", { username, name: `Symphony ${role}`, email: `${username}@example.test`,
+      password: `Fixture-${randomUUID()}-1a!`, skip_confirmation: true });
+    const { token } = await admin(`users/${person.id}/personal_access_tokens`, "POST", { name: "Symphony E2E", scopes: ["api"], expires_at: expiry });
+    return { person, client: new GitLab(base.href, token, ca), api: fixtureApi(base, ca, token) };
+  }
+
+  const [developer, reporter] = await Promise.all([actor("dev"), actor("reporter")]);
+  const group = await admin("groups", "POST", { name: `Symphony ${suffix}`, path: `symphony-${suffix}`, visibility: "private" });
+  const nested = await admin("groups", "POST", { name: "Nested", path: "nested", parent_id: group.id, visibility: "private" });
+  const outside = await admin("groups", "POST", { name: `Shared ${suffix}`, path: `shared-${suffix}`, visibility: "private" });
+
+  await Promise.all([
+    admin(`groups/${group.id}/members`, "POST", { user_id: developer.person.id, access_level: 30 }),
+    admin(`groups/${group.id}/members`, "POST", { user_id: reporter.person.id, access_level: 20 }),
+  ]);
+  const makeProject = (namespace_id, name) => admin("projects", "POST", { namespace_id, name, visibility: "private", initialize_with_readme: true });
+  const [direct, child, shared] = await Promise.all([makeProject(group.id, "direct"), makeProject(nested.id, "child"), makeProject(outside.id, "shared")]);
+  await admin(`projects/${shared.id}/share`, "POST", { group_id: group.id, group_access: 30 });
+  await Promise.all([waitForAccess(developer, `projects/${shared.id}`), waitForAccess(developer, `projects/${child.id}`),
+    waitForAccess(reporter, `projects/${direct.id}`)]);
+  const createIssue = (project, assignee_id, title, ready) => admin(`projects/${project.id}/issues`, "POST",
+    { assignee_ids: [assignee_id], title, labels: ready ? "symphony:ready" : "" });
+  const [devIssue, reportIssue, unmarked, sharedIssue] = await Promise.all([
+    createIssue(child, developer.person.id, "Ready in subgroup", true),
+    createIssue(direct, reporter.person.id, "Reporter issue", true),
+    createIssue(direct, developer.person.id, "Visible but not ready", false),
+    createIssue(shared, developer.person.id, "Ready in project shared into Group", true),
+  ]);
+  const signal = new AbortController().signal;
+  const sharedAccess = await waitForAccess(developer, `projects/${shared.id}/issues/${sharedIssue.iid}`);
+  assert.equal(sharedAccess.project_id, shared.id, "GitLab grants access to the shared project");
+  assert.ok(sharedAccess.assignees.some((assignee) => assignee.id === developer.person.id), "The shared issue is assigned to the developer");
+  const devUser = await developer.client.user(signal);
+  const reportUser = await reporter.client.user(signal);
+  const devSnapshot = await developer.client.snapshot(group.id, devUser.id, signal);
+  const reportSnapshot = await reporter.client.snapshot(group.id, reportUser.id, signal);
+  assert.deepEqual([...devSnapshot.projects.keys()].sort(), [direct.id, child.id].sort());
+  assert.equal(devSnapshot.issues.get(`${direct.id}:${unmarked.iid}`).ready, false);
+  assert.equal(devSnapshot.issues.get(`${child.id}:${devIssue.iid}`).ready, true);
+  assert.deepEqual([...reportSnapshot.issues.keys()], [`${direct.id}:${reportIssue.iid}`]);
+  assert.equal(devSnapshot.issues.size, 2);
+
+  const scratch = await mkdtemp(path.join(tmpdir(), "symphony-gitlab-test-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  async function prepare(actor, user, projectId, iid) {
+    assert.ok(user.email, "The fixture users have a GitLab commit email");
+    const git = new Git(path.join(scratch, user.username), caFile);
+    await git.init();
+    const item = await actor.client.verifyIssue(group.id, user.id, { projectId, iid }, signal);
+    const work = await git.checkout(item.issue, item.project, actor.client.repoUrl(item.project), actor.client.gitHeader(), signal);
+    await writeFile(path.join(work.path, "symphony-fixture.txt"), `Fixture review for ${user.username}\n`);
+    const review = await git.snapshot(work, item.issue, user, signal);
+    assert.ok(review, "A review includes the new file");
+    const branch = `symphony/${user.id}/${iid}`;
+    assert.equal(await actor.client.branch(projectId, branch, signal), undefined);
+    assert.deepEqual(await actor.client.mergeRequests(projectId, branch, review.target, signal), []);
+    return { git, branch, item, work, review };
+  }
+
+  const readOnly = await prepare(reporter, reportUser, direct.id, reportIssue.iid);
+  await assert.rejects(publishDraft(reporter.client, readOnly.git, group.id, reportUser.id, readOnly.item.issue,
+    readOnly.work, readOnly.review, signal), /rejected|permission|HTTP 403/i);
+  assert.equal(await reporter.client.branch(direct.id, readOnly.branch, signal), undefined);
+  assert.deepEqual(await reporter.client.mergeRequests(direct.id, readOnly.branch, readOnly.review.target, signal), []);
+
+  const approved = await prepare(developer, devUser, child.id, devIssue.iid);
+  const originalCreate = developer.client.createDraft.bind(developer.client);
+  let posts = 0;
+  developer.client.createDraft = async (...args) => { posts++; await originalCreate(...args); throw new TransientError("Simulated lost response"); };
+  const draft = await publishDraft(developer.client, approved.git, group.id, devUser.id, approved.item.issue,
+    approved.work, approved.review, signal);
+  const same = await publishDraft(developer.client, approved.git, group.id, devUser.id, approved.item.issue,
+    approved.work, approved.review, signal);
+  assert.deepEqual(same, draft);
+  assert.equal(posts, 1);
+  assert.equal(await developer.client.branch(child.id, approved.branch, signal), approved.review.sha);
+  const [created, ...duplicates] = await developer.client.mergeRequests(child.id, approved.branch, approved.review.target, signal);
+  assert.equal(created.iid, draft.iid);
+  assert.equal(created.draft, true);
+  assert.equal(created.state, "opened");
+  assert.equal(duplicates.length, 0);
+});

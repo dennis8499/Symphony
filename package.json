@@ -1,0 +1,224 @@
+{
+  "name": "symphony-gitlab",
+  "displayName": "Symphony for GitLab",
+  "description": "Run Codex on your GitLab issues and review changes before publishing a draft merge request.",
+  "version": "0.1.0",
+  "publisher": "symphony-local",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.100.0",
+    "node": ">=22"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:symphony.issues"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Trust the workspace to run Codex or publish a draft merge request."
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "scripts": {
+    "build:wasm": "wasm-pack build core --target nodejs --out-dir ../dist/wasm --release --locked",
+    "build:host": "tsc -p tsconfig.json",
+    "build": "npm run build:wasm && npm run build:host",
+    "test": "npm run build && npm run test:host",
+    "test:host": "node --test test/host.test.cjs",
+    "test:extension": "node scripts/test-extension.cjs",
+    "test:gitlab": "node --test test/gitlab.live.test.cjs",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "symphony.connect",
+        "title": "Connect to GitLab",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.disconnect",
+        "title": "Disconnect GitLab",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.start",
+        "title": "Start Dispatching",
+        "category": "Symphony",
+        "icon": "$(play)"
+      },
+      {
+        "command": "symphony.stop",
+        "title": "Stop Dispatching",
+        "category": "Symphony",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "symphony.refresh",
+        "title": "Refresh Issues",
+        "category": "Symphony",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "symphony.retry",
+        "title": "Retry Run",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.rebuild",
+        "title": "Rebuild Review for New Default Branch",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.review",
+        "title": "Review Changes",
+        "category": "Symphony",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "symphony.publish",
+        "title": "Publish Draft Merge Request",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.openIssue",
+        "title": "Open Issue in GitLab",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.openWorkspace",
+        "title": "Open Issue Workspace",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.openMr",
+        "title": "Open Merge Request",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.logs",
+        "title": "Show Output",
+        "category": "Symphony"
+      }
+    ],
+    "configuration": {
+      "title": "Symphony",
+      "properties": {
+        "symphony.codexExecutable": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Absolute path to the native Codex executable. Leave empty to use PATH or the npm installation."
+        },
+        "symphony.gitlabCaFile": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Absolute path to a PEM CA bundle for the GitLab instance. Leave empty to use normal system trust."
+        }
+      }
+    },
+    "views": {
+      "explorer": [
+        {
+          "id": "symphony.issues",
+          "name": "Symphony"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "symphony.issues",
+        "contents": "[Connect to GitLab](command:symphony.connect)",
+        "when": "!symphony.connected"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "symphony.refresh",
+          "when": "view == symphony.issues && symphony.connected",
+          "group": "navigation@1"
+        },
+        {
+          "command": "symphony.start",
+          "when": "view == symphony.issues && symphony.owner && symphony.connected && !symphony.enabled",
+          "group": "navigation@2"
+        },
+        {
+          "command": "symphony.stop",
+          "when": "view == symphony.issues && symphony.owner && symphony.enabled",
+          "group": "navigation@2"
+        },
+        {
+          "command": "symphony.connect",
+          "when": "view == symphony.issues && symphony.owner",
+          "group": "connection@1"
+        },
+        {
+          "command": "symphony.disconnect",
+          "when": "view == symphony.issues && symphony.owner && symphony.connected",
+          "group": "connection@2"
+        },
+        {
+          "command": "symphony.logs",
+          "when": "view == symphony.issues",
+          "group": "connection@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "symphony.review",
+          "when": "view == symphony.issues && viewItem == symphony.review",
+          "group": "inline"
+        },
+        {
+          "command": "symphony.publish",
+          "when": "view == symphony.issues && viewItem == symphony.review && symphony.owner",
+          "group": "1_work@1"
+        },
+        {
+          "command": "symphony.retry",
+          "when": "view == symphony.issues && viewItem == symphony.retry && symphony.owner",
+          "group": "1_work@1"
+        },
+        {
+          "command": "symphony.rebuild",
+          "when": "view == symphony.issues && viewItem == symphony.review && symphony.owner",
+          "group": "1_work@2"
+        },
+        {
+          "command": "symphony.openMr",
+          "when": "view == symphony.issues && viewItem == symphony.published",
+          "group": "1_work@1"
+        },
+        {
+          "command": "symphony.openWorkspace",
+          "when": "view == symphony.issues && viewItem =~ /^symphony\\.(review|retry|published)$/",
+          "group": "1_work@2"
+        },
+        {
+          "command": "symphony.openIssue",
+          "when": "view == symphony.issues && viewItem =~ /^symphony\\.(issue|review|retry|published)$/",
+          "group": "2_gitlab"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.100.0",
+    "@vscode/vsce": "3.9.2",
+    "typescript": "5.9.3"
+  }
+}
