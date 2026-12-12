@@ -2,15 +2,23 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { buildPrompt, planTick, transition, type Issue, type JobEvent, type Project } from "./core";
-import { findCodex, runCodex, workflowBody } from "./codex";
+import { BuildUncertainError } from "./build-broker";
+import { CodexShutdownUncertainError, findCodex, runCodex, workflowBody } from "./codex";
+import { LocalArtifacts } from "./artifacts";
+import { deliveryCheck } from "./delivery";
+import { specForApproval } from "./spec";
 import { Git, type Checkout, type Review } from "./git";
-import { GitLab, GitLabError, TransientError, type Snapshot } from "./gitlab";
+import { GitLab, GitLabError, instanceUrl, TransientError, type Snapshot } from "./gitlab";
+import { inputResponse, type InputQuestion } from "./interaction";
 import { Management, type ManagementState, type TransferExpectation, type TransferMode, type TransferResult } from "./management";
 import { publishDraft, type Publication } from "./publish";
-import { accountKey, Store, type Connection, type Records, type RunGuard, type RunRecord } from "./storage";
+import { prepareSdlcRuntime, verifyAppliedRuntime } from "./runtime";
+import { runSdlcSession } from "./sdlc-session";
+import type { SdlcPreferences } from "./sdlc";
+import { accountKey, Store, type Connection, type Records, type RunGuard, type RunRecord, type SdlcState, type SdlcPending } from "./storage";
 
 const interval = 30_000;
-export interface Settings { codex: string; caFile: string; }
+export interface Settings { codex: string; caFile: string; sdlc?: SdlcPreferences; }
 export interface Secrets { get(key: string): Thenable<string | undefined>; store(key: string, value: string): Thenable<void>; delete(key: string): Thenable<void>; }
 
 interface Session {
@@ -21,6 +29,8 @@ interface Session {
   lifetime: AbortController;
   snapshot?: Snapshot;
   active?: { key: string; stop: AbortController; done: Promise<void> };
+  waiting?: { key: string; id: string; kind: SdlcPending["kind"]; questions: InputQuestion[]; details?: string;
+    resolve: (answers: Record<string, string>) => void; reject: (error: Error) => void; answering: boolean };
   publishing?: Promise<Publication>;
   busyIssues: Set<string>;
   labelUpdates: Map<string, Promise<void>>;
@@ -31,6 +41,8 @@ interface Session {
   failures: number;
   nextPoll: number;
 }
+
+export interface OperatorPrompt { id: string; kind: SdlcPending["kind"]; stale: boolean; restartRequired?: boolean; questions: InputQuestion[]; details?: string; }
 
 export interface View {
   connection: Connection | null;
@@ -90,7 +102,8 @@ export class Controller {
   private closed = false;
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
-    private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void) {
+    private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void,
+    private readonly sdlcPayload: string = path.join(__dirname, "sdlc")) {
     this.management = new Management(store, secrets, (mode, activity) => this.transfer(mode, activity), () => this.acquired(), () => this.changed());
   }
 
@@ -135,7 +148,8 @@ export class Controller {
   }
 
   private async makeSession(connection: Connection, client: GitLab, recoverOwner: boolean): Promise<Session> {
-    const git = new Git(path.join(this.store.account(connection), "workspaces"), this.settings().caFile || undefined);
+    const git = new Git(path.join(this.store.account(connection), "workspaces"),
+      client.base.protocol === "https:" ? this.settings().caFile || undefined : undefined);
     const records = await this.store.records(connection);
     if (recoverOwner) {
       await git.init();
@@ -160,7 +174,7 @@ export class Controller {
       if (token) {
         this.sensitive.add(token);
         try {
-          const client = new GitLab(this.connection.url, token, await caBundle(this.settings().caFile));
+          const client = await this.gitLabClient(this.connection.url, token);
           this.session = await this.makeSession(this.connection, client, recoverOwner);
         } catch (error) { this.notice = message(error); }
       } else { this.notice = "Connect again to update the GitLab token."; }
@@ -168,15 +182,21 @@ export class Controller {
     this.changed();
   }
 
-  private requireOwner(): void {
+  private async gitLabClient(url: string, token: string): Promise<GitLab> {
+    const base = instanceUrl(url);
+    const ca = base.protocol === "https:" ? await caBundle(this.settings().caFile) : undefined;
+    return new GitLab(base.href, token, ca);
+  }
+
+  private requireOwner(allowDraining = false): void {
     if (this.closed) { throw new Error("Symphony is closing."); }
     if (!this.management.owned || !this.ownerReady) { throw new Error("請先在此視窗取得 Symphony 管理權。"); }
-    if (this.draining) { throw new Error("正在釋放管理權，請等待目前操作完成。"); }
+    if (this.draining && !allowDraining) { throw new Error("正在釋放管理權，請等待目前操作完成。"); }
     if (this.configuring) { throw new Error("Wait for the current connection change to finish."); }
   }
 
-  private async ownedOperation<T>(action: () => Promise<T>): Promise<T> {
-    this.requireOwner();
+  private async ownedOperation<T>(action: () => Promise<T>, allowDraining = false): Promise<T> {
+    this.requireOwner(allowDraining);
     const operation = action();
     this.operations.add(operation);
     try { return await operation; } finally { this.operations.delete(operation); }
@@ -351,13 +371,22 @@ export class Controller {
     return this.ownedOperation(async () => {
       const guard = this.recovery;
       if (!guard) { return; }
+      // Replay any failed durable write before reconciling the run marker. A
+      // later retry of an old write must not resurrect a stale running state.
+      await this.store.retryFailedWrites();
       const records = await this.store.recordsForAccount(guard.account);
+      if (this.failedWrite && accountKey(this.failedWrite.session.connection) === guard.account) {
+        records[this.failedWrite.key] = this.failedWrite.record;
+      }
       for (const record of Object.values(records)) {
-        if (record.job.phase === "running") { record.job = transition(record.job, { type: "recover" }); }
+        if (record.job.phase === "running") {
+          record.job = transition(record.job, record.sdlc?.pending ? { type: "awaitInput" } : { type: "recover" });
+        }
       }
       await this.store.saveRecordsForAccount(guard.account, records);
       await this.store.saveRunGuard(null);
       if (this.session && accountKey(this.session.connection) === guard.account) { this.session.records = records; }
+      if (this.failedWrite && accountKey(this.failedWrite.session.connection) === guard.account) { this.failedWrite = undefined; }
       this.recovery = null;
       this.changed();
       await this.refresh();
@@ -372,7 +401,7 @@ export class Controller {
     this.requireOwner();
     this.sensitive.add(token);
     const connectionChange = (async () => {
-      const client = new GitLab(url, token, await caBundle(this.settings().caFile));
+      const client = await this.gitLabClient(url, token);
       const verification = AbortSignal.any([this.closing.signal, AbortSignal.timeout(45_000)]);
       const user = await client.user(verification);
       const group = await client.group(groupPath, verification);
@@ -578,6 +607,31 @@ export class Controller {
       signal.throwIfAborted();
       if (!this.management.owned) { session.records = await this.store.records(session.connection); }
       if (this.session !== session || session.updateVersion !== updateVersion) { return; }
+      const hiddenWaiting = Object.entries(session.records).filter(([key, record]) =>
+        record.job.phase === "waitingForInput" && !snapshot.issues.has(key));
+      for (const [key, record] of hiddenWaiting) {
+        const match = /^(\d+):(\d+)$/.exec(key);
+        if (!match) { throw new Error("Invalid saved issue identity."); }
+        const inspected = await session.client.inspectAssignedIssue(session.connection.user.id,
+          { projectId: Number(match[1]), iid: Number(match[2]) }, signal);
+        signal.throwIfAborted();
+        if (this.session !== session || session.updateVersion !== updateVersion) { return; }
+        if (inspected) {
+          snapshot.projects.set(inspected.project.id, inspected.project);
+          snapshot.issues.set(key, inspected.issue);
+        } else if (this.management.owned && this.ownerReady) {
+          const active = session.active;
+          if (active?.key === key) {
+            active.stop.abort(new Error("The issue no longer meets the dispatch conditions."));
+            await active.done;
+          }
+          if (session.records[key]?.job.phase === "waitingForInput") {
+            await this.move(session, key, [{ type: "answerInput" }, { type: "runFailed", message: "The issue no longer meets the dispatch conditions.",
+              transient: false, now: Date.now() }],
+              session.records[key]?.sdlc ? { sdlc: { ...session.records[key]!.sdlc!, pending: undefined } } : {});
+          }
+        }
+      }
       session.snapshot = snapshot;
       session.lastSync = Date.now();
       session.syncVersion++;
@@ -614,9 +668,13 @@ export class Controller {
     this.session = undefined;
   }
 
-  private async move(session: Session, key: string, event: JobEvent, extra: { review?: Review; mr?: Publication } = {}): Promise<void> {
+  private async move(session: Session, key: string, event: JobEvent | JobEvent[], extra: { review?: Review; mr?: Publication; sdlc?: SdlcState; deliveryWarnings?: string[] } = {}): Promise<void> {
     const old = session.records[key];
-    const record = { ...old, ...extra, job: transition(old?.job, event) };
+    const events = Array.isArray(event) ? event : [event];
+    let job = old?.job;
+    for (const step of events) { job = transition(job, step); }
+    if (!job) { throw new Error("An issue transition is required."); }
+    const record = { ...old, ...extra, job };
     session.records[key] = record;
     try {
       await this.store.saveRecords(session.connection, session.records);
@@ -629,39 +687,250 @@ export class Controller {
     } finally { this.changed(); }
   }
 
-  private launch(session: Session, issue: Issue): void {
+  private async saveSdlc(session: Session, key: string, sdlc: SdlcState): Promise<void> {
+    const old = session.records[key];
+    if (!old) { throw new Error("The SDLC issue state is unavailable."); }
+    const record: RunRecord = { ...old, sdlc };
+    session.records[key] = record;
+    try {
+      await this.store.saveRecords(session.connection, session.records);
+      if (this.failedWrite?.session === session) { this.failedWrite = undefined; }
+    } catch (error) {
+      this.failedWrite = { session, key, record };
+      session.records[key] = old;
+      throw error;
+    } finally { this.changed(); }
+  }
+
+  pendingInput(key: string): OperatorPrompt | undefined {
+    const session = this.session;
+    const pending = session?.records[key]?.sdlc?.pending;
+    if (!pending || session?.records[key]?.job.phase !== "waitingForInput") { return undefined; }
+    const waiting = session.waiting;
+    if (waiting?.key === key && waiting.id === pending.id) {
+      return { id: waiting.id, kind: waiting.kind, stale: false, questions: waiting.questions, details: waiting.details };
+    }
+    const saved = session.records[key]!.sdlc!;
+    return { id: pending.id, kind: pending.kind, stale: true,
+      restartRequired: saved.restartRequired || !saved.stage || Boolean(saved.mcpServers?.length) || pending.kind === "mcp" ||
+        (saved.stage === "implementation" && !saved.approvedSpec?.specLength), questions: [] };
+  }
+
+  async answerInput(key: string, id: string, answers?: Record<string, string>, restart = false): Promise<void> {
+    return this.ownedOperation(async () => {
+      this.requireTrust();
+      const session = this.requireSession();
+      const pending = session.records[key]?.sdlc?.pending;
+      if (!pending || pending.id !== id || session.records[key]?.job.phase !== "waitingForInput") {
+        throw new Error("The SDLC question has changed. Open the current question again.");
+      }
+      const waiting = session.waiting;
+      if (waiting?.key === key && waiting.id === id) {
+        if (waiting.answering) { throw new Error("The SDLC answer is already being processed."); }
+        inputResponse(waiting.questions, answers ?? {});
+        waiting.answering = true;
+        try {
+          const sdlc = session.records[key]!.sdlc!;
+          // Keep the pending request durable until Codex has completed a turn.
+          // A crash between accepting and delivering an answer must re-prompt.
+          await this.move(session, key, { type: "answerInput" }, { sdlc });
+          waiting.resolve(answers!);
+        } catch (error) { waiting.answering = false; throw error; }
+        return;
+      }
+      if (this.draining || session.active || !session.connection.enabled || this.recovery || this.failedWrite) {
+        throw new Error("Resume dispatch and confirm the previous task stopped before continuing this issue.");
+      }
+      const issue = session.snapshot?.issues.get(key);
+      if (!issue?.ready || !session.records[key]?.sdlc?.threadId) { throw new Error("The interrupted SDLC issue cannot be resumed yet."); }
+      const saved = session.records[key]!.sdlc!;
+      if (restart || saved.restartRequired || !saved.stage || saved.mcpServers?.length || pending.kind === "mcp" ||
+        (saved.stage === "implementation" && !saved.approvedSpec?.specLength)) {
+        await this.move(session, key, [{ type: "answerInput" }, { type: "pause" }],
+          { sdlc: { ...saved, pending: undefined, legacyThreadId: saved.threadId } });
+        this.launch(session, issue, false);
+        return;
+      }
+      this.launch(session, issue, true);
+    }, true);
+  }
+
+  private async askOperator(session: Session, key: string, kind: SdlcPending["kind"], questions: InputQuestion[],
+    details: string | undefined, artifacts: LocalArtifacts, checkout: Checkout, signal: AbortSignal): Promise<Record<string, string>> {
+    signal.throwIfAborted();
+    if (session.waiting) { throw new Error("Another SDLC decision is already waiting."); }
+    await artifacts.save(checkout.path, checkout.baseSha);
+    const sdlc = session.records[key]?.sdlc;
+    if (!sdlc) { throw new Error("The SDLC issue state is unavailable."); }
+    const id = randomUUID();
+    let resolve!: (answers: Record<string, string>) => void;
+    let reject!: (error: Error) => void;
+    const answer = new Promise<Record<string, string>>((yes, no) => { resolve = yes; reject = no; });
+    void answer.catch(() => {});
+    const waiting = { key, id, kind, questions, details, resolve, reject, answering: false };
+    session.waiting = waiting;
+    const abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("The SDLC task stopped."));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      if (session.records[key]?.job.phase === "waitingForInput") {
+        await this.saveSdlc(session, key, { ...sdlc, pending: { id, kind } });
+      } else {
+        await this.move(session, key, { type: "awaitInput" }, { sdlc: { ...sdlc, pending: { id, kind } } });
+      }
+      if (signal.aborted) { abort(); }
+      return await answer;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (session.waiting === waiting) { session.waiting = undefined; }
+    }
+  }
+
+  private launch(session: Session, issue: Issue, resume = false): void {
     const stop = new AbortController();
     const signal = AbortSignal.any([stop.signal, session.lifetime.signal]);
-    const done = this.runIssue(session, issue, signal).catch((error) => {
+    const done = this.runIssue(session, issue, signal, resume).catch((error) => {
       this.notice = message(error);
       this.log(this.notice);
     }).finally(() => { session.active = undefined; this.changed(); });
     session.active = { key: issue.key, stop, done };
   }
 
-  private async runIssue(session: Session, issue: Issue, signal: AbortSignal): Promise<void> {
+  private async runIssue(session: Session, issue: Issue, signal: AbortSignal, resume = false): Promise<void> {
     const connection = session.connection;
     const guard: RunGuard = { id: randomUUID(), account: accountKey(connection), issue: issue.key };
     await this.store.saveRunGuard(guard);
     try {
-      await this.move(session, issue.key, { type: "start" });
+      const previous = session.records[issue.key]?.sdlc;
+      if (resume && (!previous?.pending || !previous.threadId)) { throw new Error("The interrupted SDLC state is unavailable."); }
+      if (!resume) { await this.move(session, issue.key, { type: "start" }); }
       this.log(`Starting ${issue.key}.`);
+      let artifacts: LocalArtifacts | undefined;
+      let checkout: Checkout | undefined;
+      let documentsPrepared = false;
+      let localTools: string[] = [];
+      let testResults: string[] = [];
+      let deliveryWarnings: string[] = [];
+      let resumedInteraction = false;
+      let missingReissue = false;
       try {
         const executable = await findCodex(this.settings().codex);
         const verified = await session.client.verifyIssue(connection.group.id, connection.user.id, issue, signal);
-        const checkout = await session.git.checkout(verified.issue, verified.project, session.client.repoUrl(verified.project), session.client.gitHeader(), signal);
+        checkout = await session.git.checkout(verified.issue, verified.project, session.client.repoUrl(verified.project), session.client.gitHeader(), signal);
         const prompt = buildPrompt(verified.issue, await workflowBody(checkout.path));
-        await runCodex(executable, checkout.path, prompt, signal, (line) => this.log(`${issue.key} ${line}`));
-        const review = await session.git.snapshot(checkout, issue, connection.user, signal);
+        if (this.sdlcPayload) {
+          artifacts = new LocalArtifacts(path.join(this.store.account(connection), "projects", String(issue.projectId), "sdlc"));
+          await artifacts.prepare(checkout.path, checkout.baseSha);
+          documentsPrepared = true;
+          const preferences = this.settings().sdlc ?? {};
+          const runtime = resume ? await verifyAppliedRuntime(previous!.runtime, checkout.path, signal)
+            : await prepareSdlcRuntime(this.sdlcPayload, checkout.path, executable, preferences, signal);
+          localTools = Object.keys(runtime.integrity).filter((name) => name.startsWith(".codex/") || name.startsWith(".agents/"));
+          if (resume && (previous?.mcpServers?.length || previous?.pending?.kind === "mcp")) {
+            throw new Error("This interrupted task used an older tool configuration. Its workspace was preserved; restart the task to continue with Codex settings.");
+          }
+          await this.saveSdlc(session, issue.key, resume
+            ? { ...previous!, runtime, threadId: previous!.threadId,
+              interruptedPending: previous!.interruptedPending ?? previous!.pending }
+            : { runtime, legacyThreadId: previous?.legacyThreadId });
+          const local = artifacts;
+          const currentCheckout = checkout;
+          const interactionStop = new AbortController();
+          const interactionSignal = AbortSignal.any([signal, interactionStop.signal]);
+          const pendingInteractions = new Set<Promise<Record<string, string>>>();
+          const ask = async (kind: SdlcPending["kind"], questions: InputQuestion[], details?: string) => {
+            const interrupted = session.records[issue.key]?.sdlc?.interruptedPending;
+            const reissued = !resume || !interrupted || interrupted.kind === kind;
+            if (reissued) { resumedInteraction = true; }
+            const waiting = this.askOperator(session, issue.key, kind, questions, details, local, currentCheckout, interactionSignal);
+            pendingInteractions.add(waiting);
+            try {
+              const answers = await waiting;
+              await verifyAppliedRuntime(runtime, currentCheckout.path, signal);
+              if (resume && reissued && interrupted) {
+                await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, interruptedPending: undefined });
+              }
+              return answers;
+            } finally { pendingInteractions.delete(waiting); }
+          };
+          const approve = (id: string, question: string): InputQuestion => ({ id, header: "需要確認", question, isSecret: false,
+            options: [{ label: "批准本次", description: "僅允許本次操作" }, { label: "拒絕", description: "不執行這次操作" }] });
+          let outcome;
+          try { outcome = await runSdlcSession(executable, checkout.path, prompt, signal, (line) => this.log(`${issue.key} ${line}`), {
+            runtime,
+            threadId: resume ? previous!.threadId : undefined,
+            stage: resume ? previous!.stage : undefined,
+            approvedSpec: resume ? previous!.approvedSpec : undefined,
+            runtimeApproved: (await this.store.approvedRuntime()) === runtime.digest,
+            resumeInput: resume ? `${prompt}\n\n先前執行已中斷。請恢復進度，重新提出尚未回答的問題；先前未完成的工具核准一律失效，必須重新確認。` : undefined,
+            onThread: async (threadId, stage) => {
+              const saved = session.records[issue.key]!.sdlc!;
+              const advancing = stage === "implementation" && saved.stage === "analysis";
+              await this.saveSdlc(session, issue.key, { ...saved, threadId, stage,
+                pending: advancing ? undefined : saved.pending,
+                interruptedPending: advancing ? undefined : saved.interruptedPending,
+                analysisThreadId: advancing ? saved.threadId : saved.analysisThreadId });
+            },
+            onQuestion: async (request) => ask("question", request.questions),
+            onNativeQuestion: async (questions, details) => ask("native", questions, details),
+            onSpecApproval: async (_approval, details) => (await ask("spec", [approve("spec", "確認這份需求規格後開始實作？")], details)).spec === "批准本次",
+            onSpecApproved: async (approvedSpec) => { await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, approvedSpec }); },
+            onHookApproved: async () => { await this.store.saveApprovedRuntime(runtime.digest); },
+            onHookApproval: async () => (await ask("hooks", [approve("hooks", "允許 Codex 信任本次 SDLC 的四條工具檢查嗎？")],
+              "請確認本版 SDLC 執行環境及工具檢查。若需要，Symphony 只會登記已核對過的 hook 雜湊；若識別鍵已有其他信任設定則會停止。" )).hooks === "批准本次",
+          }); } finally {
+            interactionStop.abort(new Error("The Codex session ended before the decision was delivered."));
+            await Promise.allSettled([...pendingInteractions]);
+          }
+          if (resume && !resumedInteraction) {
+            missingReissue = true;
+            throw new Error("Codex did not reissue the interrupted question. Restart the task to continue safely.");
+          }
+          const approved = session.records[issue.key]?.sdlc?.approvedSpec;
+          if (!approved || approved.featureId !== outcome.featureId ||
+            (await specForApproval(checkout.path, approved.featureId, approved)).approval.digest !== approved.digest) {
+            throw new Error("The SDLC specification must be approved before review.");
+          }
+          await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, pending: undefined, interruptedPending: undefined });
+          testResults = outcome.testResults;
+          await local.save(checkout.path, checkout.baseSha);
+          deliveryWarnings = await deliveryCheck(checkout.path, runtime, outcome, signal) ?? [];
+        } else {
+          await runCodex(executable, checkout.path, prompt, signal, (line) => this.log(`${issue.key} ${line}`));
+        }
+        const review = await session.git.snapshot(checkout, issue, connection.user, signal, localTools, testResults);
         signal.throwIfAborted();
-        await this.move(session, issue.key, { type: review ? "readyForReview" : "noChanges" }, { review });
+        await this.move(session, issue.key, { type: review ? "readyForReview" : "noChanges" }, { review, deliveryWarnings });
       } catch (error) {
-        const detail = message(error);
+        let detail = message(error);
+        if (documentsPrepared && artifacts && checkout) {
+          try { await artifacts.save(checkout.path, checkout.baseSha); }
+          catch (saveError) { detail = message(saveError); }
+        }
         this.log(`${issue.key} ${signal.aborted ? "Run stopped." : detail}`);
-        await this.move(session, issue.key, signal.aborted ? { type: "pause" } : {
-          type: "runFailed", message: detail, now: Date.now(),
-          transient: error instanceof TransientError || (error instanceof GitLabError && error.transient),
-        });
+        if (error instanceof BuildUncertainError || error instanceof CodexShutdownUncertainError) { throw error; }
+        if (resume && !resumedInteraction && previous?.pending) {
+          const sdlc = session.records[issue.key]?.sdlc;
+          if (!sdlc) { throw new Error("The interrupted SDLC state is unavailable."); }
+          const pending = sdlc.interruptedPending ?? previous.pending;
+          if (session.records[issue.key]?.job.phase === "running") {
+            await this.move(session, issue.key, { type: "awaitInput" }, { sdlc: { ...sdlc, pending, interruptedPending: undefined, restartRequired: missingReissue } });
+          } else if (session.records[issue.key]?.job.phase === "waitingForInput") {
+            await this.saveSdlc(session, issue.key, { ...sdlc, pending, interruptedPending: undefined, restartRequired: missingReissue });
+          }
+          if (!signal.aborted) { this.notice = detail; this.changed(); }
+        } else if (session.records[issue.key]?.job.phase === "running" && session.records[issue.key]?.sdlc?.pending) {
+          await this.move(session, issue.key, { type: "awaitInput" });
+          if (!signal.aborted) { this.notice = detail; this.changed(); }
+        } else {
+          await this.move(session, issue.key, signal.aborted || session.records[issue.key]?.job.phase === "waitingForInput" ? { type: "pause" } : {
+            type: "runFailed", message: detail, now: Date.now(),
+            transient: error instanceof TransientError || (error instanceof GitLabError && error.transient),
+          });
+          if (resume && !signal.aborted && session.records[issue.key]?.job.phase === "waitingForInput") {
+            this.notice = detail;
+            this.changed();
+          }
+        }
       }
       await this.store.saveRunGuard(null);
     } catch (error) {

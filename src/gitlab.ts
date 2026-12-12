@@ -1,5 +1,5 @@
 import { request as httpsRequest } from "node:https";
-import type { IncomingHttpHeaders } from "node:http";
+import { Agent as HttpAgent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { issues, projects, type Issue, type Project } from "./core";
 
 export interface GitLabUser {
@@ -43,11 +43,21 @@ export class GitLabError extends Error {
 
 export class TransientError extends Error {}
 
+/** Plain HTTP is limited to the literal IPv4 loopback address. */
+export function isLoopbackHttp(url: URL): boolean {
+  return url.protocol === "http:" && url.hostname === "127.0.0.1";
+}
+
+export function isLiteralLoopbackHttp(value: string): boolean {
+  return /^http:\/\/127\.0\.0\.1(?::[0-9]{1,5})?(?:\/|$)/i.test(value.trim());
+}
+
 export function instanceUrl(value: string): URL {
   let url: URL;
-  try { url = new URL(value.trim()); } catch { throw new Error("Enter the GitLab HTTPS base URL."); }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new Error("Enter a GitLab HTTPS base URL without credentials or query parameters.");
+  try { url = new URL(value.trim()); } catch { throw new Error("Enter a GitLab HTTPS URL or a loopback HTTP URL."); }
+  if ((url.protocol !== "https:" && (!isLoopbackHttp(url) || !isLiteralLoopbackHttp(value))) ||
+    url.username || url.password || url.search || url.hash) {
+    throw new Error("Enter a GitLab HTTPS URL or a 127.0.0.1 HTTP URL without credentials or query parameters.");
   }
   url.pathname = url.pathname.replace(/\/+$/, "") + "/";
   return url;
@@ -64,13 +74,18 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-const sendHttps: Transport = (url, method, token, body, signal, ca) => new Promise((resolve, reject) => {
+const sendRequest: Transport = (url, method, token, body, signal, ca) => new Promise((resolve, reject) => {
   const headers: Record<string, string | number> = { "Private-Token": token, Accept: "application/json" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = Buffer.byteLength(body);
   }
-  const req = httpsRequest(url, { method, headers, signal, ca }, (res) => {
+  if (url.protocol !== "https:" && !isLoopbackHttp(url)) { reject(new Error("Invalid GitLab transport.")); return; }
+  const local = isLoopbackHttp(url);
+  const request = local ? httpRequest : httpsRequest;
+  // An explicit agent avoids routing the token through a configured global proxy.
+  const agent = local ? new HttpAgent({ keepAlive: false }) : undefined;
+  const req = request(url, { method, headers, signal, ...(local ? { agent } : { ca }) }, (res) => {
     let size = 0;
     const chunks: Buffer[] = [];
     res.on("data", (chunk: Buffer) => {
@@ -85,6 +100,7 @@ const sendHttps: Transport = (url, method, token, body, signal, ca) => new Promi
     res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
   });
   req.on("error", reject);
+  if (agent) { req.once("close", () => agent.destroy()); }
   req.end(body);
 });
 
@@ -92,7 +108,7 @@ export class GitLab {
   readonly base: URL;
 
   constructor(url: string, private readonly token: string, private readonly ca?: string,
-    private readonly transport: Transport = sendHttps) {
+    private readonly transport: Transport = sendRequest) {
     this.base = instanceUrl(url);
     if (!/^[\x21-\x7e]+$/.test(token)) { throw new Error("Enter a valid GitLab Personal Access Token."); }
   }
@@ -100,7 +116,8 @@ export class GitLab {
   safeLink(value: string): string | undefined {
     try {
       const url = new URL(value);
-      if (url.origin === this.base.origin && url.pathname.startsWith(this.base.pathname) && !url.username && !url.password) {
+      if ((url.protocol !== "http:" || isLiteralLoopbackHttp(value)) && url.origin === this.base.origin &&
+        url.pathname.startsWith(this.base.pathname) && !url.username && !url.password) {
         return url.href;
       }
     } catch { /* Invalid URLs cannot be opened. */ }
@@ -110,7 +127,8 @@ export class GitLab {
   repoUrl(project: Project): string {
     const expected = new URL(project.path.split("/").map(encodeURIComponent).join("/") + ".git", this.base);
     const actual = new URL(project.remoteUrl);
-    if (!this.safeLink(actual.href) || actual.search || actual.hash || actual.pathname !== expected.pathname) {
+    if ((actual.protocol === "http:" && !isLiteralLoopbackHttp(project.remoteUrl)) ||
+      !this.safeLink(actual.href) || actual.search || actual.hash || actual.pathname !== expected.pathname) {
       throw new Error("The project clone URL does not match the configured GitLab instance and project path.");
     }
     return actual.href;
@@ -139,7 +157,7 @@ export class GitLab {
       throw new TransientError("Could not complete the GitLab request. Check the instance URL and connection.");
     }
     if (response.status >= 300 && response.status < 400) {
-      throw new Error("GitLab redirected the request. Use its canonical HTTPS base URL.");
+      throw new Error("GitLab redirected the request. Use its canonical base URL.");
     }
     if (response.status < 200 || response.status >= 300) {
       // Use the resource category rather than a server response that may contain private data.
@@ -214,6 +232,26 @@ export class GitLab {
     const verified = issues(userId, project.id, [rawIssue]).find((entry) => entry.iid === issue.iid);
     if (!verified || (requireReady && !verified.ready)) { throw new Error("The issue no longer meets the dispatch conditions."); }
     return { project, issue: verified };
+  }
+
+  /** Check a saved waiting issue even when it is outside the visible Group. */
+  async inspectAssignedIssue(userId: number, issue: Pick<Issue, "projectId" | "iid">,
+    signal: AbortSignal): Promise<{ project: Project; issue: Issue } | undefined> {
+    try {
+      const { data: rawProject } = await this.request<unknown>(`projects/${issue.projectId}`, signal);
+      if (!rawProject || typeof rawProject !== "object" || Array.isArray(rawProject)) { throw new Error("Invalid GitLab project response."); }
+      const fullPath = (rawProject as { path_with_namespace?: unknown }).path_with_namespace;
+      if (typeof fullPath !== "string" || !fullPath.includes("/")) { throw new Error("Invalid GitLab project response."); }
+      const namespace = fullPath.slice(0, fullPath.lastIndexOf("/"));
+      const project = projects(namespace, [rawProject]).find((entry) => entry.id === issue.projectId);
+      if (!project) { return undefined; }
+      const { data: rawIssue } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal);
+      const found = issues(userId, issue.projectId, [rawIssue]).find((entry) => entry.iid === issue.iid);
+      return found?.ready ? { project, issue: found } : undefined;
+    } catch (error) {
+      if (error instanceof GitLabError && error.unavailable) { return undefined; }
+      throw error;
+    }
   }
 
   async setReady(userId: number, issue: Pick<Issue, "projectId" | "iid">, ready: boolean,

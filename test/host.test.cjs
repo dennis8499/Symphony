@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const { mkdtemp, mkdir, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
@@ -72,6 +72,152 @@ test("GitLab pages use the configured origin and Wasm limits the Group and assig
   assert.equal(client.safeLink("https://elsewhere.example.test/repo"), undefined);
 });
 
+test("GitLab accepts HTTP only on 127.0.0.1 and keeps credential-bearing URLs invalid", () => {
+  const { instanceUrl } = require("../dist/gitlab");
+  assert.equal(instanceUrl("http://127.0.0.1:8930").href, "http://127.0.0.1:8930/");
+  assert.equal(instanceUrl("https://gitlab.example.test/root").href, "https://gitlab.example.test/root/");
+  for (const value of ["http://localhost:8930", "http://192.168.1.2:8930", "http://127.0.0.1.example.test:8930",
+    "http://127.1:8930", "http://2130706433:8930", "http://0177.0.0.1:8930", "http://0x7f000001:8930", "http://%31%32%37.0.0.1:8930",
+    "http://user:pass@127.0.0.1:8930", "http://127.0.0.1:8930/?token=test", "http://127.0.0.1:8930/#fragment"]) {
+    assert.throws(() => instanceUrl(value), /GitLab/);
+  }
+  const client = new GitLab("http://127.0.0.1:8930/", "fixture-token");
+  assert.equal(client.safeLink("http://127.1:8930/group/repo"), undefined);
+  assert.throws(() => client.repoUrl({ ...project, path: "group/repo", remoteUrl: "http://127.1:8930/group/repo.git" }), /clone URL/);
+});
+
+test("GitLab sends API requests and authentication to an HTTP loopback instance", async (t) => {
+  const { createServer, globalAgent } = require("node:http");
+  const calls = [];
+  const server = createServer((req, res) => {
+    calls.push({ path: req.url, token: req.headers["private-token"] });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/v4/user") { res.end(JSON.stringify({ id: 3, username: "fixture", name: "Fixture" })); }
+    else if (req.url === "/api/v4/groups/demo") { res.end(JSON.stringify({ id: 7, full_path: "demo" })); }
+    else { res.writeHead(302, { location: "https://other.example.test/" }); res.end(); }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const originalAddRequest = globalAgent.addRequest;
+  globalAgent.addRequest = () => { throw new Error("The global HTTP agent must not receive local credentials."); };
+  t.after(() => { globalAgent.addRequest = originalAddRequest; });
+  const client = new GitLab(`http://127.0.0.1:${server.address().port}/`, "fixture-token");
+  const signal = new AbortController().signal;
+  assert.equal((await client.user(signal)).username, "fixture");
+  assert.equal((await client.group("demo", signal)).id, 7);
+  await assert.rejects(client.group("redirect", signal), /redirected/);
+  assert.deepEqual(calls, [{ path: "/api/v4/user", token: "fixture-token" },
+    { path: "/api/v4/groups/demo", token: "fixture-token" }, { path: "/api/v4/groups/redirect", token: "fixture-token" }]);
+  assert.equal(client.safeLink("http://localhost:8930/demo"), undefined);
+});
+
+test("Git authenticates an HTTP loopback clone directly and rejects non-loopback HTTP", async (t) => {
+  const { createServer } = require("node:http");
+  const root = await temp(t);
+  const requests = [];
+  const server = createServer((req, res) => { requests.push({ path: req.url, authorization: req.headers.authorization });
+    res.writeHead(401, { "www-authenticate": 'Basic realm="fixture"' }); res.end(); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  const names = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => { for (const name of names) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; } });
+  process.env.HTTP_PROXY = "http://192.0.2.1:9";
+  process.env.http_proxy = "http://192.0.2.1:9";
+  process.env.NO_PROXY = "";
+  process.env.no_proxy = "";
+  const git = new Git(root);
+  await git.init();
+  const local = `http://127.0.0.1:${server.address().port}/group/repo.git`;
+  const header = "Authorization: Basic Zml4dHVyZTpmaXh0dXJl";
+  const signal = new AbortController().signal;
+  await assert.rejects(git.checkout(issue, project, local, header, signal), /could not clone/i);
+  assert.ok(requests.some((request) => request.path.includes("info/refs") && request.authorization === "Basic Zml4dHVyZTpmaXh0dXJl"));
+  await assert.rejects(git.checkout(issue, project, "http://192.0.2.2/repo.git", header, signal), /Invalid GitLab repository URL/);
+  await assert.rejects(git.checkout(issue, project, `http://127.1:${server.address().port}/group/repo.git`, header, signal), /Invalid GitLab repository URL/);
+});
+
+test("Git can clone and push over loopback HTTP without forwarding credentials on redirects", async (t) => {
+  const { createServer } = require("node:http");
+  const root = await temp(t);
+  const repositories = path.join(root, "repositories");
+  const remote = path.join(repositories, "group", "repo.git");
+  const seed = path.join(root, "seed");
+  await mkdir(path.dirname(remote), { recursive: true });
+  await mkdir(seed);
+  const runGit = (cwd, ...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
+    { cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  runGit(root, "init", "--bare", "--initial-branch=main", remote);
+  runGit(seed, "init", "--initial-branch=main");
+  await writeFile(path.join(seed, "README.md"), "Initial content\n");
+  runGit(seed, "add", "README.md");
+  runGit(seed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Initial commit");
+  runGit(seed, "push", remote, "main");
+
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ path: req.url, authorization: req.headers.authorization });
+    const url = new URL(req.url, "http://127.0.0.1");
+    const backend = spawn("git", ["http-backend"], { windowsHide: true, env: { ...process.env,
+      GIT_PROJECT_ROOT: repositories, GIT_HTTP_EXPORT_ALL: "1", REMOTE_USER: "fixture", REQUEST_METHOD: req.method,
+      PATH_INFO: url.pathname, QUERY_STRING: url.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "",
+      CONTENT_LENGTH: req.headers["content-length"] ?? "" } });
+    const chunks = [];
+    backend.stdout.on("data", (chunk) => chunks.push(chunk));
+    backend.stderr.resume();
+    backend.on("error", () => { if (!res.headersSent) res.writeHead(500); res.end(); });
+    backend.on("close", () => {
+      if (res.writableEnded) return;
+      const output = Buffer.concat(chunks);
+      let end = output.indexOf("\r\n\r\n");
+      let separatorLength = 4;
+      if (end < 0) { end = output.indexOf("\n\n"); separatorLength = 2; }
+      if (end < 0) { res.writeHead(500); res.end(); return; }
+      let status = 200;
+      for (const line of output.subarray(0, end).toString().split(/\r?\n/)) {
+        const colon = line.indexOf(":");
+        if (colon < 0) continue;
+        const name = line.slice(0, colon);
+        const value = line.slice(colon + 1).trim();
+        if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
+        else res.setHeader(name, value);
+      }
+      res.writeHead(status);
+      res.end(output.subarray(end + separatorLength));
+    });
+    req.pipe(backend.stdin);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  const git = new Git(path.join(root, "managed"));
+  await git.init();
+  const url = `http://127.0.0.1:${server.address().port}/group/repo.git`;
+  const header = "Authorization: Basic Zml4dHVyZTpmaXh0dXJl";
+  const signal = new AbortController().signal;
+  const checkout = await git.checkout(issue, project, url, header, signal);
+  await writeFile(path.join(checkout.path, "README.md"), "Updated content\n");
+  const review = await git.snapshot(checkout, issue, user, signal);
+  assert.ok(review);
+  await git.push(checkout, review, url, "symphony/8/1", header, signal);
+  assert.equal(runGit(root, `--git-dir=${remote}`, "rev-parse", "refs/heads/symphony/8/1"), review.sha);
+  assert.ok(requests.some((request) => request.path.includes("git-upload-pack")));
+  assert.ok(requests.some((request) => request.path.includes("git-receive-pack")));
+  assert.ok(requests.every((request) => request.authorization === "Basic Zml4dHVyZTpmaXh0dXJl"));
+
+  let redirectedRequests = 0;
+  const destination = createServer((req, res) => { redirectedRequests++; res.end(); });
+  await new Promise((resolve) => destination.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { destination.closeAllConnections(); destination.close(resolve); }));
+  const redirect = createServer((req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.1:${destination.address().port}/repo.git` }); res.end();
+  });
+  await new Promise((resolve) => redirect.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { redirect.closeAllConnections(); redirect.close(resolve); }));
+  await assert.rejects(git.checkout({ ...issue, iid: 2 }, project,
+    `http://127.0.0.1:${redirect.address().port}/repo.git`, header, signal), /could not clone/i);
+  assert.equal(redirectedRequests, 0);
+});
+
 test("a failed page preserves the last visible snapshot while a confirmed 401 clears it", async (t) => {
   const dir = await temp(t);
   const snapshots = [async () => ({ group, projects: new Map([[8, project]]), issues: new Map([[issue.key, issue]]) }),
@@ -133,6 +279,504 @@ test("the review commit includes new and removed files and stays fixed after wor
   await writeFile(path.join(repo, "new.txt"), "later edit\n");
   assert.deepEqual(await git.changes(checked, snapshot, signal), [{ status: "D", path: "before.txt" }, { status: "A", path: "new.txt" }]);
   assert.match(await git.content(checked, snapshot.sha, "new.txt", signal), /^approved\r?\n$/);
+});
+
+test("review snapshots preserve tracked SDLC documents and exclude local SDLC files without changing the real index", async (t) => {
+  const root = await temp(t);
+  const git = new Git(root);
+  await git.init();
+  const repo = path.join(root, "repo");
+  await mkdir(path.join(repo, "bdd-docs", "existing"), { recursive: true });
+  const localGit = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
+    { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+  localGit("init", "-b", "main");
+  await writeFile(path.join(repo, "bdd-docs", "existing", "spec.md"), "original\n");
+  await mkdir(path.join(repo, ".codex", "agents"), { recursive: true });
+  await mkdir(path.join(repo, ".agents", "skills"), { recursive: true });
+  await writeFile(path.join(repo, ".codex", "agents", "reviewer.toml"), "original\n");
+  await writeFile(path.join(repo, "sdlc.config.json"), "{}\n");
+  await writeFile(path.join(repo, "tracked.xml"), "<application />\n");
+  await writeFile(path.join(repo, "package.json"), "{}\n");
+  localGit("add", ".");
+  localGit("-c", "user.email=dev@example.test", "-c", "user.name=Developer", "commit", "-m", "Base");
+  const checked = { path: repo, baseSha: localGit("rev-parse", "HEAD"), target: "main" };
+  await writeFile(path.join(repo, "bdd-docs", "existing", "spec.md"), "local only\n");
+  await writeFile(path.join(repo, "bdd-docs", "existing", "review.md"), "local review\n");
+  await writeFile(path.join(repo, ".codex", "agents", "reviewer.toml"), "local tooling\n");
+  await writeFile(path.join(repo, ".agents", "skills", "local.md"), "local tooling\n");
+  await mkdir(path.join(repo, "test-results"));
+  await writeFile(path.join(repo, "test-results", "run.trx"), "local test report\n");
+  await writeFile(path.join(repo, "sdlc.config.json"), '{"review":{"maxRounds":4}}\n');
+  await writeFile(path.join(repo, "package.json"), '{"changed":true}\n');
+  localGit("add", "bdd-docs/existing/spec.md");
+  const before = localGit("diff", "--cached", "--name-only");
+  await assert.rejects(git.snapshot(checked, issue, user, new AbortController().signal, [], ["tracked.xml"]), /hide a tracked project file/);
+  const snapshot = await git.snapshot(checked, issue, user, new AbortController().signal, [".codex/agents/reviewer.toml"], ["test-results/run.trx"]);
+  assert.deepEqual(await git.changes(checked, snapshot, new AbortController().signal), [
+    { status: "A", path: ".agents/skills/local.md" }, { status: "M", path: "package.json" },
+  ]);
+  assert.equal(await git.content(checked, snapshot.sha, "bdd-docs/existing/spec.md", new AbortController().signal), "original\n");
+  assert.equal(localGit("diff", "--cached", "--name-only"), before);
+});
+
+test("local SDLC documents follow a project across issue checkouts and refuse conflicting upstream edits", async (t) => {
+  const { LocalArtifacts } = require("../dist/artifacts");
+  const root = await temp(t);
+  const local = new LocalArtifacts(path.join(root, "project-state"));
+  const first = path.join(root, "first", "repo");
+  const second = path.join(root, "second", "repo");
+  const third = path.join(root, "third", "repo");
+  for (const repo of [first, second, third]) {
+    await mkdir(path.join(repo, "bdd-docs", "feature"), { recursive: true });
+    await writeFile(path.join(repo, "bdd-docs", "feature", "spec.md"), "repository version\n");
+  }
+  await local.prepare(first, "a".repeat(40));
+  await writeFile(path.join(first, "bdd-docs", "feature", "spec.md"), "local approved version\n");
+  await local.save(first, "a".repeat(40));
+  await local.prepare(second, "b".repeat(40));
+  assert.equal(require("node:fs").readFileSync(path.join(second, "bdd-docs", "feature", "spec.md"), "utf8"), "local approved version\n");
+  await writeFile(path.join(third, "bdd-docs", "feature", "spec.md"), "different upstream version\n");
+  await assert.rejects(local.prepare(third, "c".repeat(40)), /SDLC document conflict/);
+  assert.equal(require("node:fs").readFileSync(path.join(third, "bdd-docs", "feature", "spec.md"), "utf8"), "different upstream version\n");
+});
+
+test("local SDLC documents merge an older issue checkout after another issue saves", async (t) => {
+  const { LocalArtifacts } = require("../dist/artifacts");
+  const root = await temp(t);
+  const local = new LocalArtifacts(path.join(root, "project-state"));
+  const first = path.join(root, "first", "repo");
+  const second = path.join(root, "second", "repo");
+  for (const repo of [first, second]) {
+    await mkdir(path.join(repo, "bdd-docs", "feature"), { recursive: true });
+    await writeFile(path.join(repo, "bdd-docs", "feature", "spec.md"), "base\n");
+  }
+  await local.prepare(first, "a".repeat(40));
+  await local.save(first, "a".repeat(40));
+  await local.prepare(second, "b".repeat(40));
+  await writeFile(path.join(second, "bdd-docs", "feature", "review.md"), "review from second\n");
+  await local.save(second, "b".repeat(40));
+  await writeFile(path.join(first, "bdd-docs", "feature", "spec.md"), "first update\n");
+  await local.prepare(first, "a".repeat(40));
+  assert.equal(await require("node:fs/promises").readFile(path.join(first, "bdd-docs", "feature", "spec.md"), "utf8"), "first update\n");
+  assert.equal(await require("node:fs/promises").readFile(path.join(first, "bdd-docs", "feature", "review.md"), "utf8"), "review from second\n");
+});
+
+test("review snapshots include force-staged ignored project files without changing the index", async (t) => {
+  const root = await temp(t);
+  const git = new Git(root);
+  await git.init();
+  const repo = path.join(root, "repo");
+  await mkdir(path.join(repo, "migrations"), { recursive: true });
+  const localGit = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
+    { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+  localGit("init", "-b", "main");
+  await writeFile(path.join(repo, ".gitignore"), "migrations/*.sql\n");
+  await writeFile(path.join(repo, "app.ts"), "before\n");
+  localGit("add", ".");
+  localGit("-c", "user.email=dev@example.test", "-c", "user.name=Developer", "commit", "-m", "Base");
+  const checked = { path: repo, baseSha: localGit("rev-parse", "HEAD"), target: "main" };
+  await writeFile(path.join(repo, "migrations", "001.sql"), "SELECT 1;\n");
+  localGit("add", "-f", "migrations/001.sql");
+  await writeFile(path.join(repo, "app.ts"), "after\n");
+  const before = localGit("diff", "--cached", "--name-only");
+  const snapshot = await git.snapshot(checked, issue, user, new AbortController().signal);
+  assert.deepEqual(await git.changes(checked, snapshot, new AbortController().signal), [
+    { status: "M", path: "app.ts" }, { status: "A", path: "migrations/001.sql" },
+  ]);
+  assert.equal(localGit("diff", "--cached", "--name-only"), before);
+});
+
+test("SDLC project settings override global defaults per field and reject invalid values", () => {
+  const { resolveSdlcConfig } = require("../dist/sdlc");
+  const global = { reviewMaxRounds: 4, agentModels: { reviewer: "model-a" }, agentEfforts: { reviewer: "high" } };
+  const effective = resolveSdlcConfig(global, { review: { maxRounds: 2 }, agents: { reviewer: { model: "inherit" } } });
+  assert.equal(effective.review.maxRounds, 2);
+  assert.deepEqual(effective.agents.reviewer, { model: "inherit", effort: "high" });
+  assert.throws(() => resolveSdlcConfig(global, { review: { maxRounds: 6 } }), /review.maxRounds/);
+  assert.throws(() => resolveSdlcConfig(global, { agents: { reviewer: { effort: "wrong" } } }), /effort/);
+  assert.throws(() => resolveSdlcConfig(global, { "workflow-version": 7 }), /must be a string/);
+});
+
+test("a conflicting project SDLC version stops before settings are applied", async (t) => {
+  const { projectSdlcConfig } = require("../dist/sdlc");
+  const root = await temp(t);
+  const versions = path.join(root, ".codex", "bdd-workflow");
+  await mkdir(versions, { recursive: true });
+  await writeFile(path.join(versions, "bdd-workflow-version.json"), JSON.stringify({ "contract-version": "4.9.0" }));
+  await assert.rejects(projectSdlcConfig(root, {}), /version conflicts/);
+  await writeFile(path.join(versions, "bdd-workflow-version.json"), JSON.stringify({ "contract-version": "5.3.1" }));
+  assert.equal((await projectSdlcConfig(root, {})).review.maxRounds, 3);
+});
+
+test("Codex questions preserve their identities and require an explicit answer to each", () => {
+  const { inputQuestions, inputResponse } = require("../dist/interaction");
+  const request = inputQuestions({ threadId: "thread-1", turnId: "turn-1", isBlocking: true,
+    questions: [{ id: "scope", header: "範圍", question: "使用哪個範圍？", options: [{ label: "A", description: "第一個" }] }] });
+  assert.deepEqual(inputResponse(request.questions, { scope: "A" }), { answers: { scope: { answers: ["A"] } } });
+  assert.throws(() => inputResponse(request.questions, {}), /Answer each/);
+  assert.throws(() => inputQuestions({ threadId: "t", turnId: "u", isBlocking: true,
+    questions: [{ id: "same", header: "a", question: "a" }, { id: "same", header: "b", question: "b" }] }), /invalid question/);
+});
+
+test("Codex RPC holds a user request until the operator answers", async (t) => {
+  const { Rpc } = require("../dist/codex");
+  const root = await temp(t);
+  const fixture = path.join(root, "mock-server.cjs");
+  await writeFile(fixture, `const rl = require('node:readline').createInterface({input:process.stdin});
+rl.on('line', line => { const m=JSON.parse(line); if(m.method==='begin') {
+ process.stdout.write(JSON.stringify({id:m.id,result:{started:true}})+'\\n');
+ process.stdout.write(JSON.stringify({id:'server-request',method:'item/tool/requestUserInput',params:{value:1}})+'\\n');
+ } else if(m.id==='server-request') { process.stdout.write(JSON.stringify({method:'fixture/answer',params:m})+'\\n'); }
+});`);
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  let result;
+  const received = new Promise((resolve) => { result = resolve; });
+  const rpc = new Rpc(process.execPath, root, () => {}, { args: [fixture], onRequest: async () => held,
+    onNotification: (method, params) => { if (method === "fixture/answer") { result(params); } } });
+  t.after(() => rpc.close());
+  await rpc.call("begin", new AbortController().signal);
+  let done = false;
+  received.then(() => { done = true; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(done, false);
+  answer({ answers: { scope: { answers: ["yes"] } } });
+  assert.deepEqual((await received).result, { answers: { scope: { answers: ["yes"] } } });
+  await rpc.close();
+});
+
+test("Codex RPC excludes operator waiting from a pending request timeout", async (t) => {
+  const { Rpc } = require("../dist/codex");
+  const root = await temp(t);
+  const fixture = path.join(root, "pending-request.cjs");
+  await writeFile(fixture, `const rl=require('node:readline').createInterface({input:process.stdin}); let pending;
+rl.on('line',line=>{const m=JSON.parse(line); if(m.method==='ready') process.stdout.write(JSON.stringify({id:m.id,result:true})+'\\n');
+else if(m.method==='begin'){pending=m.id;process.stdout.write(JSON.stringify({id:'decision',method:'item/tool/requestUserInput',params:{}})+'\\n');}
+else if(m.id==='decision')process.stdout.write(JSON.stringify({id:pending,result:{delivered:true}})+'\\n');});`);
+  const reached = deferred();
+  const decision = deferred();
+  const rpc = new Rpc(process.execPath, root, () => {}, { args: [fixture], onRequest: async () => { reached.resolve(); return decision.promise; } });
+  try {
+    await rpc.call("ready", new AbortController().signal, {}, 5000);
+    const result = rpc.call("begin", new AbortController().signal, {}, 100);
+    await reached.promise;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    decision.resolve({ answer: "yes" });
+    assert.deepEqual(await result, { delivered: true });
+  } finally { await rpc.close(); }
+});
+
+test("Codex shutdown does not wait for an unrelated child holding its output pipes", async (t) => {
+  const { Rpc } = require("../dist/codex");
+  const root = await temp(t);
+  const fixture = path.join(root, "inherited-pipes.cjs");
+  await writeFile(fixture, `const {spawn}=require('node:child_process');
+if(process.argv[2]==='helper'){setTimeout(()=>process.exit(0),5000);}
+else {spawn(process.execPath,[__filename,'helper'],{cwd:require('node:os').tmpdir(),stdio:['ignore','inherit','inherit']});
+const rl=require('node:readline').createInterface({input:process.stdin});
+rl.on('line',line=>{const m=JSON.parse(line);process.stdout.write(JSON.stringify({id:m.id,result:true})+'\\n');});
+rl.on('close',()=>process.exit(0));}`);
+  const rpc = new Rpc(process.execPath, root, () => {}, { args: [fixture] });
+  await rpc.call("ready", new AbortController().signal, {}, 5000);
+  const start = Date.now();
+  await rpc.close();
+  assert.ok(Date.now() - start < 4000, "closing must not wait for the helper to release inherited pipes");
+});
+
+test("a forcibly terminated Codex session requires manual recovery", async (t) => {
+  const { Rpc, CodexShutdownUncertainError } = require("../dist/codex");
+  const root = await temp(t);
+  const fixture = path.join(root, "ignores-shutdown.cjs");
+  await writeFile(fixture, `const rl=require('node:readline').createInterface({input:process.stdin});
+rl.on('line',line=>{const m=JSON.parse(line);process.stdout.write(JSON.stringify({id:m.id,result:true})+'\\n');});
+rl.on('close',()=>setInterval(()=>{},1000));`);
+  const rpc = new Rpc(process.execPath, root, () => {}, { args: [fixture] });
+  await rpc.call("ready", new AbortController().signal, {}, 5000);
+  await assert.rejects(rpc.close(), CodexShutdownUncertainError);
+});
+
+test("an unkillable Codex session reports uncertain shutdown instead of hanging", async (t) => {
+  const { Rpc, CodexShutdownUncertainError } = require("../dist/codex");
+  const root = await temp(t);
+  const fixture = path.join(root, "unkillable.cjs");
+  await writeFile(fixture, `const rl=require('node:readline').createInterface({input:process.stdin});
+rl.on('line',line=>{const m=JSON.parse(line);process.stdout.write(JSON.stringify({id:m.id,result:true})+'\\n');});
+rl.on('close',()=>setInterval(()=>{},1000));`);
+  const rpc = new Rpc(process.execPath, root, () => {}, { args: [fixture] });
+  const originalKill = rpc.child.kill.bind(rpc.child);
+  try {
+    await rpc.call("ready", new AbortController().signal, {}, 5000);
+    rpc.child.kill = () => false;
+    await assert.rejects(rpc.close(), CodexShutdownUncertainError);
+  } finally {
+    rpc.child.kill = originalKill;
+    const stopped = new Promise((resolve) => rpc.child.once("close", resolve));
+    originalKill();
+    await stopped;
+  }
+});
+
+test("the packaged SDLC runtime must match its manifest and the minimum Codex version", async (t) => {
+  const { verifyRuntimePayload, supportsSdlcVersion, isPowerShellAlias } = require("../dist/runtime");
+  const { createHash } = require("node:crypto");
+  const root = await temp(t);
+  await mkdir(path.join(root, ".codex"));
+  const bytes = Buffer.from("fixture tool\n");
+  await writeFile(path.join(root, ".codex", "tool.ps1"), bytes);
+  await writeFile(path.join(root, "symphony-runtime-manifest.json"), JSON.stringify({ schema: 1, workflowVersion: "5.3.1",
+    files: { ".codex/tool.ps1": createHash("sha256").update(bytes).digest("hex") } }));
+  assert.match((await verifyRuntimePayload(root)).digest, /^[a-f0-9]{64}$/);
+  assert.equal(supportsSdlcVersion("codex-cli 0.177.3"), true);
+  assert.equal(supportsSdlcVersion("codex-cli 0.177.2"), false);
+  assert.equal(supportsSdlcVersion("codex-cli 0.177.3-alpha.1"), false);
+  assert.equal(isPowerShellAlias("C:\\Users\\test\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe", "C:\\Users\\test\\AppData\\Local"), true);
+  assert.equal(isPowerShellAlias("C:\\untrusted\\pwsh.exe", "C:\\Users\\test\\AppData\\Local"), false);
+  await writeFile(path.join(root, ".codex", "tool.ps1"), "modified");
+  await assert.rejects(verifyRuntimePayload(root), /manifest/);
+  await writeFile(path.join(root, ".codex", "tool.ps1"), bytes);
+  await writeFile(path.join(root, "unexpected.ps1"), "unexpected");
+  await assert.rejects(verifyRuntimePayload(root), /manifest/);
+});
+
+test("native Codex approvals preserve their offered decisions and task identity", () => {
+  const { nativeInteraction } = require("../dist/interaction");
+  const request = { threadId: "thread", turnId: "turn", itemId: "item", command: "fixture",
+    availableDecisions: ["accept", "acceptForSession", "decline", "cancel"] };
+  const prompt = nativeInteraction("item/commandExecution/requestApproval", request, "thread", "turn");
+  assert.deepEqual(prompt.response({ decision: "此工作階段允許" }), { decision: "acceptForSession" });
+  assert.deepEqual(prompt.response({ decision: "拒絕" }), { decision: "decline" });
+  assert.throws(() => prompt.response({ decision: "other" }), /valid response/);
+  assert.throws(() => nativeInteraction("item/commandExecution/requestApproval", request, "other", "turn"), /different task/);
+});
+
+test("specification approval binds the full requirements while allowing the later delivery section", async (t) => {
+  const { writeSdlcDocument, specForApproval } = require("../dist/spec");
+  const root = await temp(t);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\nRequirement A\n");
+  await writeSdlcDocument(root, "task/data-model.md", "Data A\n");
+  const original = await specForApproval(root, "task");
+  assert.match(original.details, /Requirement A/);
+  assert.match(original.details, /Data A/);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\nRequirement A\n## 交付 —— 2026-12-12\nTests passed\n");
+  assert.equal((await specForApproval(root, "task", original.approval)).approval.digest, original.approval.digest);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\nRequirement A\n## 交付 —— 2026-12-12\nTests passed\n## New requirement\nB\n");
+  await assert.rejects(specForApproval(root, "task", original.approval), /confirmed again/);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\nRequirement A\n## 交付範圍\nEnable verification\n");
+  const scoped = await specForApproval(root, "task");
+  assert.match(scoped.details, /Enable verification/);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\nRequirement A\n## 交付範圍\nDisable verification\n");
+  assert.notEqual((await specForApproval(root, "task")).approval.digest, scoped.approval.digest);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\n## 交付 —— 必要條件\nEnable verification\n");
+  const required = await specForApproval(root, "task");
+  assert.match(required.details, /Enable verification/);
+  await writeSdlcDocument(root, "task/spec.md", "# Specification\n## 交付 —— 必要條件\nDisable verification\n");
+  assert.notEqual((await specForApproval(root, "task")).approval.digest, required.approval.digest);
+  await assert.rejects(writeSdlcDocument(root, "../src/escape.ts", "bad"), /inside bdd-docs/);
+  await assert.rejects(specForApproval(root, "../escape"), /identifier/);
+});
+
+test("nonblocking delivery gate warnings remain visible in the issue state", () => {
+  const { deliveryWarnings } = require("../dist/delivery");
+  const warnings = deliveryWarnings({ passed: true, gates: { dlp: "disabled", guideline: "passed", components: "error" }, reminder: "reminder" });
+  assert.equal(warnings.length, 3);
+  assert.match(warnings.join(" "), /disabled/);
+  assert.match(warnings.join(" "), /error/);
+  assert.throws(() => deliveryWarnings({ passed: false }), /did not pass/);
+});
+
+test("package input fingerprints detect changed and newly added source files", async (t) => {
+  const { fingerprint, verifyRecordedPackage } = require("../scripts/package-inputs.cjs");
+  const { createHash } = require("node:crypto");
+  const root = await temp(t);
+  await mkdir(path.join(root, "src"));
+  await mkdir(path.join(root, "dist"));
+  await writeFile(path.join(root, "src", "one.ts"), "original");
+  const original = await fingerprint(root, ["src"]);
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  await writeFile(path.join(root, "fixture.vsix"), "archive");
+  await writeFile(path.join(root, "dist", "one.js"), "compiled");
+  const record = { generatedBy: "symphony-package-v1", schema: 2, file: "fixture.vsix", sha256: hash("archive"),
+    sourceDigest: original, files: ["dist/one.js"], fileHashes: { "dist/one.js": hash("compiled") } };
+  assert.equal(await verifyRecordedPackage(root, record, ["src"]), path.join(root, "fixture.vsix"));
+  await writeFile(path.join(root, "src", "one.ts"), "modified");
+  assert.notEqual(await fingerprint(root, ["src"]), original);
+  await assert.rejects(verifyRecordedPackage(root, record, ["src"]), /stale/);
+  await writeFile(path.join(root, "src", "one.ts"), "original");
+  await writeFile(path.join(root, "dist", "one.js"), "old compiled output");
+  await assert.rejects(verifyRecordedPackage(root, record, ["src"]), /stale/);
+  await writeFile(path.join(root, "dist", "one.js"), "compiled");
+  await writeFile(path.join(root, "src", "two.ts"), "new");
+  assert.notEqual(await fingerprint(root, ["src"]), original);
+  await assert.rejects(verifyRecordedPackage(root, record, ["src"]), /stale/);
+  await mkdir(path.join(root, "core", "target"), { recursive: true });
+  await writeFile(path.join(root, "core", "Cargo.toml"), "fixture");
+  const cargo = await fingerprint(root, ["core"]);
+  await writeFile(path.join(root, "core", "target", "generated"), "output");
+  assert.equal(await fingerprint(root, ["core"]), cargo);
+  await writeFile(path.join(root, "core", "build.rs"), "fn main() {}");
+  assert.notEqual(await fingerprint(root, ["core"]), cargo);
+});
+
+test("build checks cross the broker only with the session token and sandbox policy", async (t) => {
+  const { BuildBroker } = require("../dist/build-broker");
+  const runtimeModule = require("../dist/runtime");
+  const net = require("node:net");
+  const parent = await temp(t);
+  const root = path.join(parent, "runtime");
+  const repo = path.join(parent, "repo");
+  await mkdir(root);
+  await mkdir(repo);
+  const runtime = { root, pwsh: process.execPath, configFile: path.join(parent, "settings.json") };
+  t.mock.method(runtimeModule, "verifyAppliedRuntime", async () => runtime);
+  const commands = [];
+  const factory = () => ({ notify() {}, async close() {}, async call(method, _signal, params) {
+    if (method === "initialize") { return {}; }
+    if (method === "windowsSandbox/readiness") { return { status: "ready" }; }
+    assert.equal(method, "command/exec");
+    commands.push(params);
+    return { exitCode: 0, stdout: "checked", stderr: "" };
+  } });
+  const broker = await BuildBroker.start("fixture", repo, runtime, () => {}, factory);
+  t.after(() => broker.close());
+  const send = (token) => new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port: broker.port });
+    let data = "";
+    socket.on("connect", () => socket.write(JSON.stringify({ token, payload: '{"tool":"fixture"}' }) + "\n"));
+    socket.on("data", (chunk) => { data += chunk; });
+    socket.on("error", reject);
+    socket.on("end", () => resolve(JSON.parse(data)));
+  });
+  assert.equal((await send("0".repeat(64))).exit, 2);
+  assert.equal(commands.length, 1, "an invalid token never executes a build");
+  assert.deepEqual(await send(broker.token), { exit: 0, stdout: "checked", stderr: "" });
+  assert.equal(commands.length, 2);
+  assert.equal(commands[1].sandboxPolicy.networkAccess, false);
+  assert.equal(commands[1].sandboxPolicy.writableRoots[0], repo);
+  assert.equal(commands[1].sandboxPolicy.writableRoots[1], commands[1].env.TEMP);
+  assert.equal(commands[1].env.TMP, commands[1].env.TEMP);
+  assert.equal(path.dirname(commands[1].env.TEMP), parent);
+  assert.equal(commands[1].command.at(-2).endsWith("build-sandbox.ps1"), true);
+  await broker.close();
+});
+
+test("the active execution timeout excludes time spent waiting for a person", async () => {
+  const { ActiveTimeout } = require("../dist/timeout");
+  const timeout = new ActiveTimeout(80, new AbortController().signal);
+  timeout.pause();
+  await new Promise((resolve) => setTimeout(resolve, 110));
+  assert.equal(timeout.signal.aborted, false);
+  timeout.resume();
+  await new Promise((resolve) => timeout.signal.addEventListener("abort", resolve, { once: true }));
+  assert.equal(timeout.expired, true);
+  timeout.close();
+});
+
+test("hook trust changes include only verified SDLC commands and do not overwrite existing trust", () => {
+  const { verifySessionHooks, hookTrustEdits } = require("../dist/hooks");
+  const config = { PreToolUse: [{ matcher: "spawn", hooks: [{ type: "command", command: "pwsh fixture.ps1", timeout: 15 }] }] };
+  const hook = { source: "sessionFlags", eventName: "preToolUse", matcher: "spawn", timeoutSec: 15,
+    handlerType: "command", command: "pwsh fixture.ps1", enabled: true, key: "session:key",
+    currentHash: `sha256:${"a".repeat(64)}`, trustStatus: "untrusted" };
+  const own = verifySessionHooks(config, [hook], false);
+  assert.deepEqual(hookTrustEdits(own, {}), [{ keyPath: 'hooks.state."session:key".trusted_hash', mergeStrategy: "upsert", value: hook.currentHash }]);
+  assert.throws(() => hookTrustEdits(own, { "session:key": { trusted_hash: `sha256:${"b".repeat(64)}` } }), /existing hook trust/);
+  assert.throws(() => verifySessionHooks(config, [{ ...hook, command: "other" }], false), /match/);
+  assert.throws(() => verifySessionHooks(config, [{ ...hook, enabled: false }], false), /disabled/);
+});
+
+test("SDLC session verifies hooks, waits for consent and returns only a structured completion receipt", async (t) => {
+  const { runSdlcSession } = require("../dist/sdlc-session");
+  const root = await temp(t);
+  await mkdir(path.join(root, ".codex"));
+  const hooks = { PreToolUse: [{ matcher: "spawn", hooks: [{ type: "command", command: "pwsh fixture.ps1", timeout: 15 }] }] };
+  await writeFile(path.join(root, ".codex", "hooks.json"), JSON.stringify({ hooks }));
+  await writeFile(path.join(root, "AGENTS.md"), "Fixture workflow");
+  await mkdir(path.join(root, ".codex", "agents"));
+  for (const name of ["sa-analyst", "implementer", "reviewer"]) {
+    await writeFile(path.join(root, ".codex", "agents", `${name}.toml`), `sandbox_mode = "workspace-write"\ndeveloper_instructions = '''fixture'''\n`);
+  }
+  const runtime = { root, configFile: path.join(root, "config.json"), pwsh: process.execPath,
+    config: { review: { maxRounds: 3 }, agents: { orchestrator: { model: "inherit", effort: "inherit" } } } };
+  const pending = deferred();
+  const approvalReached = deferred();
+  const specReached = deferred();
+  const specAnswer = deferred();
+  let trustWritten = false;
+  let questionAnswered = false;
+  let approvedSpec;
+  let starts = 0;
+  const createRpc = (_exe, _cwd, _log, callbacks) => ({
+    notify() {}, async close() {}, async interrupt() {},
+    async call(method, _signal, params) {
+      if (method === "initialize" || method === "skills/extraRoots/set") { return {}; }
+      if (method === "config/read") { return { config: { hooks: { state: {} }, mcp_servers: {}, plugins: {} },
+        layers: [{ name: { type: "user" }, version: "version-1" }] }; }
+      if (method === "windowsSandbox/readiness") { return { status: "ready" }; }
+      if (method === "account/read") { return { account: {}, requiresOpenaiAuth: true }; }
+      if (method === "hooks/list") {
+        if (params.cwds) { return { data: [{ hooks: [], errors: [] }] }; }
+        return { data: [{ errors: [], hooks: [{ source: "sessionFlags", eventName: "preToolUse", matcher: "spawn", timeoutSec: 15,
+          handlerType: "command", command: "pwsh fixture.ps1", enabled: true, key: "session:key",
+          currentHash: `sha256:${"a".repeat(64)}`, trustStatus: trustWritten ? "trusted" : "untrusted" }] }] };
+      }
+      if (method === "thread/start") {
+        starts++;
+        assert.equal(params.sandbox, starts === 1 ? "read-only" : "workspace-write");
+        assert.equal(params.dynamicTools[0].name, "symphony_ask_user");
+        assert.equal(Object.hasOwn(params.config, "mcp_servers"), false);
+        assert.equal(Object.hasOwn(params.config, "plugins"), false);
+        assert.equal(Object.hasOwn(params, "approvalPolicy"), false);
+        return { thread: { id: `thread-${starts}` }, sandbox: { type: starts === 1 ? "readOnly" : "workspaceWrite", networkAccess: false } };
+      }
+      if (method === "config/batchWrite") { assert.equal(params.expectedVersion, "version-1"); trustWritten = true; return {}; }
+      if (method === "mcpServerStatus/list") { return { data: [] }; }
+      if (method === "turn/start") { assert.equal(trustWritten, true); return { turn: { id: `turn-${starts}` } }; }
+      throw new Error(`Unexpected method: ${method}`);
+    },
+    async waitForTurn() {
+      const current = starts;
+      if (current === 1) {
+        await callbacks.onRequest("item/tool/call", { threadId: "thread-1", turnId: "turn-1", callId: "doc-1",
+          tool: "symphony_write_document", arguments: { path: "fixture-task/spec.md", content: "# Requirement\nApproved scope\n" } });
+        const answer = await callbacks.onRequest("item/tool/call", { threadId: "thread-1", turnId: "turn-1", callId: "question-1",
+          tool: "symphony_ask_user", arguments: { questions: [{ id: "scope", header: "範圍", question: "是否繼續？", options: [], isSecret: false }] } });
+        assert.deepEqual(JSON.parse(answer.contentItems[0].text), { answers: { scope: { answers: ["同意"] } } });
+        questionAnswered = true;
+        await callbacks.onRequest("item/tool/call", { threadId: "thread-1", turnId: "turn-1", callId: "approval-1",
+          tool: "symphony_approve_spec", arguments: { featureId: "fixture-task" } });
+      }
+      callbacks.onNotification("item/completed", { threadId: `thread-${current}`, item: { type: "agentMessage", phase: "final_answer",
+        text: JSON.stringify({ status: current === 1 ? "prepared" : "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] }) } });
+      return { id: `turn-${current}`, status: "completed" };
+    },
+  });
+  const running = runSdlcSession("fixture", root, "task", new AbortController().signal, () => {}, {
+    runtime, onThread: async () => {}, onNativeQuestion: async () => ({}),
+    onQuestion: async () => ({ scope: "同意" }), onHookApproval: async () => { approvalReached.resolve(); return pending.promise; },
+    onHookApproved: async () => {},
+    onSpecApproval: async (approval, details) => { assert.match(details, /Approved scope/); specReached.resolve(); return specAnswer.promise; },
+    onSpecApproved: async (approval) => { approvedSpec = approval; },
+  }, createRpc);
+  await approvalReached.promise;
+  assert.equal(trustWritten, false);
+  pending.resolve(true);
+  await specReached.promise;
+  assert.equal(starts, 1, "implementation cannot start while approval is pending");
+  specAnswer.resolve(true);
+  const outcome = await running;
+  assert.equal(questionAnswered, true);
+  assert.equal(starts, 2);
+  assert.equal(approvedSpec.featureId, "fixture-task");
+  assert.equal(outcome.featureId, "fixture-task");
+  starts = 0;
+  approvedSpec = undefined;
+  await assert.rejects(runSdlcSession("fixture", root, "task", new AbortController().signal, () => {}, {
+    runtime, runtimeApproved: true, onThread: async () => {}, onNativeQuestion: async () => ({}),
+    onQuestion: async () => ({ scope: "同意" }), onHookApproval: async () => true, onHookApproved: async () => {},
+    onSpecApproval: async () => false, onSpecApproved: async (approval) => { approvedSpec = approval; },
+  }, createRpc), /not approved/);
+  assert.equal(starts, 1, "denial must never start the implementation thread");
+  assert.equal(approvedSpec, undefined);
 });
 
 function publicationFixture() {

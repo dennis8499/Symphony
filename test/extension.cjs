@@ -20,6 +20,14 @@ exports.run = async () => {
   assert.ok(commands.includes("symphony.checkManagement"));
   assert.ok(commands.includes("symphony.releaseManagement"));
   assert.ok(commands.includes("symphony.confirmRecovery"));
+  assert.ok(commands.includes("symphony.answerInput"));
+  assert.equal(commands.includes("symphony.configureMcp"), false);
+  assert.ok(commands.includes("symphony.configureSdlcAgent"));
+  assert.ok(commands.includes("symphony.sdlcDiagnostics"));
+  const settings = extension.packageJSON.contributes.configuration.properties;
+  assert.equal(settings["symphony.sdlc.pwshPath"].scope, "application");
+  assert.equal(settings["symphony.sdlc.agentModels"].scope, "application");
+  assert.equal(settings["symphony.sdlc.mcpServers"], undefined);
   const { ProfileLock } = require("../dist/storage");
   const storage = path.join(process.env.SYMPHONY_EXTENSION_TEST_PROFILE, "User", "globalStorage", "symphony-local.symphony-gitlab");
   const freeAtStartup = await ProfileLock.acquire(storage);

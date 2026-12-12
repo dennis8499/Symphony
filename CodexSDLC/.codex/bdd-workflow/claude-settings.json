@@ -1,0 +1,82 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task|SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "Set-Location -LiteralPath $env:CLAUDE_PROJECT_DIR; $env:PSExecutionPolicyPreference='Bypass'; & ./.codex/scripts/handoff-lint.ps1; exit $LASTEXITCODE",
+            "timeout": 15,
+            "statusMessage": "Enforcing handoff contract before Agent or SendMessage"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "Set-Location -LiteralPath $env:CLAUDE_PROJECT_DIR; $env:PSExecutionPolicyPreference='Bypass'; & ./.codex/scripts/dlp-gate.ps1; exit $LASTEXITCODE",
+            "timeout": 30,
+            "statusMessage": "DLP residual scan on written artifacts"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "Set-Location -LiteralPath $env:CLAUDE_PROJECT_DIR; $env:PSExecutionPolicyPreference='Bypass'; & ./.codex/scripts/guideline-gate.ps1; exit $LASTEXITCODE",
+            "timeout": 30,
+            "statusMessage": "Project guideline scan on written files"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "powershell",
+            "command": "Set-Location -LiteralPath $env:CLAUDE_PROJECT_DIR; $env:PSExecutionPolicyPreference='Bypass'; & ./.codex/scripts/build-check.ps1; exit $LASTEXITCODE",
+            "timeout": 120,
+            "statusMessage": "Build check (production code changes only)"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(pwsh -NoProfile -File .codex/scripts/agent-lint.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/architecture-check.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/component-match.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/delivery-check.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/dlp-residual-scan.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/gherkin-check.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/guideline-gate.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/guideline-must.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/impact-scope.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/repo-index.ps1*)",
+      "Bash(pwsh -NoProfile -File .codex/scripts/sql-scan.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/agent-lint.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/architecture-check.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/component-match.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/delivery-check.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/dlp-residual-scan.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/gherkin-check.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/guideline-gate.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/guideline-must.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/impact-scope.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/repo-index.ps1*)",
+      "PowerShell(pwsh -NoProfile -File .codex/scripts/sql-scan.ps1*)"
+    ]
+  }
+}

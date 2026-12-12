@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 
 export class CommandError extends Error {
-  constructor(message: string, readonly code?: number) { super(message); }
+  constructor(message: string, readonly code?: number, readonly output?: Buffer) { super(message); }
 }
 
 export function childEnvironment(): NodeJS.ProcessEnv {
@@ -9,7 +9,7 @@ export function childEnvironment(): NodeJS.ProcessEnv {
 }
 
 export async function command(executable: string, args: string[], options: {
-  cwd: string; signal: AbortSignal; env?: NodeJS.ProcessEnv; input?: Buffer;
+  cwd: string; signal: AbortSignal; env?: NodeJS.ProcessEnv; input?: Buffer; captureFailureOutput?: boolean;
 }): Promise<Buffer> {
   options.signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -36,7 +36,8 @@ export async function command(executable: string, args: string[], options: {
     child.once("close", (code) => {
       if (options.signal.aborted) { reject(options.signal.reason); }
       else if (overflow) { reject(new CommandError("Command output exceeded the supported size.")); }
-      else if (code !== 0) { reject(new CommandError("The local command failed.", code ?? undefined)); }
+      else if (code !== 0) { reject(new CommandError("The local command failed.", code ?? undefined,
+        options.captureFailureOutput ? Buffer.concat(chunks) : undefined)); }
       else { resolve(Buffer.concat(chunks)); }
     });
   });

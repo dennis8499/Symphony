@@ -2,7 +2,7 @@ import type { Issue, Job } from "./core";
 import type { View } from "./controller";
 
 export const phaseText: Record<Job["phase"], string> = {
-  queued: "待派送", running: "執行中", retryWaiting: "等待重試", blocked: "需要處理",
+  queued: "待派送", running: "執行中", waitingForInput: "等待回覆", retryWaiting: "等待重試", blocked: "需要處理",
   review: "待審查", publishing: "發布中", published: "已建立草稿 MR", noChanges: "沒有變更",
 };
 
@@ -39,6 +39,14 @@ const diagnostics: Record<string, string> = {
   "Codex turn completed.": "Codex 回合已完成。",
   "Set Symphony: Codex Executable to the absolute path of the native Codex executable.": "請將 Symphony：Codex 執行檔設為原生 Codex 執行檔的絕對路徑。",
   "Codex CLI was not found. Install it or set Symphony: Codex Executable.": "找不到 Codex CLI。請安裝它或設定 Symphony：Codex 執行檔。",
+  "Codex CLI 0.177.3 or newer is required for the SDLC workflow.": "SDLC 工作流程需要 Codex CLI 0.177.3 以上版本。",
+  "PowerShell 7 could not be started. Install it or set Symphony: SDLC PowerShell Path.": "無法啟動 PowerShell 7。請安裝它或設定 Symphony 的 SDLC PowerShell 路徑。",
+  "Cannot overwrite existing hook trust belonging to another Codex session.": "此 hook 識別鍵已有其他 Codex 工作階段的信任設定，無法安全覆寫。",
+  "The saved SDLC runtime was modified.": "本機 SDLC runtime 已變更；為保護原任務，無法直接恢復。",
+  "The saved SDLC configuration was modified.": "本機 SDLC 任務設定已變更；為保護原任務，無法直接恢復。",
+  "The selected MCP tools changed since this task started.": "所選 MCP 工具已與任務開始時不同，請先恢復原本設定。",
+  "The SDLC question has changed. Open the current question again.": "SDLC 問題已變更，請重新開啟目前的問題。",
+  "Resume dispatch and confirm the previous task stopped before continuing this issue.": "請先啟用派送，並確認先前任務已停止，再繼續此 Issue。",
   "WORKFLOW.md must be a regular file inside the checkout.": "WORKFLOW.md 必須是工作目錄內的一般檔案。",
   "WORKFLOW.md exceeds 128 KiB.": "WORKFLOW.md 超過 128 KiB。",
   "Codex app-server stopped accepting input.": "Codex app-server 已停止接受輸入。",
@@ -54,13 +62,22 @@ const diagnostics: Record<string, string> = {
   "Codex could not complete the turn because its connection was interrupted.": "Codex 連線中斷，無法完成此回合。",
   "Codex did not complete the turn. Review the checkout before retrying.": "Codex 未完成此回合。請先檢查工作目錄再重試。",
   "The Codex turn exceeded 30 minutes.": "Codex 回合已超過 30 分鐘。",
+  "The Codex turn exceeded 30 minutes of active execution.": "Codex 的實際執行時間已超過 30 分鐘。",
+  "SDLC hooks were not approved.": "尚未核准 SDLC hooks，任務已停止。",
+  "Codex did not confirm trust for all SDLC hooks.": "Codex 未確認所有 SDLC hooks 的信任狀態，任務已停止。",
+  "The project already defines an SDLC hook; resolve the duplicate before dispatching.": "專案已設定重複的 SDLC hook；請先處理後再派送。",
+  "The project's SDLC version conflicts with Symphony's SDLC 5.3.1 runtime.": "專案的 SDLC 版本與 Symphony 內附的 5.3.1 不一致，請先處理版本衝突。",
   "Enter the GitLab HTTPS base URL.": "請輸入 GitLab HTTPS 基底網址。",
   "Enter a GitLab HTTPS base URL without credentials or query parameters.": "請輸入不含認證資訊或查詢參數的 GitLab HTTPS 基底網址。",
+  "Enter a GitLab HTTPS URL or a loopback HTTP URL.": "請輸入 GitLab HTTPS 網址，或使用 127.0.0.1 的本機 HTTP 網址。",
+  "Enter a GitLab HTTPS URL or a 127.0.0.1 HTTP URL without credentials or query parameters.": "請輸入 HTTPS 或 127.0.0.1 HTTP 網址，且不要包含認證資訊或查詢參數。",
+  "Invalid GitLab repository URL.": "GitLab 儲存庫網址無效。",
   "Enter a valid GitLab Personal Access Token.": "請輸入有效的 GitLab 個人存取權杖。",
   "The project clone URL does not match the configured GitLab instance and project path.": "專案複製網址與設定的 GitLab 伺服器或專案路徑不符。",
   "GitLab TLS validation failed. Check the server certificate and the configured CA bundle.": "GitLab TLS 驗證失敗。請檢查伺服器憑證與 CA 憑證設定。",
   "Could not complete the GitLab request. Check the instance URL and connection.": "無法完成 GitLab 請求。請檢查伺服器網址與網路連線。",
   "GitLab redirected the request. Use its canonical HTTPS base URL.": "GitLab 重新導向了請求。請使用其正式 HTTPS 基底網址。",
+  "GitLab redirected the request. Use its canonical base URL.": "GitLab 重新導向了請求。請使用其正式基底網址。",
   "GitLab returned an invalid JSON response.": "GitLab 回傳了無效的 JSON。",
   "GitLab returned an invalid page.": "GitLab 回傳了無效的資料頁。",
   "GitLab returned a non-advancing pagination cursor.": "GitLab 回傳了無法前進的分頁游標。",
@@ -118,6 +135,10 @@ export function translateDiagnostic(value: string): string {
   if (operator?.[1]) { return `Codex 需要人工操作（${operator[1]}）。`; }
   const timeout = /^Codex timed out during (.+)\.$/.exec(value);
   if (timeout?.[1]) { return `Codex 在 ${timeout[1]} 逾時。`; }
+  const delivery = /^SDLC delivery check did not pass(?: \(([^)]+)\))?; inspect the local documents before retrying\.$/.exec(value);
+  if (delivery) { return `SDLC 交付檢查未通過${delivery[1] ? `（${delivery[1]}）` : ""}；請檢查本機文件後重試。`; }
+  const mcpUnavailable = /^Selected MCP server (is unavailable|has no available tools): ([\w.-]+)\.$/.exec(value);
+  if (mcpUnavailable) { return `所選 MCP 伺服器 ${mcpUnavailable[2]} 無法使用或沒有可用工具。`; }
   const missing = /^Cannot find (.+)\.$/.exec(value);
   if (missing?.[1]) { return `找不到 ${missing[1]}。`; }
   const input = /^Invalid input at line (\d+), column (\d+)$/.exec(value);
@@ -141,7 +162,7 @@ export interface DashboardState {
 export const dashboardCommands: Record<string, string> = {
   connect: "symphony.connect", disconnect: "symphony.disconnect", start: "symphony.start", stop: "symphony.stop",
   refresh: "symphony.refresh", logs: "symphony.logs", settings: "symphony.settings", markReady: "symphony.markReady",
-  unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review",
+  unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review", answerInput: "symphony.answerInput",
   publish: "symphony.publish", openIssue: "symphony.openIssue", openWorkspace: "symphony.openWorkspace", openMr: "symphony.openMr",
   claimManagement: "symphony.claimManagement", checkManagement: "symphony.checkManagement",
   releaseManagement: "symphony.releaseManagement", confirmRecovery: "symphony.confirmRecovery",
@@ -177,19 +198,24 @@ export function issueModel(view: View, issue: Issue, redact: (value: string) => 
     const actions = ["openIssue"];
     if (writable) { actions.push(issue.ready ? "unmarkReady" : "markReady"); }
     if (record?.review) { actions.push("review"); }
+    const canAnswer = view.owner && view.hasSession && !view.connecting && !busy && view.trusted &&
+      (!view.draining || view.activeIssue === issue.key);
+    if (canAnswer && issue.ready && job?.phase === "waitingForInput" && record?.sdlc?.pending) { actions.push("answerInput"); }
     if (writable && view.trusted && issue.ready && (job?.phase === "blocked" || job?.phase === "retryWaiting")) { actions.push("retry"); }
     if (writable && view.trusted && !view.publishing && issue.ready && job?.phase === "review" && record?.review) {
       actions.push("publish");
       const branch = view.snapshot?.projects.get(issue.projectId)?.defaultBranch;
       if (branch && branch !== record.review.target) { actions.push("rebuild"); }
     }
-    if (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase)) { actions.push("openWorkspace"); }
+    if (job && ["review", "published", "blocked", "retryWaiting", "waitingForInput"].includes(job.phase)) { actions.push("openWorkspace"); }
     if (record?.mr) { actions.push("openMr"); }
     let status = job ? phaseText[job.phase] : issue.ready ? "待派送" : "尚未標記待派送";
     if (job?.phase === "queued" && !issue.ready) { status = "尚未標記待派送"; }
     if (record?.mr?.state === "closed") { status = "草稿 MR 已關閉"; }
     return { key: issue.key, project: redact(view.snapshot?.projects.get(issue.projectId)?.path ?? String(issue.projectId)),
-      iid: issue.iid, title: redact(issue.title), status, detail: job?.message ? translateDiagnostic(redact(job.message)) : undefined,
+      iid: issue.iid, title: redact(issue.title), status,
+      detail: [job?.message ? translateDiagnostic(redact(job.message)) : "", ...(record?.deliveryWarnings ?? []).map(redact)]
+        .filter(Boolean).join(" ") || undefined,
       ready: issue.ready, phase: job?.phase, busy, actions };
 }
 

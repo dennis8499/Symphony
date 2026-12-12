@@ -6,9 +6,17 @@ import type { Job } from "./core";
 import type { Review } from "./git";
 import type { GitLabUser, Group } from "./gitlab";
 import type { Publication } from "./publish";
+import type { PreparedRuntime } from "./runtime";
+import type { ApprovedSpec } from "./spec";
 
 export interface Connection { url: string; user: GitLabUser; group: Group; enabled: boolean; revision?: string; }
-export interface RunRecord { job: Job; review?: Review; mr?: Publication; }
+export interface SdlcPending { id: string; kind: "question" | "hooks" | "native" | "spec" | "mcp"; }
+export interface SdlcState {
+  runtime: PreparedRuntime; threadId?: string; pending?: SdlcPending; interruptedPending?: SdlcPending;
+  stage?: "analysis" | "implementation"; approvedSpec?: ApprovedSpec; analysisThreadId?: string; legacyThreadId?: string; restartRequired?: boolean;
+  mcpServers?: string[]; databaseMcpServers?: string[]; toolCatalogDigest?: string;
+}
+export interface RunRecord { job: Job; review?: Review; mr?: Publication; sdlc?: SdlcState; deliveryWarnings?: string[]; }
 export type Records = Record<string, RunRecord>;
 export interface RunGuard { id: string; account: string; issue: string; }
 export interface ManagerInfo { id: string; }
@@ -79,6 +87,8 @@ export class Store {
     return info;
   }
   saveManagerInfo(info: ManagerInfo | null): Promise<void> { return this.write(path.join(this.root, "manager.json"), info); }
+  approvedRuntime(): Promise<string | null> { return this.read(path.join(this.root, "approved-runtime.json"), null); }
+  saveApprovedRuntime(digest: string): Promise<void> { return this.write(path.join(this.root, "approved-runtime.json"), digest); }
 }
 
 export type ProfileEndpoint = string | { host: "127.0.0.1"; port: number };

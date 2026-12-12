@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { childEnvironment, command, CommandError } from "./process";
-import type { GitLabUser } from "./gitlab";
+import { isLiteralLoopbackHttp, isLoopbackHttp, type GitLabUser } from "./gitlab";
 import type { Issue, Project } from "./core";
 
 const reviewRef = "refs/symphony/review";
@@ -66,7 +66,7 @@ export class Git {
   }
 
   private async run(cwd: string, args: string[], signal: AbortSignal, options: {
-    header?: string; identity?: GitLabUser; input?: Buffer;
+    header?: string; remote?: string; identity?: GitLabUser; input?: Buffer; indexFile?: string;
   } = {}): Promise<Buffer> {
     const env = childEnvironment();
     const config: string[] = ["-c", `core.hooksPath=${path.join(this.root, "empty-hooks")}`,
@@ -75,10 +75,21 @@ export class Git {
     env.GIT_CONFIG_GLOBAL = path.join(this.root, "empty.gitconfig");
     env.GIT_TERMINAL_PROMPT = "0";
     env.GIT_LFS_SKIP_SMUDGE = "1";
+    if (options.indexFile) { env.GIT_INDEX_FILE = options.indexFile; }
     if (options.header) {
+      let remote: URL;
+      try { remote = new URL(options.remote ?? ""); } catch { throw new Error("Invalid GitLab repository URL."); }
+      if ((remote.protocol !== "https:" && (!isLoopbackHttp(remote) || !isLiteralLoopbackHttp(options.remote ?? ""))) ||
+        remote.username || remote.password || remote.search || remote.hash) {
+        throw new Error("Invalid GitLab repository URL.");
+      }
       env.SYMPHONY_GIT_AUTH_HEADER = options.header;
       config.push("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "--config-env=http.extraHeader=SYMPHONY_GIT_AUTH_HEADER");
-      if (this.caFile) { config.push("-c", `http.sslCAInfo=${this.caFile}`, "-c", "http.schannelUseSSLCAInfo=true"); }
+      if (isLoopbackHttp(remote)) {
+        config.push("-c", "protocol.http.allow=always", "-c", "http.proxy=");
+        for (const key of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) { delete env[key]; }
+      }
+      if (this.caFile && remote.protocol === "https:") { config.push("-c", `http.sslCAInfo=${this.caFile}`, "-c", "http.schannelUseSSLCAInfo=true"); }
     }
     if (options.identity) {
       const { name, email } = options.identity;
@@ -130,7 +141,7 @@ export class Git {
       const repo = path.join(staged, "repo");
       try {
         await this.run(staged, ["clone", "--no-recurse-submodules", "--no-tags", "--single-branch",
-          `--branch=${project.defaultBranch}`, "--", remote, repo], signal, { header });
+          `--branch=${project.defaultBranch}`, "--", remote, repo], signal, { header, remote });
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof CommandError && error.code !== undefined) {
@@ -155,22 +166,69 @@ export class Git {
     }
   }
 
-  async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal): Promise<Review | undefined> {
-    await this.run(checkout.path, ["add", "-A", "--", "."], signal);
-    const changed = await this.run(checkout.path, ["diff", "--cached", "--name-only", "--no-renames", "-z", checkout.baseSha, "--"], signal);
-    if (changed.length === 0) { return undefined; }
-    const attrs = await this.run(checkout.path, ["check-attr", "--cached", "-z", "--stdin", "filter"], signal, { input: changed });
-    const fields = attrs.toString().split("\0");
-    if (fields.some((field, index) => index % 3 === 2 && field === "lfs")) {
-      throw new Error("The changes include Git LFS files. Review and publish these changes manually from the issue checkout.");
+  async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal,
+    localTools: string[] = [], testResults: string[] = []): Promise<Review | undefined> {
+    const parent = await realpath(this.root);
+    const temporary = await mkdtemp(path.join(parent, ".snapshot-"));
+    const indexFile = path.join(temporary, "index");
+    try {
+      // A separate index preserves existing staging and keeps SDLC documents and known tooling local.
+      if (localTools.some((name) => !/^(?:\.codex|\.agents)\/(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\0]+$/.test(name))) {
+        throw new Error("Invalid local SDLC tool path.");
+      }
+      const resultPaths = testResults.map((name) => name.replace(/\\/g, "/"));
+      if (resultPaths.some((name) => !name || path.posix.isAbsolute(name) || /^[A-Za-z]:/.test(name) || name.includes("\0") ||
+        !/\.(?:trx|xml)$/i.test(name) || name.split("/").some((part) => !part || part === "." || part === ".."))) {
+        throw new Error("Invalid local SDLC test result path.");
+      }
+      const unresolved = await this.run(checkout.path, ["ls-files", "--unmerged", "-z"], signal);
+      if (unresolved.length) { throw new Error("Resolve the Git index conflicts before preparing a review."); }
+      const staged = (await this.run(checkout.path, ["diff", "--cached", "--diff-filter=A", "--name-only", "--no-renames", "-z",
+        checkout.baseSha, "--"], signal)).toString("utf8").split("\0").filter(Boolean);
+      await this.run(checkout.path, ["read-tree", checkout.baseSha], signal, { indexFile });
+      if (resultPaths.length) {
+        const tracked = await this.run(checkout.path, ["ls-tree", "-r", "--name-only", "-z", checkout.baseSha, "--",
+          ...resultPaths.map((name) => `:(literal)${name}`)], signal, { indexFile });
+        const indexed = await this.run(checkout.path, ["ls-files", "--cached", "-z", "--",
+          ...resultPaths.map((name) => `:(literal)${name}`)], signal);
+        if (tracked.length || indexed.length) { throw new Error("An SDLC test result would hide a tracked project file from review."); }
+      }
+      await this.run(checkout.path, ["add", "-A", "--", ".", ":(exclude)bdd-docs", ":(exclude)bdd-docs/**",
+        ":(exclude)sdlc.config.json", ...[...localTools, ...resultPaths].map((name) => `:(exclude,literal)${name}`)], signal, { indexFile });
+      const excluded = new Set([...localTools, ...resultPaths, "sdlc.config.json"]);
+      const additions: string[] = [];
+      for (const name of staged) {
+        if (name === "bdd-docs" || name.startsWith("bdd-docs/") || excluded.has(name)) { continue; }
+        if (!name || path.posix.isAbsolute(name) || name.includes("\0") || name.split("/").some((part) => !part || part === "." || part === "..")) {
+          throw new Error("Invalid staged project file path.");
+        }
+        const info = await lstat(path.join(checkout.path, ...name.split("/"))).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") { return undefined; }
+          throw error;
+        });
+        if (info) { additions.push(`:(literal)${name}`); }
+      }
+      if (additions.length) {
+        await this.run(checkout.path, ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], signal,
+          { indexFile, input: Buffer.from(additions.join("\0") + "\0") });
+      }
+      const changed = await this.run(checkout.path, ["diff", "--cached", "--name-only", "--no-renames", "-z", checkout.baseSha, "--"], signal, { indexFile });
+      if (changed.length === 0) { return undefined; }
+      const attrs = await this.run(checkout.path, ["check-attr", "--cached", "-z", "--stdin", "filter"], signal, { input: changed, indexFile });
+      const fields = attrs.toString().split("\0");
+      if (fields.some((field, index) => index % 3 === 2 && field === "lfs")) {
+        throw new Error("The changes include Git LFS files. Review and publish these changes manually from the issue checkout.");
+      }
+      const tree = (await this.run(checkout.path, ["write-tree"], signal, { indexFile })).toString().trim();
+      if (!validSha.test(tree)) { throw new Error("Git returned an invalid review tree."); }
+      const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,
+        "-m", `Symphony: ${issue.title.replace(/[\r\n]+/g, " ").slice(0, 200)}`], signal, { identity: user, indexFile })).toString().trim();
+      if (!validSha.test(sha)) { throw new Error("Git returned an invalid review commit."); }
+      await this.run(checkout.path, ["update-ref", reviewRef, sha], signal);
+      return { baseSha: checkout.baseSha, sha, target: checkout.target };
+    } finally {
+      if (within(parent, temporary)) { await rm(temporary, { recursive: true, force: true }).catch(() => {}); }
     }
-    const tree = (await this.run(checkout.path, ["write-tree"], signal)).toString().trim();
-    if (!validSha.test(tree)) { throw new Error("Git returned an invalid review tree."); }
-    const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,
-      "-m", `Symphony: ${issue.title.replace(/[\r\n]+/g, " ").slice(0, 200)}`], signal, { identity: user })).toString().trim();
-    if (!validSha.test(sha)) { throw new Error("Git returned an invalid review commit."); }
-    await this.run(checkout.path, ["update-ref", reviewRef, sha], signal);
-    return { baseSha: checkout.baseSha, sha, target: checkout.target };
   }
 
   async changes(checkout: Checkout, review: Review, signal: AbortSignal): Promise<ChangedFile[]> {
@@ -211,7 +269,7 @@ export class Git {
       if (actual !== review.sha) { throw new Error("The reviewed commit changed before publishing."); }
       const ref = `refs/heads/${branch}`;
       try {
-        await this.run(staged, ["push", `--force-with-lease=${ref}:`, "--", remote, `${review.sha}:${ref}`], signal, { header });
+        await this.run(staged, ["push", `--force-with-lease=${ref}:`, "--", remote, `${review.sha}:${ref}`], signal, { header, remote });
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof CommandError && error.code !== undefined) {

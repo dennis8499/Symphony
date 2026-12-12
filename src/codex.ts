@@ -53,10 +53,18 @@ export async function workflowBody(cwd: string): Promise<string> {
 }
 
 interface RpcMessage { id?: number | string; method?: string; result?: unknown; error?: unknown; params?: unknown; }
-interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; }
+interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; pause: () => void; resume: () => void; }
 interface Turn { id: string; status: string; error?: { codexErrorInfo?: unknown } | null; }
+export class CodexShutdownUncertainError extends Error {}
 
-class Rpc {
+export interface RpcOptions {
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+  onRequest?: (method: string, params: unknown) => Promise<unknown>;
+  onNotification?: (method: string, params: unknown) => void;
+}
+
+export class Rpc {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<number, Pending>();
   private readonly completed = new Map<string, Turn>();
@@ -64,18 +72,28 @@ class Rpc {
   private nextId = 0;
   private failure?: Error;
   private pendingTurnFailure?: (error: Error) => void;
+  private operatorRequests = 0;
   private readonly exited: Promise<void>;
+  private readonly terminated: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
-  constructor(executable: string, cwd: string, log: (message: string) => void) {
-    this.child = spawn(executable, [
-      "-c", 'approval_policy="never"', "-c", 'sandbox_mode="workspace-write"',
+  constructor(executable: string, cwd: string, log: (message: string) => void, options: RpcOptions = {}) {
+    this.child = spawn(executable, options.args ?? [
+      "-c", 'sandbox_mode="workspace-write"',
       "-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
-      "-c", "features.apps=false", "-c", "features.plugins=false", "-c", "features.codex_hooks=false", "-c", 'web_search="disabled"',
+      "-c", 'web_search="disabled"',
       "app-server", "--listen", "stdio://",
-    ], { cwd, env: childEnvironment(), windowsHide: true, stdio: "pipe" });
+    ], { cwd, env: options.env ?? childEnvironment(), windowsHide: true, stdio: "pipe" });
     this.child.stderr.resume();
     this.child.stdin.on("error", () => this.fail(new TransientError("Codex app-server stopped accepting input.")));
     this.child.on("error", () => this.fail(new Error("Could not launch Codex app-server.")));
+    this.terminated = new Promise((resolve) => {
+      let settled = false;
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (!settled) { settled = true; resolve({ code, signal }); }
+      };
+      this.child.once("exit", finish);
+      this.child.once("error", () => finish(null, null));
+    });
     this.exited = new Promise((resolve) => this.child.once("close", () => {
       this.fail(new TransientError("Codex app-server exited before the turn completed."));
       resolve();
@@ -86,9 +104,27 @@ class Rpc {
       catch { this.fail(new Error("Codex app-server returned invalid JSON.")); return; }
       if (message.method && message.id !== undefined) {
         if (/^[\w/]+$/.test(message.method)) { log(`Codex requested operator action (${message.method}).`); }
-        const error = new Error("Codex requested operator input or approval. Review the checkout and retry when ready.");
-        this.child.stdin.write(JSON.stringify({ id: message.id, error: { code: -32001, message: "Operator input is required" } }) + "\n");
-        this.fail(error);
+        const id = message.id;
+        const request = options.onRequest;
+        if (!request) {
+          this.child.stdin.write(JSON.stringify({ id, error: { code: -32001, message: "Operator input is required" } }) + "\n");
+          this.fail(new Error("Codex requested operator input or approval. Review the checkout and retry when ready."));
+        } else {
+          if (this.operatorRequests++ === 0) { for (const entry of this.pending.values()) { entry.pause(); } }
+          void Promise.resolve().then(() => request(message.method!, message.params)).then((result) => {
+            if (this.child.stdin.writable && !this.failure) { this.child.stdin.write(JSON.stringify({ id, result }) + "\n"); }
+          }, (error: unknown) => {
+            if (this.child.stdin.writable) {
+              this.child.stdin.write(JSON.stringify({ id, error: { code: -32001, message: "Operator action was not completed" } }) + "\n");
+            }
+            this.fail(error instanceof Error ? error : new Error("Codex operator action failed."));
+            // An unsupported or cancelled request must not let a non-blocking
+            // turn continue while the host unwinds.
+            this.child.kill();
+          }).finally(() => {
+            if (--this.operatorRequests === 0) { for (const entry of this.pending.values()) { entry.resume(); } }
+          });
+        }
       } else if (typeof message.id === "number") {
         const entry = this.pending.get(message.id);
         this.pending.delete(message.id);
@@ -102,6 +138,10 @@ class Rpc {
         else { this.completed.set(turn.id, turn); }
       } else if (message.method === "turn/started") {
         log("Codex turn started.");
+      }
+      if (message.method && message.id === undefined) {
+        try { options.onNotification?.(message.method, message.params); }
+        catch (error) { this.fail(error instanceof Error ? error : new Error("Invalid Codex notification.")); }
       }
     });
   }
@@ -118,17 +158,34 @@ class Rpc {
     if (this.failure) { throw this.failure; }
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      let started = 0;
+      let remaining = timeout;
+      let disposed = false;
       const dispose = () => {
-        clearTimeout(timer);
+        disposed = true;
+        if (timer) { clearTimeout(timer); timer = undefined; }
         signal.removeEventListener("abort", cancel);
         this.pending.delete(id);
       };
       const cancel = () => { dispose(); reject(signal.reason); };
-      const timer = setTimeout(() => { dispose(); reject(new TransientError(`Codex timed out during ${method}.`)); }, timeout);
+      const pause = () => {
+        if (!timer) { return; }
+        clearTimeout(timer);
+        timer = undefined;
+        remaining = Math.max(0, remaining - (Date.now() - started));
+      };
+      const resume = () => {
+        if (disposed || timer) { return; }
+        started = Date.now();
+        timer = setTimeout(() => { dispose(); reject(new TransientError(`Codex timed out during ${method}.`)); }, remaining);
+      };
       this.pending.set(id, {
         resolve: (value) => { dispose(); resolve(value as T); },
         reject: (error) => { dispose(); reject(error); },
+        pause, resume,
       });
+      if (!this.operatorRequests) { resume(); }
       signal.addEventListener("abort", cancel, { once: true });
       this.child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
@@ -164,13 +221,58 @@ class Rpc {
 
   async close(): Promise<void> {
     this.child.stdin.end();
-    const stop = setTimeout(() => { this.child.kill(); }, 2000);
+    const stop = setTimeout(() => { try { this.child.kill(); } catch { /* The bounded deadline will report an uncertain stop. */ } }, 2000);
     stop.unref();
-    try { await this.exited; } finally { clearTimeout(stop); }
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([this.terminated, new Promise<undefined>((resolve) => {
+        deadline = setTimeout(() => resolve(undefined), 5000);
+      })]);
+      // A background helper can inherit these pipes after Codex itself has
+      // exited; waiting for its EOF would keep the task open indefinitely.
+      this.child.stdout.destroy();
+      this.child.stderr.destroy();
+      if (!outcome || outcome.code !== 0 || outcome.signal || this.child.killed) {
+        const status = !outcome ? "no exit reported" : outcome.signal ? `signal ${outcome.signal}`
+          : outcome.code === null ? "no exit code" : `exit ${outcome.code}`;
+        throw new CodexShutdownUncertainError(`Codex could not be confirmed stopped (${status}). Confirm the previous task stopped before recovering.`);
+      }
+    } finally { clearTimeout(stop); if (deadline) { clearTimeout(deadline); } }
   }
 }
 
 interface Sandbox { type?: string; networkAccess?: boolean; }
+
+export interface AvailableModel { id: string; model: string; displayName: string; isDefault: boolean; efforts: string[]; }
+export async function availableModels(executable: string, cwd: string, signal: AbortSignal): Promise<AvailableModel[]> {
+  const rpc = new Rpc(executable, cwd, () => {}, { args: ["-c", "features.hooks=false", "-c", "features.apps=false",
+    "-c", "features.plugins=false", "app-server", "--listen", "stdio://"] });
+  try {
+    await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", version: "0.1.1" } });
+    rpc.notify("initialized");
+    const models: AvailableModel[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await rpc.call<{ data: { id: string; model: string; displayName: string; isDefault: boolean;
+        supportedReasoningEfforts: { reasoningEffort: string }[] }[]; nextCursor?: string | null }>("model/list", signal,
+        { cursor, limit: 100, includeHidden: false });
+      if (!Array.isArray(page.data)) { throw new Error("Cannot read the Codex model list."); }
+      for (const model of page.data) {
+        if (typeof model.id !== "string" || typeof model.model !== "string" || typeof model.displayName !== "string" ||
+          !Array.isArray(model.supportedReasoningEfforts) || model.model.length > 128 || model.displayName.length > 256) {
+          throw new Error("Cannot read the Codex model list.");
+        }
+        models.push({ id: model.id, model: model.model, displayName: model.displayName, isDefault: model.isDefault === true,
+          efforts: model.supportedReasoningEfforts.map((entry) => entry.reasoningEffort).filter((effort) => typeof effort === "string") });
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor && (seen.has(cursor) || seen.size >= 100)) { throw new Error("Codex model pagination did not advance."); }
+      if (cursor) { seen.add(cursor); }
+    } while (cursor);
+    return models;
+  } finally { await rpc.close(); }
+}
 
 export async function runCodex(executable: string, cwd: string, prompt: string, signal: AbortSignal,
   log: (message: string) => void): Promise<void> {
@@ -181,7 +283,7 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
   let threadId: string | undefined;
   let turnId: string | undefined;
   try {
-    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.0" } });
+    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.1" } });
     rpc.notify("initialized");
     if (process.platform === "win32") {
       const windows = await rpc.call<{ status: string }>("windowsSandbox/readiness", runSignal);
@@ -189,25 +291,15 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
     }
     const account = await rpc.call<{ account: unknown; requiresOpenaiAuth: boolean }>("account/read", runSignal, { refreshToken: false });
     if (account.requiresOpenaiAuth && !account.account) { throw new Error("Sign in to Codex CLI before starting the issue."); }
-    const { config } = await rpc.call<{ config: { mcp_servers?: Record<string, unknown>; plugins?: Record<string, unknown> } }>(
-      "config/read", runSignal, { cwd, includeLayers: false });
-    const disable = (items?: Record<string, unknown>) => Object.fromEntries(Object.keys(items ?? {}).map((name) => [name, { enabled: false }]));
     const thread = await rpc.call<{ thread: { id: string }; sandbox: Sandbox; approvalPolicy: string }>("thread/start", runSignal, {
-      cwd, sandbox: "workspace-write", approvalPolicy: "never", ephemeral: true,
-      config: { mcp_servers: disable(config.mcp_servers), plugins: disable(config.plugins),
-        features: { apps: false, plugins: false, codex_hooks: false }, web_search: "disabled" },
+      cwd, sandbox: "workspace-write", ephemeral: true,
     }, 30_000);
     threadId = thread.thread.id;
-    if (thread.sandbox?.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false || thread.approvalPolicy !== "never") {
+    if (thread.sandbox?.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
       throw new Error("Codex did not apply the required workspace sandbox and approval policy.");
     }
-    const tools = await rpc.call<{ data: { tools?: object }[]; nextCursor?: string }>("mcpServerStatus/list", runSignal,
-      { threadId, detail: "toolsAndAuthOnly" });
-    if (tools.nextCursor || tools.data.some((server) => Object.keys(server.tools ?? {}).length > 0)) {
-      throw new Error("Disable external tools for the Codex session before dispatching.");
-    }
     const started = await rpc.call<{ turn: Turn }>("turn/start", runSignal, {
-      threadId, cwd, approvalPolicy: "never",
+      threadId, cwd,
       sandboxPolicy: { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true },
       input: [{ type: "text", text: prompt, text_elements: [] }],
