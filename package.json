@@ -1,7 +1,7 @@
 {
   "name": "symphony-gitlab",
   "displayName": "Symphony for GitLab",
-  "description": "Run Codex on your GitLab issues and review changes before publishing a draft merge request.",
+  "description": "讓 Codex 處理 GitLab Issue，審查變更後發布草稿合併請求。",
   "version": "0.1.0",
   "publisher": "symphony-local",
   "license": "Apache-2.0",
@@ -23,7 +23,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Trust the workspace to run Codex or publish a draft merge request."
+      "description": "請信任工作區，才能執行 Codex 或發布草稿合併請求。"
     },
     "virtualWorkspaces": {
       "supported": false
@@ -34,7 +34,7 @@
     "build:host": "tsc -p tsconfig.json",
     "build": "npm run build:wasm && npm run build:host",
     "test": "npm run build && npm run test:host",
-    "test:host": "node --test test/host.test.cjs",
+    "test:host": "node --test test/host.test.cjs test/management.test.cjs",
     "test:extension": "node scripts/test-extension.cjs",
     "test:gitlab": "node --test test/gitlab.live.test.cjs",
     "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
@@ -42,72 +42,116 @@
   "contributes": {
     "commands": [
       {
+        "command": "symphony.claimManagement",
+        "title": "在此視窗取得管理權",
+        "category": "Symphony",
+        "icon": "$(key)"
+      },
+      {
+        "command": "symphony.releaseManagement",
+        "title": "釋放管理權",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.checkManagement",
+        "title": "查看交接進度",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.confirmRecovery",
+        "title": "確認舊任務已停止",
+        "category": "Symphony"
+      },
+      {
         "command": "symphony.connect",
-        "title": "Connect to GitLab",
+        "title": "連線至 GitLab",
         "category": "Symphony"
       },
       {
         "command": "symphony.disconnect",
-        "title": "Disconnect GitLab",
+        "title": "中斷 GitLab 連線",
         "category": "Symphony"
       },
       {
         "command": "symphony.start",
-        "title": "Start Dispatching",
+        "title": "開始派送",
         "category": "Symphony",
         "icon": "$(play)"
       },
       {
         "command": "symphony.stop",
-        "title": "Stop Dispatching",
+        "title": "停止派送",
         "category": "Symphony",
         "icon": "$(debug-stop)"
       },
       {
         "command": "symphony.refresh",
-        "title": "Refresh Issues",
+        "title": "重新整理 Issue",
         "category": "Symphony",
         "icon": "$(refresh)"
       },
       {
         "command": "symphony.retry",
-        "title": "Retry Run",
-        "category": "Symphony"
+        "title": "重試任務",
+        "category": "Symphony",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "symphony.rebuild",
-        "title": "Rebuild Review for New Default Branch",
+        "title": "針對新的預設分支重建審查",
         "category": "Symphony"
       },
       {
         "command": "symphony.review",
-        "title": "Review Changes",
+        "title": "審查變更",
         "category": "Symphony",
         "icon": "$(diff)"
       },
       {
         "command": "symphony.publish",
-        "title": "Publish Draft Merge Request",
+        "title": "發布草稿合併請求",
         "category": "Symphony"
       },
       {
         "command": "symphony.openIssue",
-        "title": "Open Issue in GitLab",
+        "title": "在 GitLab 開啟 Issue",
         "category": "Symphony"
       },
       {
         "command": "symphony.openWorkspace",
-        "title": "Open Issue Workspace",
+        "title": "開啟 Issue 工作目錄",
         "category": "Symphony"
       },
       {
         "command": "symphony.openMr",
-        "title": "Open Merge Request",
+        "title": "開啟合併請求",
         "category": "Symphony"
       },
       {
         "command": "symphony.logs",
-        "title": "Show Output",
+        "title": "查看輸出",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.dashboard",
+        "title": "開啟儀表板",
+        "category": "Symphony",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "symphony.settings",
+        "title": "開啟設定",
+        "category": "Symphony"
+      },
+      {
+        "command": "symphony.markReady",
+        "title": "標記待派送",
+        "category": "Symphony",
+        "icon": "$(add)"
+      },
+      {
+        "command": "symphony.unmarkReady",
+        "title": "移除待派送標籤",
         "category": "Symphony"
       }
     ],
@@ -118,47 +162,112 @@
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "Absolute path to the native Codex executable. Leave empty to use PATH or the npm installation."
+          "description": "原生 Codex 執行檔的絕對路徑。留空時使用 PATH 或 npm 安裝位置。"
         },
         "symphony.gitlabCaFile": {
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "Absolute path to a PEM CA bundle for the GitLab instance. Leave empty to use normal system trust."
+          "description": "GitLab 伺服器的 PEM CA 憑證檔案絕對路徑。留空時使用系統信任設定。"
         }
       }
     },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "symphony",
+          "title": "Symphony",
+          "icon": "media/symphony.svg"
+        }
+      ]
+    },
     "views": {
-      "explorer": [
+      "symphony": [
         {
           "id": "symphony.issues",
-          "name": "Symphony"
+          "name": "我的 Issue",
+          "icon": "media/symphony.svg"
         }
       ]
     },
     "viewsWelcome": [
       {
         "view": "symphony.issues",
-        "contents": "[Connect to GitLab](command:symphony.connect)",
-        "when": "!symphony.connected"
+        "contents": "此視窗正在管理 Symphony。連線 GitLab 後即可查看並派送指派給你的 Issue。\n[連線至 GitLab](command:symphony.connect)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && symphony.owner && !symphony.recovering"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "上次任務異常中斷。請先確認舊 Codex 任務已停止，才能恢復派送。\n[確認舊任務已停止](command:symphony.confirmRecovery)\n[連線至 GitLab](command:symphony.connect)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && symphony.owner && symphony.recovering"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "目前沒有管理視窗。在此視窗取得管理權後即可連線；已啟用的派送可能立即開始。\n[在此視窗取得管理權](command:symphony.claimManagement)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && !symphony.owner && symphony.management == available"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "另一個視窗正在管理 Symphony。若沒有執行中的任務，可在此視窗直接取得管理權。\n[在此視窗取得管理權](command:symphony.claimManagement)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && !symphony.owner && symphony.management == other"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "無法確認目前的管理狀態。可以嘗試取得；若無法聯絡，請重新載入或關閉其他視窗。\n[在此視窗取得管理權](command:symphony.claimManagement)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && !symphony.owner && symphony.management == unknown"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "正在等待原視窗完成任務或發布並釋放管理權。\n[查看交接進度](command:symphony.checkManagement)\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && !symphony.owner && symphony.management == waiting"
+      },
+      {
+        "view": "symphony.issues",
+        "contents": "正在確認 Symphony 的管理狀態。\n[開啟儀表板](command:symphony.dashboard)",
+        "when": "!symphony.connected && !symphony.owner && symphony.management == initializing"
       }
     ],
     "menus": {
       "view/title": [
         {
-          "command": "symphony.refresh",
-          "when": "view == symphony.issues && symphony.connected",
+          "command": "symphony.claimManagement",
+          "when": "view == symphony.issues && !symphony.owner && symphony.management != initializing && symphony.management != waiting",
+          "group": "navigation@0"
+        },
+        {
+          "command": "symphony.checkManagement",
+          "when": "view == symphony.issues && !symphony.owner && symphony.management == waiting",
+          "group": "navigation@0"
+        },
+        {
+          "command": "symphony.releaseManagement",
+          "when": "view == symphony.issues && symphony.owner && !symphony.draining",
+          "group": "connection@0"
+        },
+        {
+          "command": "symphony.confirmRecovery",
+          "when": "view == symphony.issues && symphony.owner && symphony.recovering && !symphony.draining",
+          "group": "navigation@0"
+        },
+        {
+          "command": "symphony.dashboard",
+          "when": "view == symphony.issues",
           "group": "navigation@1"
         },
         {
-          "command": "symphony.start",
-          "when": "view == symphony.issues && symphony.owner && symphony.connected && !symphony.enabled",
+          "command": "symphony.refresh",
+          "when": "view == symphony.issues && symphony.session",
           "group": "navigation@2"
         },
         {
+          "command": "symphony.start",
+          "when": "view == symphony.issues && symphony.owner && symphony.session && symphony.trusted && !symphony.enabled && !symphony.connecting",
+          "group": "navigation@3"
+        },
+        {
           "command": "symphony.stop",
-          "when": "view == symphony.issues && symphony.owner && symphony.enabled",
-          "group": "navigation@2"
+          "when": "view == symphony.issues && symphony.owner && symphony.session && symphony.enabled && !symphony.connecting",
+          "group": "navigation@3"
         },
         {
           "command": "symphony.connect",
@@ -174,42 +283,57 @@
           "command": "symphony.logs",
           "when": "view == symphony.issues",
           "group": "connection@3"
+        },
+        {
+          "command": "symphony.settings",
+          "when": "view == symphony.issues",
+          "group": "connection@4"
         }
       ],
       "view/item/context": [
         {
+          "command": "symphony.markReady",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)markReady(:|$)/",
+          "group": "inline@1"
+        },
+        {
           "command": "symphony.review",
-          "when": "view == symphony.issues && viewItem == symphony.review",
-          "group": "inline"
+          "when": "view == symphony.issues && viewItem =~ /(^|:)review(:|$)/",
+          "group": "inline@2"
         },
         {
           "command": "symphony.publish",
-          "when": "view == symphony.issues && viewItem == symphony.review && symphony.owner",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)publish(:|$)/",
           "group": "1_work@1"
         },
         {
           "command": "symphony.retry",
-          "when": "view == symphony.issues && viewItem == symphony.retry && symphony.owner",
-          "group": "1_work@1"
+          "when": "view == symphony.issues && viewItem =~ /(^|:)retry(:|$)/",
+          "group": "inline@2"
         },
         {
           "command": "symphony.rebuild",
-          "when": "view == symphony.issues && viewItem == symphony.review && symphony.owner",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)rebuild(:|$)/",
           "group": "1_work@2"
         },
         {
+          "command": "symphony.unmarkReady",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)unmarkReady(:|$)/",
+          "group": "1_work@3"
+        },
+        {
           "command": "symphony.openMr",
-          "when": "view == symphony.issues && viewItem == symphony.published",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)openMr(:|$)/",
           "group": "1_work@1"
         },
         {
           "command": "symphony.openWorkspace",
-          "when": "view == symphony.issues && viewItem =~ /^symphony\\.(review|retry|published)$/",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)openWorkspace(:|$)/",
           "group": "1_work@2"
         },
         {
           "command": "symphony.openIssue",
-          "when": "view == symphony.issues && viewItem =~ /^symphony\\.(issue|review|retry|published)$/",
+          "when": "view == symphony.issues && viewItem =~ /(^|:)openIssue(:|$)/",
           "group": "2_gitlab"
         }
       ]

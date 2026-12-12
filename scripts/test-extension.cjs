@@ -13,7 +13,8 @@ async function main() {
     const child = spawn(executable, ["--disable-extensions", "--skip-welcome", "--skip-release-notes",
       "--user-data-dir", path.join(temp, "profile"), "--extensions-dir", path.join(temp, "extensions"),
       "--extensionDevelopmentPath", root, "--extensionTestsPath", path.join(root, "test", "extension.cjs")],
-    { stdio: "inherit", windowsHide: true, env: { ...process.env, SYMPHONY_EXTENSION_TEST_RESULT: sentinel } });
+    { stdio: "inherit", windowsHide: true, env: { ...process.env, SYMPHONY_EXTENSION_TEST_RESULT: sentinel,
+      SYMPHONY_EXTENSION_TEST_PROFILE: path.join(temp, "profile") } });
     const timeout = setTimeout(() => child.kill(), 120_000);
     try {
       const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });

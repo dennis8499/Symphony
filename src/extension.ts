@@ -1,22 +1,19 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { Controller, type View } from "./controller";
-import type { Issue, Job, Project } from "./core";
+import type { Issue, Project } from "./core";
 import type { ChangedFile } from "./git";
 import { Store } from "./storage";
+import { Dashboard } from "./dashboard";
+import { issueModel, translateDiagnostic, type DashboardEvent } from "./ui";
 
 type Item = { kind: "status"; label: string; detail?: string } | { kind: "project"; project: Project } | { kind: "issue"; issue: Issue };
-
-const stateLabel: Record<Job["phase"], string> = {
-  queued: "Ready", running: "Running", retryWaiting: "Waiting to retry", blocked: "Needs attention",
-  review: "Ready for review", publishing: "Publishing", published: "Draft MR created", noChanges: "No changes",
-};
 
 class IssueTree implements vscode.TreeDataProvider<Item> {
   private readonly events = new vscode.EventEmitter<Item | undefined>();
   readonly onDidChangeTreeData = this.events.event;
 
-  constructor(private readonly state: () => View) {}
+  constructor(private readonly state: () => View, private readonly redact: (value: string) => string) {}
 
   refresh(): void { this.events.fire(undefined); }
   dispose(): void { this.events.dispose(); }
@@ -30,14 +27,19 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
         .sort((a, b) => a.iid - b.iid).map((issue) => ({ kind: "issue", issue }));
     }
     if (item || !view.connection) { return []; }
+    const management = view.draining ? "等待釋放管理權" : view.owner ? "此視窗管理中"
+      : view.management === "other" ? "其他視窗管理中" : view.management === "waiting" ? "等待管理權釋放"
+      : view.management === "available" ? "尚無管理視窗" : "無法確認管理狀態";
     const status: Item = { kind: "status", label: snapshot?.group.full_path ?? view.connection.group.full_path,
-      detail: `${view.connection.user.username} · ${!view.owner ? "Dispatching managed in another window" : view.connection.enabled ? "Dispatching enabled" : "Dispatching paused"}` };
+      detail: `${view.connection.user.username} · ${management} · ${!view.trusted && view.connection.enabled ? "等待工作區信任" : view.connection.enabled ? "派送已啟用" : "派送已停止"}` };
     const found = new Set([...(snapshot?.issues.values() ?? [])].map((issue) => issue.projectId));
     const projects = [...(snapshot?.projects.values() ?? [])].filter((entry) => found.has(entry.id))
       .sort((a, b) => a.path.localeCompare(b.path)).map((project): Item => ({ kind: "project", project }));
-    if (view.status) { return [status, { kind: "status", label: view.status }, ...projects]; }
-    if (!snapshot) { return [status, { kind: "status", label: "Waiting for GitLab issues…" }]; }
-    return projects.length ? [status, ...projects] : [status, { kind: "status", label: "No open issues are assigned to you in this Group." }];
+    if (view.recovering) { return [status, { kind: "status", label: `請確認舊任務 ${view.recovering} 已停止，再恢復派送。` }, ...projects]; }
+    if (view.status) { return [status, { kind: "status", label: translateDiagnostic(this.redact(view.status)) }, ...projects]; }
+    if (!view.hasSession) { return [status, { kind: "status", label: "請重新連線至 GitLab。" }]; }
+    if (!snapshot) { return [status, { kind: "status", label: "正在等待 GitLab Issue…" }]; }
+    return projects.length ? [status, ...projects] : [status, { kind: "status", label: "此群組目前沒有指派給你的未結 Issue。" }];
   }
 
   getTreeItem(entry: Item): vscode.TreeItem {
@@ -54,17 +56,20 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
       return item;
     }
     const { issue } = entry;
-    const record = this.state().records[issue.key];
+    const view = this.state();
+    const model = issueModel(view, issue, this.redact);
+    const record = view.records[issue.key];
     const job = record?.job;
     const item = new vscode.TreeItem(`#${issue.iid} ${issue.title}`);
     item.id = `issue:${issue.key}`;
-    item.description = job ? stateLabel[job.phase] : issue.ready ? "Ready" : "Awaiting symphony:ready";
-    if (record?.mr?.state === "closed") { item.description = "Draft MR closed"; }
-    item.tooltip = [issue.title, item.description, job?.message].filter(Boolean).join("\n");
-    item.iconPath = new vscode.ThemeIcon(job?.phase === "running" ? "sync~spin" : job?.phase === "review" ? "diff" : "issues");
-    item.contextValue = job?.phase === "review" ? "symphony.review" : job?.phase === "published" ? "symphony.published"
-      : job?.phase === "blocked" || job?.phase === "retryWaiting" ? "symphony.retry" : "symphony.issue";
-    item.command = { command: record?.review ? "symphony.review" : "symphony.openIssue", title: "Open issue", arguments: [entry] };
+    item.description = model.status;
+    const readyHint = issue.ready ? "移除待派送標籤會停止此 Issue 的執行，並使其失去後續發布資格。"
+      : "標記待派送後，若派送已啟用，任務可能立即開始。";
+    item.tooltip = [model.title, model.status, model.detail, readyHint].filter(Boolean).join("\n");
+    item.iconPath = new vscode.ThemeIcon(job?.phase === "running" ? "sync" : job?.phase === "review" ? "diff"
+      : job?.phase === "blocked" ? "warning" : job?.phase === "published" ? "git-pull-request" : "issues");
+    item.contextValue = ["symphony", ...model.actions].join(":");
+    item.command = { command: record?.review ? "symphony.review" : "symphony.openIssue", title: "開啟 Issue", arguments: [entry] };
     return item;
   }
 }
@@ -78,8 +83,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const storage = new Store(context.globalStorageUri.fsPath);
   const documents = new Map<string, ReviewDocument>();
   const reviewed = new Map<string, string>();
+  const events: DashboardEvent[] = [];
   let reviewAccount = "";
   let tree: IssueTree;
+  let dashboard: Dashboard;
   const app = new Controller(storage, context.secrets, () => {
     const config = vscode.workspace.getConfiguration("symphony", null);
     return { codex: config.inspect<string>("codexExecutable")?.globalValue ?? "",
@@ -90,24 +97,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (reviewAccount !== account) {
       reviewed.clear();
       documents.clear();
+      events.length = 0;
       reviewAccount = account;
     }
     tree.refresh();
+    dashboard?.update();
     void vscode.commands.executeCommand("setContext", "symphony.connected", Boolean(view.connection));
     void vscode.commands.executeCommand("setContext", "symphony.owner", view.owner);
+    void vscode.commands.executeCommand("setContext", "symphony.management", view.management);
+    void vscode.commands.executeCommand("setContext", "symphony.draining", view.draining);
+    void vscode.commands.executeCommand("setContext", "symphony.recovering", Boolean(view.recovering));
     void vscode.commands.executeCommand("setContext", "symphony.enabled", view.connection?.enabled ?? false);
-  }, (line) => output.appendLine(`${new Date().toISOString()} ${line}`));
+    void vscode.commands.executeCommand("setContext", "symphony.session", view.hasSession);
+    void vscode.commands.executeCommand("setContext", "symphony.trusted", view.trusted);
+    void vscode.commands.executeCommand("setContext", "symphony.connecting", view.connecting);
+  }, (line) => record(line));
   controller = app;
-  tree = new IssueTree(() => app.view());
-  context.subscriptions.push(output, tree, vscode.window.createTreeView("symphony.issues", { treeDataProvider: tree }));
+  function record(line: string): void {
+    const translated = translateDiagnostic(app.redact(line));
+    const entry = { at: new Date().toISOString(), text: translated.length > 4096 ? `${translated.slice(0, 4096)}…` : translated };
+    output.appendLine(`${entry.at} ${translated}`);
+    events.push(entry);
+    if (events.length > 200) { events.splice(0, events.length - 200); }
+    dashboard?.update();
+  }
+  tree = new IssueTree(() => app.view(), (value) => app.redact(value));
+  dashboard = new Dashboard(context, () => app.view(), () => events, (value) => app.redact(value));
+  context.subscriptions.push(output, tree, dashboard, vscode.window.createTreeView("symphony.issues", { treeDataProvider: tree }));
 
   function handle<T extends unknown[]>(command: string, callback: (...args: T) => unknown | Promise<unknown>): void {
     context.subscriptions.push(vscode.commands.registerCommand(`symphony.${command}`, async (...args: T) => {
       try { return await callback(...args); }
       catch (error) {
         const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "The operation could not be completed.";
-        output.appendLine(detail);
-        void vscode.window.showErrorMessage(detail);
+        record(detail);
+        void vscode.window.showErrorMessage(translateDiagnostic(app.redact(detail)));
       }
     }));
   }
@@ -118,8 +142,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const items = [...(view.snapshot?.issues.values() ?? [])].map((issue) => ({
       label: `#${issue.iid} ${issue.title}`, description: view.snapshot?.projects.get(issue.projectId)?.path, key: issue.key,
     }));
-    if (items.length === 0) { throw new Error("Refresh Symphony to load your assigned issues."); }
-    return (await vscode.window.showQuickPick(items, { placeHolder: "Select a GitLab issue" }))?.key;
+    if (items.length === 0) { throw new Error("請重新整理 Symphony，載入指派給你的 Issue。"); }
+    return (await vscode.window.showQuickPick(items, { placeHolder: "選擇 GitLab Issue" }))?.key;
   }
 
   function diffUri(key: string, reviewSha: string, file: ChangedFile, field: ReviewDocument["field"]): vscode.Uri {
@@ -131,10 +155,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   async function review(key: string): Promise<void> {
     const current = await app.visibleIssue(key);
-    if (!current.review) { throw new Error("The issue does not have a review commit yet."); }
+    if (!current.review) { throw new Error("此 Issue 尚無可審查的 commit。"); }
     const files = await current.session.git.changes(current.checkout, current.review, current.session.lifetime.signal);
     const chosen = await vscode.window.showQuickPick(files.map((file) => ({ label: file.path, description: file.status, file })),
-      { placeHolder: `Review ${current.review.sha.slice(0, 12)} · ${files.length} changed files` });
+      { placeHolder: `審查 ${current.review.sha.slice(0, 12)} · ${files.length} 個變更檔案` });
     if (!chosen) { return; }
     const sha = current.review.sha;
     await vscode.commands.executeCommand("vscode.diff", diffUri(key, sha, chosen.file, "baseSha"), diffUri(key, sha, chosen.file, "sha"),
@@ -147,28 +171,78 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const doc = documents.get(uri.authority);
       if (!doc || token.isCancellationRequested) { return ""; }
       const current = await app.visibleIssue(doc.key);
-      if (!current.review || current.review.sha !== doc.sha || token.isCancellationRequested) { throw new Error("Open the current Symphony review again."); }
+      if (!current.review || current.review.sha !== doc.sha || token.isCancellationRequested) { throw new Error("請重新開啟目前的 Symphony 審查。"); }
       return doc.empty ? "" : current.session.git.content(current.checkout, current.review[doc.field], doc.file, current.session.lifetime.signal);
     },
   }), vscode.workspace.onDidCloseTextDocument((doc) => {
     if (doc.uri.scheme === scheme) { documents.delete(doc.uri.authority); }
-  }), vscode.workspace.onDidGrantWorkspaceTrust(() => { void app.refresh(); }));
+  }), vscode.workspace.onDidGrantWorkspaceTrust(() => {
+    tree.refresh();
+    dashboard.update();
+    void vscode.commands.executeCommand("setContext", "symphony.trusted", true);
+    void app.refresh();
+  }));
+
+  async function manage(claim: boolean, check = false): Promise<void> {
+    const execute = (mode: "inspect" | "wait" | "stop", expected?: { ownerId: string; activity: string }) =>
+      claim ? app.claimManagement(mode, expected) : app.releaseManagement(mode, expected);
+    const result = check ? await app.checkManagement() : await execute("inspect");
+    if ((!check && result.kind === "busy") || (check && result.kind === "waiting" && result.running)) {
+      const detail = result.publishing
+        ? "發布完成前不會釋放管理權。停止任務不會中止正在進行的發布。"
+        : "任務結束並釋放管理權後，請在需要的視窗再次取得。";
+      const choices = result.running ? ["等待完成", "停止任務"] : ["等待完成"];
+      const choice = await vscode.window.showWarningMessage("目前有任務或發布正在進行。", { modal: true, detail }, ...choices);
+      if (!choice) { return; }
+      if (!result.ownerId || !result.activity) { throw new Error("無法確認目前任務，請重新取得管理權。"); }
+      const next = await execute(choice === "停止任務" ? "stop" : "wait", { ownerId: result.ownerId, activity: result.activity });
+      if (next.kind === "waiting") { void vscode.window.showInformationMessage("完成後會釋放管理權。請在需要的視窗再次取得。"); }
+      else if (next.kind === "changed") { void vscode.window.showInformationMessage("管理視窗或任務已變更，請重新取得管理權。"); }
+      else if (next.kind === "notOwner") { throw new Error("管理狀態已變更，請重新取得管理權。"); }
+    } else if (check && result.kind === "released") {
+      void vscode.window.showInformationMessage("管理權已釋放，請在此視窗再次選擇取得管理權。");
+    } else if (check && result.kind === "busy") {
+      void vscode.window.showInformationMessage("目前由另一個視窗管理。請選擇取得管理權以切換。");
+    } else if (result.kind === "changed") {
+      void vscode.window.showInformationMessage("管理狀態已變更，請重新確認。");
+    } else if (result.kind === "waiting") {
+      void vscode.window.showInformationMessage("正在等待原視窗釋放管理權，之後請再次取得。");
+    } else if (result.kind === "notOwner") { throw new Error("管理狀態已變更，請重新取得管理權。"); }
+  }
+
+  handle("claimManagement", () => manage(true));
+  handle("checkManagement", () => manage(true, true));
+  handle("releaseManagement", () => manage(false));
+  handle("confirmRecovery", async () => {
+    const issue = app.view().recovering;
+    if (!issue) { return; }
+    const choice = await vscode.window.showWarningMessage(`請確認先前的 Codex 任務 ${issue} 已停止。`,
+      { modal: true, detail: "確認後將依原本的自動派送設定繼續；該 Issue 可能再次執行。" }, "已確認，恢復派送");
+    if (choice === "已確認，恢復派送") { await app.confirmRecovery(); }
+  });
 
   handle("connect", async () => {
-    if (!app.view().owner) { throw new Error("Connect from the VS Code window that owns the Symphony session."); }
+    if (!app.view().owner) { throw new Error("請從管理 Symphony 工作階段的 VS Code 視窗連線。"); }
     const current = app.view().connection;
-    const url = await vscode.window.showInputBox({ title: "GitLab instance", prompt: "HTTPS base URL", value: current?.url, ignoreFocusOut: true });
+    const url = await vscode.window.showInputBox({ title: "GitLab 伺服器", prompt: "HTTPS 基底網址", value: current?.url, ignoreFocusOut: true });
     if (!url?.trim()) { return; }
-    const group = await vscode.window.showInputBox({ title: "GitLab Group", prompt: "Full Group path or numeric ID", value: current?.group.full_path, ignoreFocusOut: true });
+    const group = await vscode.window.showInputBox({ title: "GitLab 群組", prompt: "完整群組路徑或數字 ID", value: current?.group.full_path, ignoreFocusOut: true });
     if (!group?.trim()) { return; }
-    const token = await vscode.window.showInputBox({ title: "Personal Access Token", prompt: "Personal Access Token with api scope", password: true, ignoreFocusOut: true });
-    if (token?.trim()) { await app.connect(url, group.trim().replace(/^\/+|\/+$/g, ""), token.trim()); }
+    const token = await vscode.window.showInputBox({ title: "個人存取權杖", prompt: "具備 api 範圍的個人存取權杖", password: true, ignoreFocusOut: true });
+    if (token?.trim()) {
+      await vscode.window.withProgress({ location: { viewId: "symphony.issues" }, title: "正在連線 GitLab…" },
+        () => app.connect(url, group.trim().replace(/^\/+|\/+$/g, ""), token.trim()));
+    }
   });
+  handle("dashboard", () => dashboard.open());
+  handle("settings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:symphony-local.symphony-gitlab"));
   handle("disconnect", () => app.disconnect());
   handle("start", () => app.setEnabled(true));
   handle("stop", () => app.setEnabled(false));
   handle("refresh", () => app.refresh());
   handle("logs", () => output.show());
+  handle("markReady", async (entry?: Item) => { const key = await keyFor(entry); if (key) { await app.setReady(key, true); } });
+  handle("unmarkReady", async (entry?: Item) => { const key = await keyFor(entry); if (key) { await app.setReady(key, false); } });
   handle("retry", async (entry?: Item) => { const key = await keyFor(entry); if (key) { await app.retry(key); } });
   handle("rebuild", async (entry?: Item) => { const key = await keyFor(entry); if (key) { await app.rebuildReview(key); } });
   handle("review", async (entry?: Item) => { const key = await keyFor(entry); if (key) { await review(key); } });
@@ -192,19 +266,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (!key) { return; }
     const view = await app.visibleIssue(key);
     const sha = view.review?.sha;
-    if (!sha) { throw new Error("This issue does not have a review commit yet."); }
-    if (reviewed.get(key) !== sha) { await review(key); return; }
-    const choice = await vscode.window.showWarningMessage(`Publish commit ${sha.slice(0, 12)} for #${view.issue.iid}?`,
-      { modal: true, detail: `Symphony will push a branch to GitLab and open a Draft Merge Request targeting ${view.review?.target}.` }, "Publish Draft MR");
-    if (choice === "Publish Draft MR") {
+    if (!sha) { throw new Error("此 Issue 尚無可審查的 commit。"); }
+    if (reviewed.get(key) !== sha) {
+      void vscode.window.showInformationMessage("請先開啟此 commit 的差異檔，審查後再選擇發布。請自行確認所有需要審查的檔案。");
+      await review(key);
+      return;
+    }
+    const choice = await vscode.window.showWarningMessage(`要為 #${view.issue.iid} 發布 commit ${sha.slice(0, 12)} 嗎？`,
+      { modal: true, detail: `Symphony 將推送分支至 GitLab，並建立以 ${view.review?.target} 為目標的草稿合併請求。` }, "發布草稿 MR");
+    if (choice === "發布草稿 MR") {
       const result = await app.publish(key, sha);
-      const open = await vscode.window.showInformationMessage(`Draft Merge Request !${result.iid} is available.`, "Open in GitLab");
+      const open = await vscode.window.showInformationMessage(`草稿合併請求 !${result.iid} 已建立。`, "在 GitLab 開啟");
       if (open) { await vscode.env.openExternal(vscode.Uri.parse(result.url)); }
     }
   });
 
   await app.init();
-  void app.refresh().catch((error: unknown) => output.appendLine(error instanceof Error ? error.message : "Refresh failed."));
+  void app.refresh().catch((error: unknown) => record(error instanceof Error ? error.message : "重新整理失敗。"));
 }
 
 export async function deactivate(): Promise<void> { await controller?.close(); }

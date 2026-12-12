@@ -1,0 +1,281 @@
+(() => {
+  const vscode = acquireVsCodeApi();
+  const app = document.getElementById("app");
+  const announcer = document.getElementById("announcer");
+  const pending = new Map();
+  let current;
+  let nextId = 0;
+  let receivedState = false;
+  let lastEvent = "";
+
+  const labels = {
+    connect: "連線 GitLab", disconnect: "中斷連線", start: "開始派送", stop: "停止派送", refresh: "重新整理",
+    logs: "查看輸出", settings: "設定", markReady: "標記待派送", unmarkReady: "移除待派送標籤", retry: "重試任務",
+    rebuild: "重建審查", review: "審查變更", publish: "發布草稿 MR", openIssue: "在 GitLab 開啟 Issue",
+    openWorkspace: "開啟工作目錄", openMr: "開啟合併請求",
+    claimManagement: "在此視窗取得管理權", checkManagement: "查看交接進度", releaseManagement: "釋放管理權", confirmRecovery: "確認舊任務已停止",
+  };
+
+  function el(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) { element.className = className; }
+    if (text !== undefined) { element.textContent = text; }
+    return element;
+  }
+
+  function button(action, key, options = {}) {
+    const item = el("button", options.primary ? "button button-primary" : "button button-secondary", labels[action]);
+    item.type = "button";
+    item.dataset.action = action;
+    if (key) { item.dataset.key = key; }
+    item.dataset.focusKey = `${action}:${key || ""}`;
+    item.disabled = Boolean(options.disabled);
+    if ([...pending.values()].some((entry) => entry === item.dataset.focusKey)) { item.setAttribute("aria-disabled", "true"); }
+    const hints = {
+      markReady: "標記後若派送已啟用，任務可能立即開始。",
+      unmarkReady: "移除後會停止此 Issue 的執行，並使其失去後續發布資格。",
+      stop: "停止派送會中止正在執行的任務。",
+    };
+    const hint = options.reason || hints[action];
+    if (hint) { item.title = hint; }
+    if (options.issue || hint) { item.setAttribute("aria-label", [labels[action], options.issue, hint].filter(Boolean).join("：")); }
+    return item;
+  }
+
+  function statusFor(state) {
+    if (state.connecting) { return ["連線處理中", "working"]; }
+    if (!state.connection) { return ["尚未連線", "muted"]; }
+    if (!state.hasSession) { return ["需要重新連線", "error"]; }
+    if (state.status) { return ["同步需要注意", "error"]; }
+    if (state.refreshing) { return ["同步中", "working"]; }
+    if (!state.hasSnapshot) { return ["等待首次同步", "muted"]; }
+    return ["已連線", "good"];
+  }
+
+  function metric(value, label) {
+    const card = el("div", "metric");
+    card.append(el("span", "metric-value", String(value)), el("span", "metric-label", label));
+    return card;
+  }
+
+  function section(title, description) {
+    const block = el("section", "section");
+    const header = el("div", "section-heading");
+    const heading = el("div");
+    heading.append(el("h2", "section-title", title));
+    if (description) { heading.append(el("p", "section-description", description)); }
+    header.append(heading);
+    block.append(header);
+    return block;
+  }
+
+  function issueCard(issue) {
+    const card = el("article", "issue-card");
+    const top = el("div", "issue-top");
+    const identity = el("div", "issue-identity");
+    identity.append(el("span", "project-name", issue.project), el("h3", "issue-title", `#${issue.iid} ${issue.title}`));
+    top.append(identity, el("span", `issue-status ${issue.phase === "blocked" ? "is-error" : ""}`, issue.status));
+    card.append(top);
+    if (issue.detail) { card.append(el("p", "issue-detail", issue.detail)); }
+    const actions = el("div", "issue-actions");
+    const primary = [issue.ready ? "unmarkReady" : "markReady", "review", "retry", "publish"]
+      .filter((action) => issue.actions.includes(action)).slice(0, 3);
+    for (const action of primary) { actions.append(button(action, issue.key, { issue: `#${issue.iid} ${issue.title}` })); }
+    const other = issue.actions.filter((action) => !primary.includes(action));
+    if (other.length) {
+      const details = el("details", "more");
+      details.dataset.issueKey = issue.key;
+      const summary = el("summary", "more-summary", "更多操作");
+      summary.dataset.focusKey = `more:${issue.key}`;
+      details.append(summary);
+      const menu = el("div", "more-menu");
+      for (const action of other) { menu.append(button(action, issue.key, { issue: `#${issue.iid} ${issue.title}` })); }
+      details.append(menu);
+      actions.append(details);
+    }
+    if (issue.busy) { actions.append(el("span", "busy-note", "操作進行中…")); }
+    card.append(actions);
+    return card;
+  }
+
+  function render(state) {
+    if (!app) { return; }
+    const focused = document.activeElement?.dataset?.focusKey;
+    const expanded = [...app.querySelectorAll("details[open]")].map((item) => item.dataset.issueKey).filter(Boolean);
+    const content = document.createDocumentFragment();
+    const header = el("header", "hero");
+    const heroText = el("div", "hero-copy");
+    heroText.append(el("p", "eyebrow", "GITLAB × CODEX"), el("h1", "hero-title", "Symphony 工作台"),
+      el("p", "hero-description", "掌握派送進度，審查變更後再發布。"));
+    const [status, tone] = statusFor(state);
+    const statusBox = el("div", "connection-box");
+    const chip = el("span", `connection-status ${tone}`, status);
+    chip.prepend(el("span", "status-dot"));
+    statusBox.append(chip);
+    if (state.connection) { statusBox.append(el("p", "account", `${state.connection.group} · @${state.connection.user}`)); }
+    header.append(heroText, statusBox);
+    content.append(header);
+
+    if (state.status) {
+      const alert = el("div", "notice notice-error");
+      alert.setAttribute("role", "status");
+      alert.append(el("strong", "notice-title", "需要注意"), el("span", "notice-text", state.status));
+      content.append(alert);
+    }
+    const managementText = {
+      initializing: "正在確認 Symphony 管理權。",
+      available: "目前沒有管理視窗。請在要使用的視窗取得管理權。",
+      owner: "此視窗正在管理 Symphony。",
+      other: "另一個視窗正在管理 Symphony。若沒有執行中的任務，可在此視窗直接取得管理權。",
+      waiting: "正在等待目前任務或發布完成後釋放管理權。釋放後請在此視窗再次取得。",
+      unknown: "無法確認目前的管理視窗。可以嘗試取得管理權；若無法聯絡，請重新載入或關閉其他視窗。",
+    };
+    const management = el("div", "notice");
+    management.setAttribute("role", "status");
+    management.append(el("p", "notice-text", managementText[state.management] || (state.owner ? managementText.owner : managementText.unknown)));
+    if (!state.owner && state.connection?.enabled) {
+      management.append(el("p", "notice-text", "自動派送已啟用，取得管理權後可能立即開始。"));
+    }
+    content.append(management);
+    if (state.recovering) {
+      const recovery = el("div", "notice notice-error");
+      recovery.setAttribute("role", "status");
+      recovery.append(el("strong", "notice-title", "上次任務需要確認"),
+        el("span", "notice-text", `請先確認 ${state.recovering} 的舊 Codex 任務已停止，才能恢復派送。`));
+      content.append(recovery);
+    }
+    if (state.connection && !state.trusted) {
+      content.append(el("p", "notice", "信任此工作區後，才能開始派送、重試或發布。"));
+    }
+
+    const controls = el("div", "controls");
+    if (!state.owner) {
+      const claim = button(state.management === "waiting" ? "checkManagement" : "claimManagement", undefined,
+        { primary: true, disabled: state.management === "initializing",
+        reason: state.management === "waiting" ? "查看目前任務，可選擇繼續等待或停止任務。" : "若自動派送已啟用，取得管理權後可能立即開始。" });
+      if (state.management === "waiting") {
+        claim.textContent = "查看交接進度";
+        claim.setAttribute("aria-label", "查看交接進度：可繼續等待或停止執行中的任務。");
+      }
+      controls.append(claim);
+    } else {
+      controls.append(button("releaseManagement", undefined, { disabled: state.draining }));
+      if (state.recovering) { controls.append(button("confirmRecovery", undefined, { primary: true, disabled: state.draining })); }
+    }
+    if (!state.connection || !state.hasSession) {
+      controls.append(button("connect", undefined, { primary: state.owner, disabled: !state.owner || state.connecting || state.draining }));
+    } else {
+      const action = state.connection.enabled ? "stop" : "start";
+      controls.append(button(action, undefined, { primary: true,
+        disabled: !state.owner || state.connecting || state.draining || (action === "start" && !state.trusted) }));
+      controls.append(button("refresh", undefined, { disabled: state.connecting || state.refreshing }));
+    }
+    controls.append(button("logs"), button("settings"));
+    if (state.connection && state.owner) {
+      const more = el("details", "more connection-more");
+      more.dataset.issueKey = "connection";
+      const summary = el("summary", "more-summary", "連線選項");
+      summary.dataset.focusKey = "more:connection";
+      more.append(summary);
+      const menu = el("div", "more-menu");
+      menu.append(button("connect", undefined, { disabled: state.connecting || state.draining }), button("disconnect", undefined, { disabled: state.connecting || state.draining }));
+      more.append(menu);
+      controls.append(more);
+    }
+    content.append(controls);
+
+    const counts = {
+      queued: state.issues.filter((issue) => issue.ready && (!issue.phase || issue.phase === "queued" || issue.phase === "retryWaiting")).length,
+      running: state.issues.filter((issue) => issue.phase === "running").length,
+      review: state.issues.filter((issue) => issue.phase === "review").length,
+      attention: state.issues.filter((issue) => issue.phase === "blocked").length,
+    };
+    const metrics = el("div", "metrics");
+    metrics.setAttribute("role", "group");
+    metrics.setAttribute("aria-label", "任務狀態總覽");
+    const count = (value) => state.hasSnapshot ? value : "—";
+    metrics.append(metric(count(counts.queued), "待派送／重試"), metric(count(counts.running), "執行中"),
+      metric(count(counts.review), "待審查"), metric(count(counts.attention), "需要處理"));
+    content.append(metrics);
+
+    const running = section("目前任務", "任務會依派送狀態自動更新。");
+    const active = state.issues.find((issue) => issue.key === state.activeIssue) || state.issues.find((issue) => issue.phase === "running");
+    if (active) {
+      const currentTask = el("div", "current-task");
+      currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
+        el("span", "current-project", active.project));
+      running.append(currentTask);
+    } else { running.append(el("p", "empty-compact", "目前沒有執行中的任務。")); }
+    content.append(running);
+
+    const tasks = section("我的 Issue", "顯示目前群組與子群組中指派給你的未結 Issue。");
+    const sync = state.lastSync ? `上次同步：${new Date(state.lastSync).toLocaleString("zh-TW")}` : "尚未完成同步";
+    tasks.querySelector(".section-heading").append(el("span", "section-meta", sync));
+    if (!state.connection) { tasks.append(el("p", "empty", "連線 GitLab 後，這裡會顯示可派送的 Issue。")); }
+    else if (!state.hasSnapshot) { tasks.append(el("p", "empty", state.status ? "無法載入 Issue，請檢查上方訊息後重新整理。" : "正在等待 GitLab 資料。")); }
+    else if (!state.issues.length) { tasks.append(el("p", "empty", "此群組目前沒有指派給你的未結 Issue。")); }
+    else {
+      const list = el("div", "issue-list");
+      for (const issue of state.issues) { list.append(issueCard(issue)); }
+      tasks.append(list);
+      tasks.append(el("p", "help", "標記待派送後可能立即開始；移除標籤會停止執行中的任務，並使尚未開始的發布失去資格。若標籤不存在，GitLab 可能建立專案標籤。"));
+    }
+    content.append(tasks);
+
+    const events = section("即時事件", "顯示此視窗目前帳戶與群組的最近 200 筆事件。");
+    if (!state.events.length) { events.append(el("p", "empty-compact", "目前沒有事件。")); }
+    else {
+      const list = el("ol", "event-list");
+      for (const entry of [...state.events].reverse()) {
+        const line = el("li", "event");
+        const time = el("time", "event-time", new Date(entry.at).toLocaleTimeString("zh-TW"));
+        time.dateTime = entry.at;
+        line.append(time, el("span", "event-text", entry.text));
+        list.append(line);
+      }
+      events.append(list);
+    }
+    content.append(events);
+    app.replaceChildren(content);
+    for (const item of app.querySelectorAll("details[data-issue-key]")) { if (expanded.includes(item.dataset.issueKey)) { item.open = true; } }
+    if (focused) {
+      const alternatives = { start: "stop", stop: "start", markReady: "unmarkReady", unmarkReady: "markReady",
+        claimManagement: "checkManagement", checkManagement: "claimManagement" };
+      const [action, ...identity] = focused.split(":");
+      const alternate = alternatives[action] ? `${alternatives[action]}:${identity.join(":")}` : "";
+      const candidates = [...app.querySelectorAll("[data-focus-key]")];
+      const replacement = candidates.find((item) => item.dataset.focusKey === focused && !item.disabled)
+        || candidates.find((item) => item.dataset.focusKey === alternate && !item.disabled)
+        || app.querySelector(".controls button:not([disabled])");
+      replacement?.focus({ preventScroll: true });
+    }
+  }
+
+  app?.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target.closest("button[data-action]") : undefined;
+    if (!target || target.disabled || target.getAttribute("aria-disabled") === "true") { return; }
+    const requestId = String(++nextId);
+    pending.set(requestId, target.dataset.focusKey);
+    target.setAttribute("aria-disabled", "true");
+    vscode.postMessage({ type: "action", action: target.dataset.action, key: target.dataset.key, requestId });
+  });
+
+  window.addEventListener("message", (event) => {
+    const message = event.data;
+    if (message?.type === "state") {
+      current = message.state;
+      const latest = current.events.at(-1);
+      const eventId = latest ? `${latest.at}\0${latest.text}` : "";
+      if (receivedState && eventId && eventId !== lastEvent && announcer) { announcer.textContent = `新事件：${latest.text}`; }
+      lastEvent = eventId;
+      receivedState = true;
+      render(current);
+    }
+    else if (message?.type === "result") {
+      pending.delete(message.requestId);
+      if (!message.ok && announcer) { announcer.textContent = "目前狀態不允許此操作，請重新確認。"; }
+      if (current) { render(current); }
+    }
+  });
+  vscode.postMessage({ type: "ready" });
+})();

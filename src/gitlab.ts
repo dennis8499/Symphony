@@ -120,14 +120,15 @@ export class GitLab {
     return `Authorization: Basic ${Buffer.from(`oauth2:${this.token}`).toString("base64")}`;
   }
 
-  private async request<T>(resource: string, signal: AbortSignal, query: Query = {}, body?: object): Promise<{
+  private async request<T>(resource: string, signal: AbortSignal, query: Query = {}, body?: object,
+    method: "GET" | "POST" | "PUT" = body === undefined ? "GET" : "POST"): Promise<{
     data: T; headers: IncomingHttpHeaders;
   }> {
     const url = new URL(`api/v4/${resource}`, this.base);
     for (const [key, value] of Object.entries(query)) { url.searchParams.set(key, String(value)); }
     let response;
     try {
-      response = await this.transport(url, body === undefined ? "GET" : "POST", this.token,
+      response = await this.transport(url, method, this.token,
         body === undefined ? undefined : JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(15_000)]), this.ca);
     } catch (error) {
       signal.throwIfAborted();
@@ -213,6 +214,13 @@ export class GitLab {
     const verified = issues(userId, project.id, [rawIssue]).find((entry) => entry.iid === issue.iid);
     if (!verified || (requireReady && !verified.ready)) { throw new Error("The issue no longer meets the dispatch conditions."); }
     return { project, issue: verified };
+  }
+
+  async setReady(userId: number, issue: Pick<Issue, "projectId" | "iid">, ready: boolean,
+    signal: AbortSignal): Promise<Issue | undefined> {
+    const { data } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal, {},
+      ready ? { add_labels: "symphony:ready" } : { remove_labels: "symphony:ready" }, "PUT");
+    return issues(userId, issue.projectId, [data]).find((entry) => entry.iid === issue.iid);
   }
 
   async branch(projectId: number, branch: string, signal: AbortSignal): Promise<string | undefined> {

@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createConnection, createServer, type Server } from "node:net";
 import path from "node:path";
-import { tmpdir } from "node:os";
 import type { Job } from "./core";
 import type { Review } from "./git";
 import type { GitLabUser, Group } from "./gitlab";
@@ -11,6 +10,8 @@ import type { Publication } from "./publish";
 export interface Connection { url: string; user: GitLabUser; group: Group; enabled: boolean; revision?: string; }
 export interface RunRecord { job: Job; review?: Review; mr?: Publication; }
 export type Records = Record<string, RunRecord>;
+export interface RunGuard { id: string; account: string; issue: string; }
+export interface ManagerInfo { id: string; }
 
 export function accountKey(connection: Pick<Connection, "url" | "user">): string {
   return createHash("sha256").update(`${connection.url}\0${connection.user.id}`).digest("hex");
@@ -18,6 +19,7 @@ export function accountKey(connection: Pick<Connection, "url" | "user">): string
 
 export class Store {
   private writes = Promise.resolve();
+  private readonly failedWrites = new Map<string, string>();
   constructor(readonly root: string) {}
 
   private async read<T>(file: string, fallback: T): Promise<T> {
@@ -31,13 +33,24 @@ export class Store {
   private write(file: string, value: unknown): Promise<void> {
     const json = JSON.stringify(value);
     const saving = this.writes.then(async () => {
-      await mkdir(path.dirname(file), { recursive: true });
       const staged = `${file}.${randomUUID()}.tmp`;
-      try { await writeFile(staged, json, { flag: "wx" }); await rename(staged, file); }
-      finally { await unlink(staged).catch(() => {}); }
+      try {
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(staged, json, { flag: "wx" });
+        await rename(staged, file);
+        this.failedWrites.delete(file);
+      } catch (error) {
+        this.failedWrites.set(file, json);
+        throw error;
+      } finally { await unlink(staged).catch(() => {}); }
     });
     this.writes = saving.catch(() => {});
     return saving;
+  }
+
+  async retryFailedWrites(): Promise<void> {
+    await this.writes;
+    for (const [file, json] of [...this.failedWrites]) { await this.write(file, JSON.parse(json)); }
   }
 
   connection(): Promise<Connection | null> { return this.read(path.join(this.root, "connection.json"), null); }
@@ -45,25 +58,166 @@ export class Store {
   account(connection: Connection): string { return path.join(this.root, "accounts", accountKey(connection)); }
   records(connection: Connection): Promise<Records> { return this.read(path.join(this.account(connection), "runs.json"), {}); }
   saveRecords(connection: Connection, records: Records): Promise<void> { return this.write(path.join(this.account(connection), "runs.json"), records); }
+  recordsForAccount(account: string): Promise<Records> {
+    if (!/^[a-f0-9]{64}$/.test(account)) { throw new Error("Invalid Symphony account identity."); }
+    return this.read(path.join(this.root, "accounts", account, "runs.json"), {});
+  }
+  saveRecordsForAccount(account: string, records: Records): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(account)) { throw new Error("Invalid Symphony account identity."); }
+    return this.write(path.join(this.root, "accounts", account, "runs.json"), records);
+  }
+  async runGuard(): Promise<RunGuard | null> {
+    const guard = await this.read<RunGuard | null>(path.join(this.root, "run-guard.json"), null);
+    if (guard && (!/^[a-f0-9-]{36}$/.test(guard.id) || !/^[a-f0-9]{64}$/.test(guard.account) ||
+      !/^\d+:\d+$/.test(guard.issue))) { throw new Error("Could not read Symphony local state."); }
+    return guard;
+  }
+  saveRunGuard(guard: RunGuard | null): Promise<void> { return this.write(path.join(this.root, "run-guard.json"), guard); }
+  async managerInfo(): Promise<ManagerInfo | null> {
+    const info = await this.read<ManagerInfo | null>(path.join(this.root, "manager.json"), null);
+    if (info && !/^[a-f0-9-]{36}$/.test(info.id)) { throw new Error("Could not read Symphony local state."); }
+    return info;
+  }
+  saveManagerInfo(info: ManagerInfo | null): Promise<void> { return this.write(path.join(this.root, "manager.json"), info); }
+}
+
+export type ProfileEndpoint = string | { host: "127.0.0.1"; port: number };
+const arbitrationPort = 19019;
+
+export function profileEndpoint(identity: string, purpose: string, platform: string): ProfileEndpoint {
+  const normalized = platform === "win32" ? identity.toLowerCase() : identity;
+  const digest = createHash("sha256").update(normalized).digest();
+  const hash = digest.toString("hex").slice(0, 28);
+  if (platform === "win32") {
+    const suffix = purpose === "owner" ? "" : `-${purpose}`;
+    return `\\\\.\\pipe\\symphony-gitlab-${hash}${suffix}`;
+  }
+  if (purpose === "owner" || purpose === "handoff") {
+    const owner = digest.readUInt32BE(0) % 40000;
+    const gate = (owner + 1 + digest.readUInt32BE(4) % 39999) % 40000;
+    return { host: "127.0.0.1", port: 20000 + (purpose === "owner" ? owner : gate) };
+  }
+  const control = createHash("sha256").update(`${normalized}\0${purpose}`).digest("hex").slice(0, 40);
+  return path.posix.join("/tmp", `symphony-${control}.sock`);
+}
+
+export function profileCandidates(identity: string, purpose: string, platform: string): ProfileEndpoint[] {
+  const first = profileEndpoint(identity, purpose, platform);
+  if (typeof first === "string") { return [first]; }
+  const endpoints: ProfileEndpoint[] = [first];
+  const ports = new Set([first.port]);
+  for (let index = 1; endpoints.length < 8; index++) {
+    const hash = createHash("sha256").update(`${identity}\0${purpose}\0${index}`).digest();
+    const port = 20000 + hash.readUInt32BE(0) % 40000;
+    if (!ports.has(port)) { ports.add(port); endpoints.push({ host: "127.0.0.1", port }); }
+  }
+  return endpoints;
+}
+
+function lockSignature(identity: string, purpose: string): string {
+  return `symphony-lock:${createHash("sha256").update(`${identity}\0${purpose}`).digest("hex")}`;
+}
+
+async function probeEndpoint(endpoint: Exclude<ProfileEndpoint, string>, signature: string): Promise<"free" | "same" | "other" | "unknown"> {
+  return new Promise((resolve) => {
+    const socket = createConnection(endpoint);
+    let input = "";
+    let done = false;
+    const finish = (value: "free" | "same" | "other" | "unknown") => {
+      if (!done) { done = true; socket.destroy(); resolve(value); }
+    };
+    socket.setTimeout(500, () => finish("unknown"));
+    socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ECONNREFUSED" ? "free" : "unknown"));
+    socket.once("end", () => finish(input ? "other" : "unknown"));
+    socket.on("data", (chunk: Buffer) => {
+      input += chunk.toString("utf8");
+      if (input.length > 256) { finish("other"); return; }
+      const end = input.indexOf("\n");
+      if (end >= 0) { finish(input.slice(0, end) === signature ? "same" : "other"); }
+    });
+  });
+}
+
+export async function profilePipe(storageDirectory: string, purpose = "owner"): Promise<ProfileEndpoint> {
+  await mkdir(storageDirectory, { recursive: true });
+  const location = await realpath(storageDirectory);
+  return profileEndpoint(location, purpose, process.platform);
 }
 
 export class ProfileLock {
   private constructor(private readonly server: Server) {}
 
-  static async acquire(storageDirectory: string): Promise<ProfileLock | undefined> {
+  static async acquire(storageDirectory: string, purpose = "owner"): Promise<ProfileLock | undefined> {
     await mkdir(storageDirectory, { recursive: true });
-    const location = await realpath(storageDirectory);
-    const windows = process.platform === "win32";
-    const identity = windows ? location.toLowerCase() : location;
-    const hash = createHash("sha256").update(identity).digest("hex").slice(0, 28);
-    const pipe = windows ? `\\\\.\\pipe\\symphony-gitlab-${hash}` : path.join(tmpdir(), `symphony-gitlab-${hash}.sock`);
-    const server = createServer((connection) => connection.destroy());
+    return this.acquireIdentity(await realpath(storageDirectory), purpose, process.platform);
+  }
+
+  static async acquireIdentity(identity: string, purpose: string, platform: string): Promise<ProfileLock | undefined> {
+    const candidates = profileCandidates(identity, purpose, platform);
+    if (typeof candidates[0] === "string") { return this.acquireEndpoint(candidates[0]); }
+    let arbitration: ProfileLock | undefined;
+    for (let attempt = 0; attempt < 100 && !arbitration; attempt++) {
+      arbitration = await this.acquireEndpoint({ host: "127.0.0.1", port: arbitrationPort });
+      if (!arbitration) { await new Promise((resolve) => setTimeout(resolve, 20)); }
+    }
+    if (!arbitration) { throw new Error("本機管理協調通道被占用，請稍後再試。"); }
+    try {
+      const signature = lockSignature(identity, purpose);
+      for (let attempt = 0; attempt < 8; attempt++) {
+        let available: Exclude<ProfileEndpoint, string> | undefined;
+        for (const candidate of candidates) {
+          if (typeof candidate === "string") { continue; }
+          const status = await probeEndpoint(candidate, signature);
+          if (status === "same") { return undefined; }
+          if (status === "unknown") { throw new Error("無法安全確認本機管理通道，請稍後再試。"); }
+          if (status === "free" && !available) { available = candidate; }
+        }
+        if (!available) { throw new Error("本機管理通道已被占用，請稍後再試。"); }
+        const lock = await this.acquireEndpoint(available, signature);
+        if (lock) { return lock; }
+      }
+      throw new Error("無法取得本機管理通道，請稍後再試。");
+    } finally { await arbitration.close(); }
+  }
+
+  static async present(storageDirectory: string, purpose = "owner"): Promise<boolean | undefined> {
+    await mkdir(storageDirectory, { recursive: true });
+    const identity = await realpath(storageDirectory);
+    const candidates = profileCandidates(identity, purpose, process.platform);
+    const first = candidates[0];
+    if (typeof first === "string") {
+      return new Promise((resolve) => {
+        const socket = createConnection(first);
+        let done = false;
+        const finish = (value: boolean | undefined) => { if (!done) { done = true; socket.destroy(); resolve(value); } };
+        socket.setTimeout(1500, () => finish(undefined));
+        socket.once("connect", () => finish(true));
+        socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ENOENT" ? false : undefined));
+      });
+    }
+    const signature = lockSignature(identity, purpose);
+    let uncertain = false;
+    for (const candidate of candidates) {
+      if (typeof candidate === "string") { continue; }
+      const status = await probeEndpoint(candidate, signature);
+      if (status === "same") { return true; }
+      if (status === "unknown") { uncertain = true; }
+    }
+    return uncertain ? undefined : false;
+  }
+
+  static async acquireEndpoint(pipe: ProfileEndpoint, signature?: string): Promise<ProfileLock | undefined> {
+    const server = createServer((connection) => {
+      connection.on("error", () => {});
+      if (signature) { connection.end(`${signature}\n`); } else { connection.destroy(); }
+    });
     return new Promise((resolve, reject) => {
       server.once("error", (error: NodeJS.ErrnoException) => {
         if (error.code === "EADDRINUSE" || error.code === "EACCES") { resolve(undefined); }
         else { reject(error); }
       });
-      server.listen(pipe, () => resolve(new ProfileLock(server)));
+      if (typeof pipe === "string") { server.listen(pipe, () => resolve(new ProfileLock(server))); }
+      else { server.listen(pipe, () => resolve(new ProfileLock(server))); }
       server.unref();
     });
   }

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Symphony 儀表板測試資料</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { --vscode-font-family: system-ui, sans-serif; --vscode-font-size: 13px; --vscode-foreground: #cccccc;
+      --vscode-editor-background: #1f1f1f; --vscode-sideBar-background: #252526; --vscode-descriptionForeground: #a8a8a8;
+      --vscode-panel-border: #454545; --vscode-focusBorder: #007fd4; --vscode-textLink-foreground: #4daafc;
+      --vscode-button-foreground: #ffffff; --vscode-button-background: #0078d4; --vscode-button-hoverBackground: #026ec1;
+      --vscode-button-secondaryForeground: #cccccc; --vscode-button-secondaryBackground: #3a3d41;
+      --vscode-button-secondaryHoverBackground: #45494e; --vscode-editorWidget-background: #252526;
+      --vscode-widget-shadow: #00000080; --vscode-errorForeground: #f48771; --vscode-testing-iconPassed: #89d185;
+      --vscode-textBlockQuote-background: #292929; }
+    @media (prefers-color-scheme: light) {
+      :root { --vscode-foreground: #202020; --vscode-editor-background: #ffffff; --vscode-sideBar-background: #f4f4f4;
+        --vscode-descriptionForeground: #565656; --vscode-panel-border: #cccccc; --vscode-focusBorder: #005fb8;
+        --vscode-textLink-foreground: #006ab1; --vscode-button-foreground: #ffffff; --vscode-button-background: #006ab1;
+        --vscode-button-hoverBackground: #005a96; --vscode-button-secondaryForeground: #202020;
+        --vscode-button-secondaryBackground: #e2e2e2; --vscode-button-secondaryHoverBackground: #d5d5d5;
+        --vscode-editorWidget-background: #ffffff; --vscode-widget-shadow: #00000040; --vscode-errorForeground: #a1260d;
+        --vscode-testing-iconPassed: #16825d; --vscode-textBlockQuote-background: #eeeeee; }
+    }
+    :root[data-contrast="high"] { --vscode-foreground: #ffffff; --vscode-editor-background: #000000;
+      --vscode-sideBar-background: #000000; --vscode-descriptionForeground: #ffffff; --vscode-panel-border: #ffffff;
+      --vscode-focusBorder: #ffff00; --vscode-textLink-foreground: #6fc3ff; --vscode-button-foreground: #000000;
+      --vscode-button-background: #ffffff; --vscode-button-hoverBackground: #eeeeee; --vscode-button-border: #ffffff;
+      --vscode-button-secondaryForeground: #ffffff; --vscode-button-secondaryBackground: #000000;
+      --vscode-button-secondaryHoverBackground: #333333; --vscode-editorWidget-background: #000000;
+      --vscode-widget-border: #ffffff; --vscode-errorForeground: #ff8585; --vscode-testing-iconPassed: #ffffff;
+      --vscode-textBlockQuote-background: #000000; }
+  </style>
+  <link rel="stylesheet" href="../media/dashboard.css">
+</head>
+<body>
+  <main id="app" aria-label="Symphony 儀表板"></main>
+  <div id="announcer" class="sr-only" aria-live="polite"></div>
+  <script>
+    // Local fixture only: no GitLab connection or credentials are used.
+    const fixture = {
+      connection: { url: "https://gitlab.example.test/", group: "example/team", user: "developer", enabled: true },
+      owner: true, trusted: true, hasSession: true, hasSnapshot: true, connecting: false, refreshing: false,
+      lastSync: Date.now(), activeIssue: "8:12", issues: [
+        { key: "8:12", project: "example/team/service", iid: 12, title: "新增搜尋功能", status: "執行中", ready: true,
+          phase: "running", busy: false, actions: ["openIssue", "unmarkReady"] },
+        { key: "8:13", project: "example/team/service", iid: 13, title: "修正使用者設定", status: "待審查", ready: true,
+          phase: "review", busy: false, actions: ["openIssue", "unmarkReady", "review", "publish", "openWorkspace"] },
+        { key: "9:4", project: "example/team/web", iid: 4, title: "改善錯誤訊息", status: "尚未標記待派送", ready: false,
+          busy: false, actions: ["openIssue", "markReady"] }
+      ], events: [{ at: new Date().toISOString(), text: "8:12 Codex 回合已開始。" }]
+    };
+    document.body.dataset.xss = "clean";
+    if (new URLSearchParams(location.search).has("highContrast")) { document.documentElement.dataset.contrast = "high"; }
+    if (new URLSearchParams(location.search).has("xss")) {
+      fixture.issues[0].title = "<img src=x onerror=\"document.body.dataset.xss='failed'\">";
+    }
+    new MutationObserver(() => requestAnimationFrame(() => {
+      document.body.dataset.overflow = String(document.documentElement.scrollWidth > window.innerWidth);
+      document.body.dataset.activeFocus = document.activeElement?.dataset?.focusKey || "none";
+    })).observe(document.getElementById("app"), { childList: true, subtree: true });
+    window.fixtureMessages = [];
+    window.acquireVsCodeApi = () => ({ postMessage(message) {
+      window.fixtureMessages.push(message);
+      if (message.type === "ready") { setTimeout(() => window.postMessage({ type: "state", state: fixture }, "*"), 0); }
+      if (message.type === "action") {
+        document.body.dataset.lastAction = message.action;
+        document.body.dataset.lastKey = message.key || "";
+        const issue = fixture.issues.find((entry) => entry.key === message.key);
+        if (issue && message.action === "markReady") {
+          issue.ready = true;
+          issue.status = "待派送";
+          issue.actions = issue.actions.map((action) => action === "markReady" ? "unmarkReady" : action);
+          setTimeout(() => window.postMessage({ type: "state", state: fixture }, "*"), 0);
+        }
+        if (message.action === "review") {
+          fixture.events.push({ at: new Date().toISOString(), text: "已開啟審查。" });
+          setTimeout(() => window.postMessage({ type: "state", state: fixture }, "*"), 0);
+        }
+        setTimeout(() => window.postMessage({ type: "result", requestId: message.requestId, ok: true }, "*"), 0);
+      }
+    } });
+  </script>
+  <script src="../media/dashboard.js"></script>
+</body>
+</html>

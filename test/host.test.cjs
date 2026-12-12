@@ -6,9 +6,10 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { Controller } = require("../dist/controller");
 const { Git } = require("../dist/git");
-const { GitLab, GitLabError } = require("../dist/gitlab");
+const { GitLab, GitLabError, TransientError } = require("../dist/gitlab");
 const { publishDraft } = require("../dist/publish");
 const { accountKey, ProfileLock, Store } = require("../dist/storage");
+const { dashboardActionAllowed, dashboardState } = require("../dist/ui");
 
 const origin = "https://gitlab.example.test/";
 const sha = "a".repeat(40);
@@ -85,6 +86,7 @@ test("a failed page preserves the last visible snapshot while a confirmed 401 cl
     store: async (key, value) => secrets.set(key, value), delete: async (key) => secrets.delete(key) },
     () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
   await controller.init();
+  await controller.claimManagement();
   t.after(() => controller.close());
   await controller.connect(origin, "group", "fixture-token");
   assert.deepEqual([...controller.view().snapshot.issues.keys()], [issue.key]);
@@ -114,7 +116,8 @@ test("the review commit includes new and removed files and stays fixed after wor
   await git.init();
   const repo = path.join(root, "manual-repo");
   await mkdir(repo);
-  const localGit = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+  const localGit = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
+    { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
   localGit("init", "-b", "main");
   await writeFile(path.join(repo, "before.txt"), "original\n");
   await writeFile(path.join(repo, ".gitignore"), "git.exe\n");
@@ -189,6 +192,7 @@ test("a review rebuild requires a new default branch and retains the old review 
   const app = new Controller(store, { get: async (key) => key === accountKey(connection) ? "fixture-token" : undefined,
     store: async () => {}, delete: async () => {} }, () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
   await app.init();
+  await app.claimManagement();
   t.after(() => app.close());
   await app.refresh();
   await assert.rejects(app.rebuildReview(issue.key), /previous default branch/);
@@ -201,4 +205,201 @@ test("a review rebuild requires a new default branch and retains the old review 
   const record = (await store.records(connection))[issue.key];
   assert.equal(record.job.phase, "queued");
   assert.equal(record.review, undefined);
+});
+
+test("ready label updates use PUT without replacing unrelated GitLab labels", async () => {
+  let labels = ["bug", "important"];
+  const requests = [];
+  const client = new GitLab(origin, "fixture-token", undefined, async (url, method, token, body) => {
+    assert.equal(url.pathname, "/api/v4/projects/8/issues/1");
+    assert.equal(method, "PUT");
+    assert.equal(token, "fixture-token");
+    const payload = JSON.parse(body);
+    requests.push(payload);
+    if (payload.add_labels) { labels = [...labels, payload.add_labels]; }
+    if (payload.remove_labels) { labels = labels.filter((label) => label !== payload.remove_labels); }
+    return reply({ ...wireIssue(1, 8, 3, false), labels });
+  });
+  const signal = new AbortController().signal;
+  const marked = await client.setReady(3, issue, true, signal);
+  assert.equal(marked.ready, true);
+  assert.deepEqual(marked.labels, ["bug", "important", "symphony:ready"]);
+  const unmarked = await client.setReady(3, issue, false, signal);
+  assert.equal(unmarked.ready, false);
+  assert.deepEqual(unmarked.labels, ["bug", "important"]);
+  assert.deepEqual(requests, [{ add_labels: "symphony:ready" }, { remove_labels: "symphony:ready" }]);
+
+  const forbidden = new GitLab(origin, "fixture-token", undefined, async () => reply({}, { status: 403 }));
+  await assert.rejects(forbidden.setReady(3, issue, true, signal), (error) => error instanceof GitLabError && error.status === 403);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("removing a ready label stops the active issue before a stale poll completes", async (t) => {
+  const dir = await temp(t);
+  let current = { ...issue, labels: ["bug", "symphony:ready"] };
+  let waitForOldPoll = false;
+  const polling = deferred();
+  const releasePoll = deferred();
+  const labelWritten = deferred();
+  const snapshot = () => ({ group, projects: new Map([[8, project]]), issues: new Map([[current.key, { ...current }]]) });
+  t.mock.method(GitLab.prototype, "user", async () => user);
+  t.mock.method(GitLab.prototype, "group", async () => group);
+  t.mock.method(GitLab.prototype, "snapshot", async () => {
+    const result = snapshot();
+    if (waitForOldPoll) { waitForOldPoll = false; polling.resolve(); await releasePoll.promise; }
+    return result;
+  });
+  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue: { ...current } }));
+  t.mock.method(GitLab.prototype, "setReady", async (_userId, _issue, ready) => {
+    current = { ...current, ready, labels: ready ? ["bug", "symphony:ready"] : ["bug"] };
+    labelWritten.resolve();
+    return { ...current };
+  });
+  const secrets = new Map();
+  const app = new Controller(new Store(dir), { get: async (key) => secrets.get(key),
+    store: async (key, value) => secrets.set(key, value), delete: async (key) => secrets.delete(key) },
+    () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
+  await app.init();
+  await app.claimManagement();
+  t.after(() => app.close());
+  await app.connect(origin, "group", "fixture-token");
+  const stop = new AbortController();
+  app.session.active = { key: issue.key, stop, done: Promise.resolve() };
+  waitForOldPoll = true;
+  const oldRefresh = app.refresh();
+  await polling.promise;
+  const update = app.setReady(issue.key, false);
+  await labelWritten.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stop.signal.aborted, true, "the active task is stopped without waiting for the stale poll");
+  assert.equal(app.view().snapshot.issues.get(issue.key).ready, false);
+  releasePoll.resolve();
+  await Promise.all([oldRefresh, update]);
+  assert.equal(app.view().snapshot.issues.get(issue.key).ready, false, "an older snapshot cannot restore the label");
+  assert.deepEqual(app.view().snapshot.issues.get(issue.key).labels, ["bug"]);
+});
+
+test("label changes and publication are mutually exclusive for the same issue", async (t) => {
+  const dir = await temp(t);
+  const gate = deferred();
+  const started = deferred();
+  t.mock.method(GitLab.prototype, "user", async () => user);
+  t.mock.method(GitLab.prototype, "group", async () => group);
+  t.mock.method(GitLab.prototype, "snapshot", async () => ({ group, projects: new Map([[8, project]]), issues: new Map([[issue.key, issue]]) }));
+  t.mock.method(GitLab.prototype, "verifyIssue", async () => { started.resolve(); await gate.promise; return { project, issue }; });
+  t.mock.method(GitLab.prototype, "setReady", async () => ({ ...issue, ready: false, labels: [] }));
+  const secrets = new Map();
+  const app = new Controller(new Store(dir), { get: async (key) => secrets.get(key),
+    store: async (key, value) => secrets.set(key, value), delete: async (key) => secrets.delete(key) },
+    () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
+  await app.init();
+  await app.claimManagement();
+  t.after(() => app.close());
+  await app.connect(origin, "group", "fixture-token");
+  const update = app.setReady(issue.key, false);
+  await started.promise;
+  await assert.rejects(app.publish(issue.key, sha), /current issue operation/);
+  gate.resolve();
+  await update;
+
+  const publishGate = deferred();
+  const publishStarted = deferred();
+  t.mock.method(app, "visibleIssue", async () => {
+    publishStarted.resolve();
+    await publishGate.promise;
+    return { session: app.session, checkout, project, issue, review };
+  });
+  t.mock.method(app, "publishReview", async () => ({ iid: 7, url: `${origin}mr/7`, state: "opened" }));
+  app.view().records[issue.key] = { job: { phase: "review", attempts: 1, retryAt: null, message: null }, review };
+  const publishing = app.publish(issue.key, sha);
+  await publishStarted.promise;
+  await assert.rejects(app.setReady(issue.key, false), /current issue operation/);
+  publishGate.resolve();
+  assert.equal((await publishing).iid, 7);
+});
+
+test("an ambiguous label response is reconciled without repeating the write", async (t) => {
+  const dir = await temp(t);
+  let current = { ...issue, ready: false, labels: ["bug"] };
+  let writes = 0;
+  t.mock.method(GitLab.prototype, "user", async () => user);
+  t.mock.method(GitLab.prototype, "group", async () => group);
+  t.mock.method(GitLab.prototype, "snapshot", async () => ({ group, projects: new Map([[8, project]]),
+    issues: new Map([[current.key, { ...current }]]) }));
+  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue: { ...current } }));
+  t.mock.method(GitLab.prototype, "setReady", async (_userId, _issue, ready) => {
+    writes++;
+    current = { ...current, ready, labels: ready ? ["bug", "symphony:ready"] : ["bug"] };
+    if (writes === 1) { throw new TransientError("Simulated lost response"); }
+    throw new GitLabError(502, "projects");
+  });
+  const secrets = new Map();
+  const app = new Controller(new Store(dir), { get: async (key) => secrets.get(key),
+    store: async (key, value) => secrets.set(key, value), delete: async (key) => secrets.delete(key) },
+    () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
+  await app.init();
+  await app.claimManagement();
+  t.after(() => app.close());
+  await app.connect(origin, "group", "fixture-token");
+  await app.setReady(issue.key, true);
+  assert.equal(writes, 1);
+  assert.equal(app.view().snapshot.issues.get(issue.key).ready, true);
+  await app.setReady(issue.key, false);
+  assert.equal(writes, 2, "a server error does not repeat a completed write");
+  assert.equal(app.view().snapshot.issues.get(issue.key).ready, false);
+});
+
+test("an unconfirmed label update remains uncertain when GitLab cannot be refreshed", async (t) => {
+  const dir = await temp(t);
+  let offline = false;
+  let writes = 0;
+  const current = { ...issue, ready: false, labels: ["bug"] };
+  t.mock.method(GitLab.prototype, "user", async () => user);
+  t.mock.method(GitLab.prototype, "group", async () => group);
+  t.mock.method(GitLab.prototype, "snapshot", async () => {
+    if (offline) { throw new GitLabError(503, "projects"); }
+    return { group, projects: new Map([[8, project]]), issues: new Map([[current.key, { ...current }]]) };
+  });
+  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue: { ...current } }));
+  t.mock.method(GitLab.prototype, "setReady", async () => {
+    writes++;
+    offline = true;
+    throw new TransientError("Simulated lost response");
+  });
+  const secrets = new Map();
+  const app = new Controller(new Store(dir), { get: async (key) => secrets.get(key),
+    store: async (key, value) => secrets.set(key, value), delete: async (key) => secrets.delete(key) },
+    () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
+  await app.init();
+  await app.claimManagement();
+  t.after(() => app.close());
+  await app.connect(origin, "group", "fixture-token");
+  await assert.rejects(app.setReady(issue.key, true), /could not be confirmed/);
+  assert.equal(writes, 1);
+  assert.equal(app.view().snapshot.issues.get(issue.key).ready, false);
+  assert.match(app.view().status, /HTTP 503/);
+  assert.equal(app.redact("token=fixture-token"), "token=[已隱藏權杖]");
+});
+
+test("dashboard state limits actions to current ownership, trust and issue identity", () => {
+  const view = { connection: { url: origin, user, group, enabled: false, token: "fixture-token" }, owner: true,
+    hasSession: true, connecting: false, refreshing: false, trusted: true, busyIssues: [],
+    snapshot: { group, projects: new Map([[8, project]]), issues: new Map([[issue.key, { ...issue, title: "fixture-token title" }]]) },
+    records: { [issue.key]: { job: { phase: "review", attempts: 1, retryAt: null, message: null }, review } } };
+  const state = dashboardState(view, [{ at: "2026-01-01T00:00:00.000Z", text: "fixture-token" }],
+    (text) => text.replaceAll("fixture-token", "[已隱藏權杖]"));
+  assert.ok(!JSON.stringify(state).includes("fixture-token"));
+  assert.equal(dashboardActionAllowed(state, "publish", issue.key), true);
+  assert.equal(dashboardActionAllowed(state, "publish", "9:1"), false);
+  assert.equal(dashboardActionAllowed(state, "__proto__", issue.key), false);
+  assert.equal(dashboardActionAllowed(state, "publish", "8:1/../../"), false);
+  assert.equal(dashboardActionAllowed(dashboardState({ ...view, trusted: false }, []), "publish", issue.key), false);
+  assert.equal(dashboardActionAllowed(dashboardState({ ...view, publishing: true }, []), "publish", issue.key), false);
+  assert.equal(dashboardActionAllowed(dashboardState({ ...view, owner: false }, []), "unmarkReady", issue.key), false);
+  assert.equal(dashboardActionAllowed(dashboardState({ ...view, busyIssues: [issue.key] }, []), "unmarkReady", issue.key), false);
 });

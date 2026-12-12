@@ -29,6 +29,21 @@ async function checkedDirectory(parent: string, name: string): Promise<string> {
   return target;
 }
 
+async function existingDirectory(parent: string, name: string): Promise<string | undefined> {
+  const dir = path.join(parent, name);
+  let info;
+  try { info = await lstat(dir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") { return undefined; }
+    throw error;
+  }
+  const target = await realpath(dir);
+  if (!info.isDirectory() || info.isSymbolicLink() || !within(await realpath(parent), target)) {
+    throw new Error("The Symphony working directory is outside its storage location.");
+  }
+  return target;
+}
+
 export class Git {
   private executable?: string;
   constructor(private readonly root: string, private readonly caFile?: string) {}
@@ -92,13 +107,11 @@ export class Git {
   }
 
   async existing(issue: Pick<Issue, "projectId" | "iid">): Promise<Checkout | undefined> {
-    const parent = await this.issueParent(issue);
-    const dir = path.join(parent, String(issue.iid));
-    try { await lstat(dir); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") { return undefined; }
-      throw error;
-    }
-    const managed = await checkedDirectory(parent, String(issue.iid));
+    if (![issue.projectId, issue.iid].every((id) => Number.isSafeInteger(id) && id > 0)) { throw new Error("Invalid issue identifiers."); }
+    const parent = await existingDirectory(this.root, String(issue.projectId));
+    if (!parent) { return undefined; }
+    const managed = await existingDirectory(parent, String(issue.iid));
+    if (!managed) { return undefined; }
     const checkout = await realpath(path.join(managed, "repo"));
     if (!within(managed, checkout)) { throw new Error("The issue checkout is outside its working directory."); }
     const info = JSON.parse(await readFile(path.join(managed, "checkout.json"), "utf8")) as Omit<Checkout, "path">;
@@ -177,7 +190,7 @@ export class Git {
     if (!validSha.test(sha) || !filename || filename.includes("\0")) { throw new Error("Invalid review file reference."); }
     const result = await this.run(checkout.path, ["show", `${sha}:${filename}`], signal);
     const content = result.toString("utf8");
-    return result.includes(0) || content.includes("\uFFFD") ? `Binary file (${result.length} bytes) in commit ${sha}.\n` : content;
+    return result.includes(0) || content.includes("\uFFFD") ? `commit ${sha} 中的二進位檔案（${result.length} 位元組）。\n` : content;
   }
 
   private verifyReview(checkout: Checkout, review: Review): void {

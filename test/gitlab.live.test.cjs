@@ -104,6 +104,16 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   assert.deepEqual([...reportSnapshot.issues.keys()], [`${direct.id}:${reportIssue.iid}`]);
   assert.equal(devSnapshot.issues.size, 2);
 
+  await admin(`projects/${direct.id}/issues/${unmarked.iid}`, "PUT", { labels: "existing" });
+  const candidate = await developer.client.verifyIssue(group.id, devUser.id, { projectId: direct.id, iid: unmarked.iid }, signal, false);
+  const marked = await developer.client.setReady(devUser.id, candidate.issue, true, signal);
+  assert.equal(marked.ready, true);
+  assert.ok(marked.labels.includes("existing"));
+  assert.ok(marked.labels.includes("symphony:ready"));
+  const cleared = await developer.client.setReady(devUser.id, candidate.issue, false, signal);
+  assert.equal(cleared.ready, false);
+  assert.deepEqual(cleared.labels, ["existing"]);
+
   const scratch = await mkdtemp(path.join(tmpdir(), "symphony-gitlab-test-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   async function prepare(actor, user, projectId, iid) {
