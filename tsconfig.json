@@ -5,6 +5,8 @@
     "rootDir": "src",
     "outDir": "dist",
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "types": ["node", "vscode"]

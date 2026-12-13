@@ -15,11 +15,12 @@ test("real Codex loads the isolated SDLC session and stops before an unapproved 
   t.after(() => removeTemp(parent, "symphony-session-live-"));
   const cwd = path.join(parent, "repo");
   await fs.mkdir(cwd);
-  const signal = AbortSignal.timeout(60_000);
   const executable = await findCodex("");
-  const runtime = await prepareSdlcRuntime(path.resolve(__dirname, "../dist/sdlc"), cwd, executable, {}, signal);
+  const runtime = await prepareSdlcRuntime(path.resolve(__dirname, "../dist/sdlc"), cwd, executable, {}, AbortSignal.timeout(120_000));
   for (const approve of [false, true]) {
+    const signal = AbortSignal.timeout(60_000);
     let simulatedTrust = false;
+    let untrusted;
     let prompted = false;
     let fixtureConfig;
     const createRpc = (file, directory, logger, options) => {
@@ -36,7 +37,8 @@ test("real Codex loads the isolated SDLC session and stops before an unapproved 
           }
           if (method === "config/batchWrite") {
             assert.ok(params.expectedVersion);
-            assert.equal(params.edits.length, 4);
+            assert.ok(approve && prompted && untrusted > 0);
+            assert.equal(params.edits.length, untrusted);
             simulatedTrust = true;
             return {};
           }
@@ -45,6 +47,11 @@ test("real Codex loads the isolated SDLC session and stops before an unapproved 
           if (method === "hooks/list" && params.cwds && result.data.flatMap((entry) => entry.hooks)
             .some((hook) => hook.enabled && ["trusted", "managed"].includes(hook.trustStatus) && hook.eventName === "sessionStart")) {
             throw new Error("A trusted external SessionStart hook prevents an isolated test");
+          }
+          if (method === "hooks/list" && params.threadId && !simulatedTrust) {
+            const hooks = result.data.flatMap((entry) => entry.hooks).filter((hook) => hook.source === "sessionFlags");
+            assert.equal(hooks.length, 4);
+            untrusted = hooks.filter((hook) => !["trusted", "managed"].includes(hook.trustStatus)).length;
           }
           if (method === "hooks/list" && params.threadId && simulatedTrust) {
             for (const entry of result.data) for (const hook of entry.hooks) {
@@ -59,7 +66,8 @@ test("real Codex loads the isolated SDLC session and stops before an unapproved 
       runtime, onThread: async () => {}, onNativeQuestion: async () => ({}),
       onQuestion: async () => { throw new Error("Unexpected question"); }, onHookApproval: async () => { prompted = true; return approve; },
       onHookApproved: async () => {}, onSpecApproval: async () => false, onSpecApproved: async () => {},
-    }, createRpc), approve ? /Stopped before model turn/ : /SDLC hooks were not approved|Stopped before model turn/);
-    if (approve && prompted) { assert.equal(simulatedTrust, true); }
+    }, createRpc), approve ? /Stopped before model turn/ : /SDLC hooks were not approved/);
+    assert.equal(prompted, true);
+    assert.equal(simulatedTrust, approve && untrusted > 0);
   }
 });

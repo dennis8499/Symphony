@@ -1,3 +1,7 @@
 # VS Code extension: dependencies and downloaded test VS Code instances
 vscode-extension/node_modules/
 vscode-extension/.vscode-test/
+
+# Generated releases and standalone extension build output
+/dist/
+/vscode-extension/out/

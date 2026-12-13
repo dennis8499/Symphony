@@ -8,17 +8,36 @@ import type { GitLabUser, Group } from "./gitlab";
 import type { Publication } from "./publish";
 import type { PreparedRuntime } from "./runtime";
 import type { ApprovedSpec } from "./spec";
+import type { LocalTestReports } from "./delivery";
+import type { FinalVerdict } from "./final-review";
 
 export interface Connection { url: string; user: GitLabUser; group: Group; enabled: boolean; revision?: string; }
-export interface SdlcPending { id: string; kind: "question" | "hooks" | "native" | "spec" | "mcp"; }
+export interface SdlcPending { groupId?: number; id: string; kind: "question" | "hooks" | "native" | "spec" | "mcp"; }
 export interface SdlcState {
   runtime: PreparedRuntime; threadId?: string; pending?: SdlcPending; interruptedPending?: SdlcPending;
   stage?: "analysis" | "implementation"; approvedSpec?: ApprovedSpec; analysisThreadId?: string; legacyThreadId?: string; restartRequired?: boolean;
   mcpServers?: string[]; databaseMcpServers?: string[]; toolCatalogDigest?: string;
 }
-export interface RunRecord { job: Job; review?: Review; mr?: Publication; sdlc?: SdlcState; deliveryWarnings?: string[]; }
+export interface ReviewEvidence {
+  runId: string; reviewSha: string; specDigest: string; reviewDigest: string; reviewVerdict: "PASS" | "FAIL" | "UNKNOWN";
+  version?: 2; treeSha?: string; baseSha?: string; target?: string;
+  originalVerdict?: "PASS" | "FAIL" | "UNKNOWN"; finalReview?: FinalVerdict; finalDigest?: string;
+}
+export interface RunRecord {
+  revision?: number; job: Job; review?: Review; mr?: Publication; sdlc?: SdlcState; deliveryWarnings?: string[];
+  evidence?: ReviewEvidence; history?: { review: Review; evidence?: ReviewEvidence }[];
+  publicationPending?: boolean;
+  publicationRetryAt?: number;
+  candidateRunId?: string;
+  activeRework?: { checkout: string; sha: string };
+  localTestReports?: LocalTestReports;
+}
 export type Records = Record<string, RunRecord>;
-export interface RunGuard { id: string; account: string; issue: string; }
+export type FinalReviewCheckpoint = { checkout: string; revision: number } & (
+  { stage: "preparing" } |
+  { stage: "saved"; review: Review; evidence: ReviewEvidence; warnings: string[] }
+);
+export interface RunGuard { id: string; account: string; issue: string; finalReviewCheckpoint?: FinalReviewCheckpoint; }
 export interface ManagerInfo { id: string; }
 
 export function accountKey(connection: Pick<Connection, "url" | "user">): string {
@@ -27,7 +46,6 @@ export function accountKey(connection: Pick<Connection, "url" | "user">): string
 
 export class Store {
   private writes = Promise.resolve();
-  private readonly failedWrites = new Map<string, string>();
   constructor(readonly root: string) {}
 
   private async read<T>(file: string, fallback: T): Promise<T> {
@@ -44,40 +62,42 @@ export class Store {
       const staged = `${file}.${randomUUID()}.tmp`;
       try {
         await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(staged, json, { flag: "wx" });
+        await writeFile(staged, json, { flag: "wx", flush: true });
         await rename(staged, file);
-        this.failedWrites.delete(file);
-      } catch (error) {
-        this.failedWrites.set(file, json);
-        throw error;
       } finally { await unlink(staged).catch(() => {}); }
     });
     this.writes = saving.catch(() => {});
     return saving;
   }
 
-  async retryFailedWrites(): Promise<void> {
-    await this.writes;
-    for (const [file, json] of [...this.failedWrites]) { await this.write(file, JSON.parse(json)); }
-  }
-
+  dispatchLease(): Promise<boolean> { return this.read(path.join(this.root, "dispatch-lease.json"), false); }
+  saveDispatchLease(active: boolean): Promise<void> { return this.write(path.join(this.root, "dispatch-lease.json"), active); }
   connection(): Promise<Connection | null> { return this.read(path.join(this.root, "connection.json"), null); }
   saveConnection(connection: Connection | null): Promise<void> { return this.write(path.join(this.root, "connection.json"), connection); }
-  account(connection: Connection): string { return path.join(this.root, "accounts", accountKey(connection)); }
+  accountDirectory(account: string): string {
+    if (!/^[a-f0-9]{64}$/.test(account)) { throw new Error("Invalid Symphony account identity."); }
+    return path.join(this.root, "accounts", account);
+  }
+  account(connection: Connection): string { return this.accountDirectory(accountKey(connection)); }
   records(connection: Connection): Promise<Records> { return this.read(path.join(this.account(connection), "runs.json"), {}); }
   saveRecords(connection: Connection, records: Records): Promise<void> { return this.write(path.join(this.account(connection), "runs.json"), records); }
   recordsForAccount(account: string): Promise<Records> {
-    if (!/^[a-f0-9]{64}$/.test(account)) { throw new Error("Invalid Symphony account identity."); }
-    return this.read(path.join(this.root, "accounts", account, "runs.json"), {});
+    return this.read(path.join(this.accountDirectory(account), "runs.json"), {});
   }
   saveRecordsForAccount(account: string, records: Records): Promise<void> {
-    if (!/^[a-f0-9]{64}$/.test(account)) { throw new Error("Invalid Symphony account identity."); }
-    return this.write(path.join(this.root, "accounts", account, "runs.json"), records);
+    return this.write(path.join(this.accountDirectory(account), "runs.json"), records);
   }
   async runGuard(): Promise<RunGuard | null> {
     const guard = await this.read<RunGuard | null>(path.join(this.root, "run-guard.json"), null);
     if (guard && (!/^[a-f0-9-]{36}$/.test(guard.id) || !/^[a-f0-9]{64}$/.test(guard.account) ||
       !/^\d+:\d+$/.test(guard.issue))) { throw new Error("Could not read Symphony local state."); }
+    const checkpoint = guard?.finalReviewCheckpoint;
+    if (checkpoint !== undefined && (!checkpoint || typeof checkpoint.checkout !== "string" ||
+        !Number.isSafeInteger(checkpoint.revision) || checkpoint.revision < 0 ||
+        (checkpoint.stage !== "preparing" && (checkpoint.stage !== "saved" || !checkpoint.review || !checkpoint.evidence ||
+          !Array.isArray(checkpoint.warnings) || !checkpoint.warnings.every(warning => typeof warning === "string"))))) {
+      throw new Error("無法讀取候選版本的復原紀錄，請先核對本機備份。");
+    }
     return guard;
   }
   saveRunGuard(guard: RunGuard | null): Promise<void> { return this.write(path.join(this.root, "run-guard.json"), guard); }

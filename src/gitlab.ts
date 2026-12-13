@@ -1,6 +1,6 @@
 import { request as httpsRequest } from "node:https";
 import { Agent as HttpAgent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
-import { issues, projects, type Issue, type Project } from "./core";
+import { issues, projects, reconciliationProjects, type Issue, type Project, type ReadableProject } from "./core";
 
 export interface GitLabUser {
   id: number;
@@ -26,6 +26,7 @@ export interface MergeRequest {
 export interface Snapshot {
   group: Group;
   projects: Map<number, Project>;
+  reconciliationProjects: Map<number, ReadableProject>;
   issues: Map<string, Issue>;
 }
 
@@ -65,7 +66,10 @@ export function instanceUrl(value: string): URL {
 
 function retryDelay(header: string | undefined): number | undefined {
   if (!header) { return undefined; }
-  if (/^\d+$/.test(header)) { return Number(header) * 1000; }
+  if (/^\d+$/.test(header)) {
+    const delay = Number(header) * 1000;
+    return Number.isSafeInteger(delay) && delay + Date.now() <= 8.64e15 ? delay : undefined;
+  }
   const date = Date.parse(header);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
@@ -171,6 +175,7 @@ export class GitLab {
     const items: T[] = [];
     let page = 1;
     while (page <= 5000) {
+      signal.throwIfAborted();
       const { data, headers } = await this.request<T[]>(resource, signal, { ...query, page, per_page: 100 });
       if (!Array.isArray(data)) { throw new Error("GitLab returned an invalid page."); }
       items.push(...data);
@@ -205,29 +210,61 @@ export class GitLab {
 
   async snapshot(groupId: number, userId: number, signal: AbortSignal): Promise<Snapshot> {
     const group = await this.group(groupId, signal);
+    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
     const rawProjects = await this.pages<unknown>(`groups/${groupId}/projects`, signal,
-      { with_shared: false, include_subgroups: true, archived: false, order_by: "id", sort: "asc" });
+      { with_shared: false, include_subgroups: true, order_by: "id", sort: "asc" });
+    const readable = new Map(reconciliationProjects(group.full_path, rawProjects).map(project => [project.id, project]));
     const visible = new Map(projects(group.full_path, rawProjects).map((project) => [project.id, project]));
     const assigned = new Map<string, Issue>();
-    for (const project of visible.values()) {
-      try {
-        const payload = await this.pages<unknown>(`projects/${project.id}/issues`, signal,
-          { state: "opened", assignee_id: userId, scope: "all", order_by: "created_at", sort: "asc" });
-        for (const issue of issues(userId, project.id, payload)) { assigned.set(issue.key, issue); }
-      } catch (error) {
-        if (!(error instanceof GitLabError && error.unavailable)) { throw error; }
-        visible.delete(project.id);
+    const queue = [...visible.values()];
+    const results = new Map<number, Issue[]>();
+    const stop = new AbortController();
+    const active = AbortSignal.any([signal, stop.signal]);
+    let cursor = 0;
+    const worker = async () => {
+      while (!active.aborted) {
+        const project = queue[cursor++];
+        if (!project) { return; }
+        try {
+          const payload = await this.pages<unknown>(`projects/${project.id}/issues`, active,
+            { state: "opened", assignee_id: userId, scope: "all", order_by: "created_at", sort: "asc" });
+          results.set(project.id, issues(userId, project.id, payload));
+        } catch (error) {
+          if (error instanceof GitLabError && error.unavailable) { visible.delete(project.id); continue; }
+          stop.abort(error);
+          return;
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    active.throwIfAborted();
+    for (const project of visible.values()) {
+      for (const issue of results.get(project.id) ?? []) { assigned.set(issue.key, issue); }
     }
-    return { group, projects: visible, issues: assigned };
+    return { group, projects: visible, reconciliationProjects: readable, issues: assigned };
+  }
+
+  async verifyReconciliationProject(groupId: number, projectId: number, signal: AbortSignal): Promise<ReadableProject> {
+    const group = await this.group(groupId, signal);
+    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
+    const { data } = await this.request<unknown>(`projects/${projectId}`, signal);
+    const project = reconciliationProjects(group.full_path, [data]).find(entry => entry.id === projectId);
+    if (!project) { throw new Error("無法在目前群組核對這個專案。"); }
+    return project;
+  }
+
+  async verifyProject(groupId: number, projectId: number, signal: AbortSignal): Promise<Project> {
+    const group = await this.group(groupId, signal);
+    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
+    const { data: rawProject } = await this.request<unknown>(`projects/${projectId}`, signal);
+    const project = projects(group.full_path, [rawProject]).find((entry) => entry.id === projectId);
+    if (!project) { throw new Error("The project is outside the active Group or issues are disabled."); }
+    return project;
   }
 
   async verifyIssue(groupId: number, userId: number, issue: Pick<Issue, "projectId" | "iid">,
     signal: AbortSignal, requireReady = true): Promise<{ project: Project; issue: Issue }> {
-    const group = await this.group(groupId, signal);
-    const { data: rawProject } = await this.request<unknown>(`projects/${issue.projectId}`, signal);
-    const project = projects(group.full_path, [rawProject]).find((entry) => entry.id === issue.projectId);
-    if (!project) { throw new Error("The project is outside the active Group or issues are disabled."); }
+    const project = await this.verifyProject(groupId, issue.projectId, signal);
     const { data: rawIssue } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal);
     const verified = issues(userId, project.id, [rawIssue]).find((entry) => entry.iid === issue.iid);
     if (!verified || (requireReady && !verified.ready)) { throw new Error("The issue no longer meets the dispatch conditions."); }

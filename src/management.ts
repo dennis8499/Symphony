@@ -148,12 +148,19 @@ export class Management {
     }
   }
 
-  async claim(mode: TransferMode = "inspect", expected?: TransferExpectation): Promise<TransferResult> {
+  async claim(mode: TransferMode = "inspect", expected?: TransferExpectation, awaitingRelease = false): Promise<TransferResult> {
     if (this.owned) { return { kind: "acquired" }; }
-    const gate = await ProfileLock.acquire(this.store.root, "handoff");
+    let gate = await ProfileLock.acquire(this.store.root, "handoff");
+    // The outgoing owner can have dropped its owner pipe while still closing the handoff gate.
+    const waiting = !gate && awaitingRelease && mode === "inspect";
+    for (let attempt = 0; waiting && !gate && attempt < 40; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      gate = await ProfileLock.acquire(this.store.root, "handoff");
+    }
     if (!gate) { throw new Error("另一個視窗正在取得或釋放管理權，請稍後再試。"); }
     try {
       let lock = mode === "inspect" ? await ProfileLock.acquire(this.store.root) : undefined;
+      if (!lock && waiting) { return { kind: "changed" }; }
       if (!lock) {
         let result: TransferResult;
         try { result = await this.request(mode, expected); }
@@ -171,13 +178,20 @@ export class Management {
     } finally { await gate.close(); }
   }
 
-  async releaseOwned(): Promise<void> {
+  async releaseOwned(beforeUnlock?: () => Promise<void>): Promise<void> {
     if (this.releasing) { return this.releasing; }
     const lock = this.lock;
     if (!lock) { return; }
     const releasing = (async () => {
       await this.store.saveManagerInfo(null);
-      await lock.close();
+      // Still holding the owner lock here. Never clear a lease after the next owner can start.
+      try {
+        await beforeUnlock?.();
+        await lock.close();
+      } catch (error) {
+        await this.store.saveManagerInfo({ id: this.id });
+        throw error;
+      }
       if (this.lock === lock) { this.lock = undefined; }
       this.changed();
     })();
@@ -191,8 +205,8 @@ export class Management {
     try { return await action(); } finally { await gate.close(); }
   }
 
-  async close(): Promise<void> {
-    if (this.lock) { await this.releaseOwned(); }
+  async close(beforeUnlock?: () => Promise<void>): Promise<void> {
+    if (this.lock) { await this.releaseOwned(beforeUnlock); }
     for (const socket of this.sockets) { socket.destroy(); }
     if (this.server) { await new Promise<void>((resolve) => this.server!.close(() => resolve())); this.server = undefined; }
   }

@@ -1,0 +1,61 @@
+stages:
+  - verify
+  - package
+  - integration
+
+default:
+  tags:
+    - windows
+  before_script:
+    - npm.cmd ci
+
+verify:
+  stage: verify
+  variables:
+    SYMPHONY_TEST_POWERSHELL_TIMEOUT_MS: "90000"
+  script:
+    - npm.cmd run verify
+
+package:
+  stage: package
+  script:
+    - npm.cmd run package
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - "*.vsix"
+      - dist/
+
+desktop:
+  stage: integration
+  tags: [windows-desktop]
+  needs:
+    - job: package
+      artifacts: true
+  script:
+    - npm.cmd run test:dashboard
+    - npm.cmd run test:extension
+    - npm.cmd run test:vsix
+  when: manual
+
+codex:
+  stage: integration
+  tags: [windows-codex]
+  needs:
+    - job: package
+      artifacts: true
+  variables:
+    SYMPHONY_TEST_REAL_SDLC: "1"
+  script:
+    - npm.cmd run test:sdlc:live
+  when: manual
+
+gitlab:
+  stage: integration
+  tags: [windows-docker]
+  needs:
+    - job: package
+      artifacts: true
+  script:
+    - npm.cmd run test:gitlab:container
+  when: manual

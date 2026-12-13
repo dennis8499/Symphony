@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { within } from "./git";
+import { documentTemp, InterruptedDocumentError } from "./document-recovery";
 
 type Files = Map<string, Buffer>;
 type Hashes = Record<string, string>;
@@ -21,7 +22,7 @@ async function readJson<T>(file: string): Promise<T | undefined> {
 async function saveJson(file: string, value: unknown): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, JSON.stringify(value), { flag: "wx" });
+    await writeFile(temporary, JSON.stringify(value), { flag: "wx", flush: true });
     await rename(temporary, file);
   } finally { await rm(temporary, { force: true }).catch(() => {}); }
 }
@@ -38,6 +39,7 @@ async function scan(root: string): Promise<Files> {
   const names = new Set<string>();
   async function walk(folder: string, prefix: string): Promise<void> {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
+      if (documentTemp.test(entry.name)) { throw new InterruptedDocumentError(); }
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       const file = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) { throw new Error(`SDLC documents cannot contain links: ${relative}`); }
@@ -51,6 +53,17 @@ async function scan(root: string): Promise<Files> {
   }
   await walk(root, "");
   return files;
+}
+
+function generationDigest(files: Files): string {
+  const entries = [...files].map(([name, bytes]) => [name, hash(bytes)] as const);
+  entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+export async function inspectGeneration(dir: string): Promise<{ bytes: number; digest: string }> {
+  const files = await scan(dir);
+  return { bytes: [...files.values()].reduce((total, value) => total + value.length, 0), digest: generationDigest(files) };
 }
 
 function hashes(files: Files): Hashes {
@@ -93,6 +106,8 @@ export class LocalArtifacts {
     await mkdir(versions, { recursive: true });
     const dir = path.join(versions, generation);
     await populate(dir, files);
+    // A detached digest distinguishes our immutable snapshots from legacy or edited directories.
+    await saveJson(path.join(versions, `${generation}.json`), { version: 1, digest: generationDigest(files) });
     return { version: 1, generation, base };
   }
 
@@ -123,7 +138,7 @@ export class LocalArtifacts {
   }
 
   /** Restore the old directory if a process stopped during the directory swap. */
-  private async recoverSwap(parent: string, checkout: string): Promise<void> {
+  async recoverSwap(parent: string, checkout: string): Promise<void> {
     const journal = path.join(parent, "sdlc-documents-transaction.json");
     const pending = await readJson<{ version: number; scratch: string }>(journal);
     if (!pending) { return; }
@@ -151,7 +166,7 @@ export class LocalArtifacts {
     await rm(journal, { force: true });
   }
 
-  private async replaceCheckout(cwd: string, files: Files): Promise<void> {
+  private async replaceCheckout(cwd: string, files: Files, expected: Files): Promise<void> {
     const checkout = await realpath(cwd);
     const parent = await realpath(path.dirname(checkout));
     if (!within(parent, checkout)) { throw new Error("Invalid SDLC checkout path."); }
@@ -173,8 +188,12 @@ export class LocalArtifacts {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") { throw error; }
       }
-      try { await rename(next, destination); }
-      catch (error) {
+      try {
+        if (hadPrevious ? generationDigest(await scan(backup)) !== generationDigest(expected) : expected.size !== 0) {
+          throw new Error("SDLC document conflict: files changed during synchronization.");
+        }
+        await rename(next, destination);
+      } catch (error) {
         if (hadPrevious) {
           try { await rename(backup, destination); }
           catch { keepScratch = true; throw new Error(`Could not restore SDLC documents; the saved copy is in ${backup}.`); }
@@ -203,12 +222,14 @@ export class LocalArtifacts {
       if (existing.version !== 1 || existing.baseSha !== baseSha || !state) {
         throw new Error("SDLC document conflict: this checkout and the local project documents have diverged.");
       }
+      // The generation marker can predate a crashed writer. Inspect the working copy before starting any SDLC turn.
+      const local = await scan(path.join(checkout, "bdd-docs"));
       if (existing.generation !== state.generation) {
-        const [base, local, latest] = await Promise.all([
-          this.version(project, existing.generation), scan(path.join(checkout, "bdd-docs")), this.version(project, state.generation),
+        const [base, latest] = await Promise.all([
+          this.version(project, existing.generation), this.version(project, state.generation),
         ]);
         const next = await this.snapshot(project, this.merge(base, local, latest), state.base);
-        await this.replaceCheckout(checkout, await this.version(project, next.generation));
+        await this.replaceCheckout(checkout, await this.version(project, next.generation), local);
         await saveJson(path.join(project, "current.json"), next);
         await saveJson(marker, { version: 1, generation: next.generation, baseSha });
       }
@@ -232,7 +253,7 @@ export class LocalArtifacts {
       if (selected !== undefined) { merged.set(name, selected); }
     }
     const next = await this.snapshot(project, merged, hashes(repoFiles));
-    await this.replaceCheckout(checkout, merged);
+    await this.replaceCheckout(checkout, merged, repoFiles);
     await saveJson(path.join(project, "current.json"), next);
     await saveJson(marker, { version: 1, generation: next.generation, baseSha });
   }
@@ -254,6 +275,8 @@ export class LocalArtifacts {
       throw new Error("SDLC document conflict: this checkout and the local project documents have diverged.");
     }
     const files = await scan(path.join(checkout, "bdd-docs"));
+    const saved = await this.version(project, state.generation);
+    if (files.size === saved.size && [...files].every(([name, data]) => saved.get(name)?.equals(data))) { return; }
     const next = await this.snapshot(project, files, state.base);
     await saveJson(path.join(project, "current.json"), next);
     await saveJson(marker, { version: 1, generation: next.generation, baseSha });

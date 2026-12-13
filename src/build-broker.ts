@@ -25,6 +25,7 @@ export class BuildBroker {
   private readonly active = new Set<Promise<void>>();
   private queue: Promise<void> = Promise.resolve();
   private server?: Server;
+  private buildsEnabled = false;
   private stopping = false;
   private uncertain = false;
   private temporary?: string;
@@ -43,7 +44,7 @@ export class BuildBroker {
       const parent = await realpath(path.dirname(runtime.root));
       broker.temporary = await mkdtemp(path.join(parent, "sdlc-build-tmp-"));
       const signal = AbortSignal.timeout(30_000);
-      await rpc.call("initialize", signal, { clientInfo: { name: "symphony_build", version: "0.1.1" }, capabilities: { experimentalApi: true } });
+      await rpc.call("initialize", signal, { clientInfo: { name: "symphony_build", version: "0.1.3" }, capabilities: { experimentalApi: true } });
       rpc.notify("initialized");
       if (process.platform === "win32") {
         const readiness = await rpc.call<{ status?: string }>("windowsSandbox/readiness", signal);
@@ -119,6 +120,8 @@ export class BuildBroker {
 
   private async listen(): Promise<void> {
     this.server = createServer((socket) => {
+      // The hook is also installed for analysis. A queued analysis request must stay read-only.
+      const mayBuild = this.buildsEnabled;
       this.sockets.add(socket);
       socket.once("close", () => this.sockets.delete(socket));
       socket.setTimeout(125_000, () => socket.destroy());
@@ -132,7 +135,7 @@ export class BuildBroker {
         const end = input.indexOf("\n");
         if (end < 0) { return; }
         socket.removeAllListeners("data");
-        const work = this.queue.then(() => this.handle(socket, input.slice(0, end)));
+        const work = this.queue.then(() => this.handle(socket, input.slice(0, end), mayBuild));
         this.queue = work.catch(() => {});
         this.active.add(work);
         void work.finally(() => this.active.delete(work)).catch(() => {});
@@ -150,7 +153,9 @@ export class BuildBroker {
     return address.port;
   }
 
-  private async handle(socket: Socket, line: string): Promise<void> {
+  enableBuilds(): void { this.buildsEnabled = true; }
+
+  private async handle(socket: Socket, line: string, mayBuild: boolean): Promise<void> {
     let result = { exit: 2, stdout: "", stderr: "The sandboxed build check could not run." };
     try {
       if (this.stopping) { throw new Error("Build broker is stopping."); }
@@ -158,6 +163,10 @@ export class BuildBroker {
       if (typeof request.token !== "string" || !/^[a-f0-9]{64}$/.test(request.token) ||
         !timingSafeEqual(Buffer.from(request.token), Buffer.from(this.token)) || typeof request.payload !== "string" ||
         Buffer.byteLength(request.payload) > 1024 * 1024) { throw new Error("Invalid build request."); }
+      if (!mayBuild) {
+        socket.end(JSON.stringify({ exit: 0, stdout: "", stderr: "" }) + "\n");
+        return;
+      }
       await verifyAppliedRuntime(this.runtime, this.checkout, AbortSignal.timeout(15_000));
       const file = path.join(path.dirname(this.runtime.root), `sdlc-build-request-${randomUUID()}.json`);
       try {

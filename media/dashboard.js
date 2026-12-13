@@ -4,6 +4,7 @@
   const announcer = document.getElementById("announcer");
   const pending = new Map();
   let current;
+  let revisions = new Map();
   let nextId = 0;
   let receivedState = false;
   let lastEvent = "";
@@ -11,7 +12,8 @@
   const labels = {
     connect: "連線 GitLab", disconnect: "中斷連線", start: "開始派送", stop: "停止派送", refresh: "重新整理",
     logs: "查看輸出", settings: "設定", markReady: "標記待派送", unmarkReady: "移除待派送標籤", retry: "重試任務",
-    rebuild: "重建審查", review: "審查變更", answerInput: "回覆問題", publish: "發布草稿 MR", openIssue: "在 GitLab 開啟 Issue",
+    requestRework: "修正並重新審核", reconcile: "核對發布結果",
+    rebuild: "重建審查", review: "審查變更", answerInput: "回覆問題", publish: "檢視發布摘要", openIssue: "在 GitLab 開啟 Issue",
     openWorkspace: "開啟工作目錄", openMr: "開啟合併請求",
     claimManagement: "在此視窗取得管理權", checkManagement: "查看交接進度", releaseManagement: "釋放管理權", confirmRecovery: "確認舊任務已停止",
   };
@@ -27,6 +29,7 @@
     const item = el("button", options.primary ? "button button-primary" : "button button-secondary", labels[action]);
     item.type = "button";
     item.dataset.action = action;
+    item.dataset.revision = key ? revisions.get(key) ?? "" : current.revision ?? "";
     if (key) { item.dataset.key = key; }
     item.dataset.focusKey = `${action}:${key || ""}`;
     item.disabled = Boolean(options.disabled);
@@ -78,7 +81,7 @@
     card.append(top);
     if (issue.detail) { card.append(el("p", "issue-detail", issue.detail)); }
     const actions = el("div", "issue-actions");
-    const primary = ["answerInput", issue.ready ? "unmarkReady" : "markReady", "review", "retry", "publish"]
+    const primary = ["answerInput", "review", "reconcile", "requestRework", "rebuild", "publish", "retry", issue.ready ? "unmarkReady" : "markReady"]
       .filter((action) => issue.actions.includes(action)).slice(0, 3);
     for (const action of primary) { actions.append(button(action, issue.key, { issue: `#${issue.iid} ${issue.title}` })); }
     const other = issue.actions.filter((action) => !primary.includes(action));
@@ -163,11 +166,11 @@
       if (state.recovering) { controls.append(button("confirmRecovery", undefined, { primary: true, disabled: state.draining })); }
     }
     if (!state.connection || !state.hasSession) {
-      controls.append(button("connect", undefined, { primary: state.owner, disabled: !state.owner || state.connecting || state.draining }));
+      controls.append(button("connect", undefined, { primary: state.owner, disabled: !state.owner || state.connecting || state.draining || Boolean(state.recovering) }));
     } else {
       const action = state.connection.enabled ? "stop" : "start";
       controls.append(button(action, undefined, { primary: true,
-        disabled: !state.owner || state.connecting || state.draining || (action === "start" && !state.trusted) }));
+        disabled: !state.owner || state.connecting || state.draining || (action === "start" && (!state.trusted || Boolean(state.recovering))) }));
       controls.append(button("refresh", undefined, { disabled: state.connecting || state.refreshing }));
     }
     controls.append(button("logs"), button("settings"));
@@ -178,7 +181,7 @@
       summary.dataset.focusKey = "more:connection";
       more.append(summary);
       const menu = el("div", "more-menu");
-      menu.append(button("connect", undefined, { disabled: state.connecting || state.draining }), button("disconnect", undefined, { disabled: state.connecting || state.draining }));
+      menu.append(button("connect", undefined, { disabled: state.connecting || state.draining || Boolean(state.recovering) }), button("disconnect", undefined, { disabled: state.connecting || state.draining || Boolean(state.recovering) }));
       more.append(menu);
       controls.append(more);
     }
@@ -202,11 +205,19 @@
     const active = state.issues.find((issue) => issue.key === state.activeIssue) || state.issues.find((issue) => issue.phase === "running");
     if (active) {
       const currentTask = el("div", "current-task");
-      currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
+      currentTask.append(el("span", "current-indicator", active.phase === "waitingForInput" ? "等待回覆" : "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
         el("span", "current-project", active.project));
       running.append(currentTask);
     } else { running.append(el("p", "empty-compact", "目前沒有執行中的任務。")); }
     content.append(running);
+
+    if (state.pending?.length) {
+      const pending = section("待核對的發布", "只查詢原分支及草稿 MR，不會推送或重送建立請求。");
+      const list = el("div", "issue-list");
+      for (const row of state.pending) { list.append(issueCard(row)); }
+      pending.append(list);
+      content.append(pending);
+    }
 
     const tasks = section("我的 Issue", "顯示目前群組與子群組中指派給你的未結 Issue。");
     const sync = state.lastSync ? `上次同步：${new Date(state.lastSync).toLocaleString("zh-TW")}` : "尚未完成同步";
@@ -216,7 +227,10 @@
     else if (!state.issues.length) { tasks.append(el("p", "empty", "此群組目前沒有指派給你的未結 Issue。")); }
     else {
       const list = el("div", "issue-list");
-      for (const issue of state.issues) { list.append(issueCard(issue)); }
+      for (const issue of state.issues) {
+        list.append(issueCard(state.pending?.some(row => row.key === issue.key)
+          ? { ...issue, actions: issue.actions.filter(action => action !== "reconcile") } : issue));
+      }
       tasks.append(list);
       tasks.append(el("p", "help", "標記待派送後可能立即開始；移除標籤會停止執行中的任務，並使尚未開始的發布失去資格。若標籤不存在，GitLab 可能建立專案標籤。"));
     }
@@ -257,13 +271,14 @@
     const requestId = String(++nextId);
     pending.set(requestId, target.dataset.focusKey);
     target.setAttribute("aria-disabled", "true");
-    vscode.postMessage({ type: "action", action: target.dataset.action, key: target.dataset.key, requestId });
+    vscode.postMessage({ type: "action", action: target.dataset.action, key: target.dataset.key, revision: target.dataset.revision, requestId });
   });
 
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message?.type === "state") {
       current = message.state;
+      revisions = new Map([...current.issues, ...(current.pending ?? [])].map((issue) => [issue.key, issue.revision]));
       const latest = current.events.at(-1);
       const eventId = latest ? `${latest.at}\0${latest.text}` : "";
       if (receivedState && eventId && eventId !== lastEvent && announcer) { announcer.textContent = `新事件：${latest.text}`; }

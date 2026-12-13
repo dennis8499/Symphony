@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import type { View } from "./controller";
-import { dashboardActionAllowed, dashboardCommands, dashboardState, type DashboardEvent } from "./ui";
+import { currentAction, dashboardCommands, dashboardState, type DashboardEvent } from "./ui";
 
 export class Dashboard implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
@@ -43,7 +43,7 @@ export class Dashboard implements vscode.Disposable {
       (message.key !== undefined && typeof message.key !== "string")) { return; }
     const key = message.key as string | undefined;
     const view = this.view();
-    if (!dashboardActionAllowed(dashboardState(view, this.events(), this.redact), message.action, key)) {
+    if (!currentAction(view, message.action, key, message.revision)) {
       void panel.webview.postMessage({ type: "result", requestId: message.requestId, ok: false });
       this.update();
       return;
@@ -52,8 +52,10 @@ export class Dashboard implements vscode.Disposable {
     if (!command) { return; }
     const issue = key ? view.snapshot?.issues.get(key) : undefined;
     try {
-      await vscode.commands.executeCommand(command, issue ? { kind: "issue", issue } : undefined);
-      if (this.panel === panel) { void panel.webview.postMessage({ type: "result", requestId: message.requestId, ok: true }); }
+      const item = message.action === "reconcile" ? {kind:"pending", key, revision:message.revision}
+        : issue ? { kind: "issue", issue, revision: message.revision } : undefined;
+      const result = await vscode.commands.executeCommand(command, item);
+      if (this.panel === panel) { void panel.webview.postMessage({ type: "result", requestId: message.requestId, ok: result !== false }); }
     } catch {
       if (this.panel === panel) { void panel.webview.postMessage({ type: "result", requestId: message.requestId, ok: false }); }
     } finally { if (this.panel === panel) { this.update(); } }

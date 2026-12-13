@@ -3,6 +3,76 @@ const { writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const vscode = require("vscode");
 
+async function inspectPublication(extension) {
+  // VS Code and the test loader can spell the same Windows drive letter differently.
+  const fromExtension = name => {
+    const id = path.join(extension.extensionPath, "dist", name + ".js").toLowerCase();
+    const loaded = Object.keys(require.cache).find(file => file.toLowerCase() === id);
+    assert.ok(loaded, "expected the activated extension to have loaded " + name);
+    return require.cache[loaded].exports;
+  };
+  const { Controller } = fromExtension("controller");
+  const { actionRevision } = fromExtension("ui");
+  const { reviewDigest } = fromExtension("final-review");
+  const issue = { key: "8:1", projectId: 8, iid: 1, title: "Preview", ready: true };
+  const project = { id: 8, path: "group/repo", defaultBranch: "main" };
+  const review = { target: "main", sha: "a".repeat(40), baseSha: "b".repeat(40) };
+  const evidence = { version: 2, reviewSha: review.sha, baseSha: review.baseSha, target: review.target,
+    treeSha: "c".repeat(40), runId: require("node:crypto").randomUUID(), specDigest: "d".repeat(64), reviewDigest: "e".repeat(64),
+    originalVerdict: "PASS", reviewVerdict: "PASS", finalReview: {verdict:"PASS", findings:[]} };
+  evidence.finalDigest = reviewDigest(evidence);
+  const record = { review, evidence, revision: 4, job: {phase:"review"}, sdlc: { approvedSpec: {digest:evidence.specDigest} } };
+  const group = { id: 1, full_path: "group" };
+  const connection = { user: {id: 3, username: "dev"}, group, url: "https://gitlab.example.test/" };
+  const snapshot = { group, projects: new Map([[8, project]]), issues: new Map([[issue.key, issue]]) };
+  const files = Array.from({length: 126}, (_, n) => ({path: "src/" + n + ".ts", status: "M"}));
+  const session = { id: "fixture", managing: true, connection, records: { [issue.key]: record }, snapshot,
+    lifetime: new AbortController(), git: { changes: async () => files } };
+  const view = { sessionId: session.id, connection, owner: true, hasSession: true, trusted: true,
+    busyIssues: [], records: session.records, snapshot };
+  // Use the actual editor, provider, commands and summary. No network or publication is possible in this fixture.
+  const proto = Controller.prototype;
+  const saved = {};
+  let writes = 0, validations = 0, lastDiagnostic, requested = false;
+  const overrides = {
+    view() { return view; },
+    redact(message) { lastDiagnostic ??= message; return message; },
+    async visibleIssue() {
+      this.reviews.opened(session, issue.key, record, files[0].path);
+      return { session, project, issue, review };
+    },
+    async previewPublication() {
+      requested = true;
+      this.reviews.opened(session, issue.key, record, files[0].path);
+      return this.reviews.preview(session, review, issue, project);
+    },
+    async validatePublicationPreview() { validations++; throw Error("stale fixture"); },
+    async publish() { writes++; throw Error("unexpected publication"); },
+  };
+  try {
+    for (const [name, method] of Object.entries(overrides)) { saved[name] = proto[name]; proto[name] = method; }
+    const entry = { kind:"issue", issue, revision:actionRevision(view, issue.key) };
+    assert.equal(fromExtension("ui").currentAction(view, "publish", issue.key, entry.revision), true);
+    const result = await vscode.commands.executeCommand("symphony.publish", entry);
+    assert.notEqual(result, false, `Preview command failed (requested=${requested}): ${lastDiagnostic}`);
+    const until = Date.now() + 5000;
+    while (!vscode.window.activeTextEditor && Date.now() < until) { await new Promise(resolve => setTimeout(resolve, 50)); }
+    const editor = vscode.window.activeTextEditor;
+    assert.equal(editor?.document.uri.scheme, "symphony-review");
+    assert.equal(editor.document.uri.path, "/publish-summary.txt");
+    assert.match(editor.document.getText(), /未開啟 125 個/);
+    await vscode.commands.executeCommand("cursorBottom");
+    const deadline = Date.now() + 5000;
+    while (!editor.selection.active.line && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 50)); }
+    assert.match(editor.document.lineAt(editor.selection.active.line).text, /src\/125\.ts/);
+    assert.equal(validations, 0);
+    assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false);
+    assert.equal(validations, 1);
+    assert.equal(writes, 0);
+    await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+  } finally { Object.assign(proto, saved); }
+}
+
 exports.run = async () => {
   const extension = vscode.extensions.getExtension("symphony-local.symphony-gitlab");
   assert.ok(extension, "Symphony is available to the desktop Extension Host");
@@ -13,6 +83,16 @@ exports.run = async () => {
   assert.ok(commands.includes("symphony.review"));
   assert.ok(commands.includes("symphony.rebuild"));
   assert.ok(commands.includes("symphony.publish"));
+  assert.ok(commands.includes("symphony.confirmPublish"));
+  for (const menu of ["editor/title", "commandPalette"]) {
+    const action = extension.packageJSON.contributes.menus[menu].find(item => item.command === "symphony.confirmPublish");
+    assert.match(action.when, /resourceScheme == symphony-review/);
+    assert.match(action.when, /resourceFilename == publish-summary.txt/);
+  }
+  assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false, "no confirmation outside a live summary");
+  assert.ok(commands.includes("symphony.requestRework"));
+  assert.ok(commands.includes("symphony.reconcile"));
+  assert.ok(commands.includes("symphony.storage"));
   assert.ok(commands.includes("symphony.dashboard"));
   assert.ok(commands.includes("symphony.markReady"));
   assert.ok(commands.includes("symphony.unmarkReady"));
@@ -35,6 +115,7 @@ exports.run = async () => {
   await freeAtStartup.close();
   await vscode.commands.executeCommand("symphony.claimManagement");
   assert.equal(await ProfileLock.acquire(storage), undefined, "the command claims management");
+  await inspectPublication(extension);
   await vscode.commands.executeCommand("symphony.releaseManagement");
   const freeAfterRelease = await ProfileLock.acquire(storage);
   assert.ok(freeAfterRelease, "the command releases management");

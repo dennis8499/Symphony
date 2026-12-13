@@ -11,7 +11,7 @@ exports.run = async () => {
   assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative), "The installed VSIX is used instead of the development checkout");
   await extension.activate();
   const commands = await vscode.commands.getCommands();
-  for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "review", "publish"]) {
+  for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "review", "publish", "confirmPublish", "reconcile"]) {
     assert.ok(commands.includes(`symphony.${name}`), `${name} is registered`);
   }
   const runtime = require(path.join(extension.extensionUri.fsPath, "dist", "runtime.js"));

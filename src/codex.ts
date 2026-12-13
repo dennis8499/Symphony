@@ -73,7 +73,6 @@ export class Rpc {
   private failure?: Error;
   private pendingTurnFailure?: (error: Error) => void;
   private operatorRequests = 0;
-  private readonly exited: Promise<void>;
   private readonly terminated: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   constructor(executable: string, cwd: string, log: (message: string) => void, options: RpcOptions = {}) {
@@ -94,10 +93,9 @@ export class Rpc {
       this.child.once("exit", finish);
       this.child.once("error", () => finish(null, null));
     });
-    this.exited = new Promise((resolve) => this.child.once("close", () => {
+    this.child.once("close", () => {
       this.fail(new TransientError("Codex app-server exited before the turn completed."));
-      resolve();
-    }));
+    });
     createInterface({ input: this.child.stdout, crlfDelay: Infinity }).on("line", (line) => {
       let message: RpcMessage;
       try { message = JSON.parse(line) as RpcMessage; }
@@ -248,7 +246,7 @@ export async function availableModels(executable: string, cwd: string, signal: A
   const rpc = new Rpc(executable, cwd, () => {}, { args: ["-c", "features.hooks=false", "-c", "features.apps=false",
     "-c", "features.plugins=false", "app-server", "--listen", "stdio://"] });
   try {
-    await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", version: "0.1.1" } });
+    await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", version: "0.1.3" } });
     rpc.notify("initialized");
     const models: AvailableModel[] = [];
     const seen = new Set<string>();
@@ -283,7 +281,7 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
   let threadId: string | undefined;
   let turnId: string | undefined;
   try {
-    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.1" } });
+    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.3" } });
     rpc.notify("initialized");
     if (process.platform === "win32") {
       const windows = await rpc.call<{ status: string }>("windowsSandbox/readiness", runSignal);

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Rpc, type RpcOptions } from "./codex";
 import { BuildBroker } from "./build-broker";
@@ -30,6 +30,8 @@ export interface SdlcSessionOptions {
   stage?: "analysis" | "implementation";
   approvedSpec?: ApprovedSpec;
   runtimeApproved?: boolean;
+  runId?: string;
+  checkoutIdentity?: string;
   resumeInput?: string;
   onThread: (threadId: string, stage: "analysis" | "implementation") => Promise<void>;
   onQuestion: (question: SdlcQuestion) => Promise<Record<string, string>>;
@@ -81,7 +83,7 @@ const args = (hooks: boolean): string[] => ["-c", 'sandbox_mode="workspace-write
 
 
 async function initialize(rpc: RpcClient, cwd: string, signal: AbortSignal): Promise<EffectiveConfig> {
-  await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.1" },
+  await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.3" },
     capabilities: { experimentalApi: true } });
   rpc.notify("initialized");
   const result = await rpc.call<{ config: EffectiveConfig }>("config/read", signal, { cwd, includeLayers: false });
@@ -158,6 +160,17 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
   let analysisRoot: string | undefined;
   let awaiting = false;
   const questionCalls = new Set<string>();
+  const documentStop = new AbortController();
+  const documentSignal = AbortSignal.any([runSignal, documentStop.signal]);
+  const documentWrites = new Set<Promise<void>>();
+  let acceptingDocuments = stage === "analysis";
+  let writeFailed = false;
+  const requireApproval = async (allowDelivery: boolean) => {
+    if (!approved || (await specForApproval(cwd, approved.featureId, allowDelivery ? approved : undefined))
+      .approval.digest !== approved.digest) {
+      throw new Error("The approved SDLC specification is unavailable or has changed.");
+    }
+  };
   const pauseFor = async <T>(action: () => Promise<T>): Promise<T> => {
     if (awaiting) { throw new Error("Codex requested more than one simultaneous operator action."); }
     awaiting = true;
@@ -195,21 +208,30 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
           questionCalls.add(`${threadId}\0${call.callId}`);
           const arguments_ = call.arguments as Record<string, unknown>;
           if (call.tool === writeDocumentTool.name) {
-            if (stage !== "analysis" || typeof arguments_.path !== "string" || typeof arguments_.content !== "string" ||
+            if (!acceptingDocuments || typeof arguments_.path !== "string" || typeof arguments_.content !== "string" ||
               Object.keys(arguments_).some((key) => key !== "path" && key !== "content")) { throw new Error("Invalid SDLC document request."); }
-            await writeSdlcDocument(cwd, arguments_.path, arguments_.content);
+            documentSignal.throwIfAborted();
+            const owner = options.runId && options.checkoutIdentity
+              ? { runId: options.runId, checkout: options.checkoutIdentity } : undefined;
+            const saving = writeSdlcDocument(cwd, arguments_.path, arguments_.content, documentSignal, owner);
+            documentWrites.add(saving);
+            try { await saving; }
+            catch (error) { writeFailed = true; throw error; }
+            finally { documentWrites.delete(saving); }
             return { success: true, contentItems: [{ type: "inputText", text: `bdd-docs/${arguments_.path}` }] };
           }
           if (call.tool === approveSpecTool.name) {
-            if (stage !== "analysis" || typeof arguments_.featureId !== "string" || Object.keys(arguments_).length !== 1) {
+            if (!acceptingDocuments || typeof arguments_.featureId !== "string" || Object.keys(arguments_).length !== 1) {
               throw new Error("Invalid SDLC specification approval request.");
             }
+            await Promise.all(documentWrites);
             const candidate = await specForApproval(cwd, arguments_.featureId);
+            if (!acceptingDocuments || writeFailed) { throw new Error("The specification cannot be approved."); }
             const accepted = await pauseFor(() => options.onSpecApproval(candidate.approval, candidate.details));
             runSignal.throwIfAborted();
             if (!accepted) { return { success: false, contentItems: [{ type: "inputText", text: "The specification was not approved." }] }; }
             const current = await specForApproval(cwd, arguments_.featureId);
-            if (current.approval.digest !== candidate.approval.digest) { throw new Error("The specification changed while awaiting approval."); }
+            if (!acceptingDocuments || current.approval.digest !== candidate.approval.digest) { throw new Error("The specification changed while awaiting approval."); }
             await options.onSpecApproved(candidate.approval);
             approved = candidate.approval;
             return { success: true, contentItems: [{ type: "inputText", text: "Specification approved. End this turn with status prepared." }] };
@@ -287,6 +309,7 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
       const threadOptions = { cwd, sandbox: stage === "analysis" ? "read-only" : "workspace-write", developerInstructions: guidance,
         ...(orchestra?.model !== "inherit" ? { model: orchestra?.model } : {}),
         config: { hooks: hookDocument.hooks, agents, features: { hooks: true }, web_search: "disabled" } };
+      if (stage === "implementation") { await requireApproval(Boolean(requestedId)); }
       const thread = requestedId
         ? await primary.call<ThreadResult>("thread/resume", runSignal, { ...threadOptions, threadId: requestedId }, 30_000)
         : await primary.call<ThreadResult>("thread/start", runSignal, { ...threadOptions, ephemeral: false,
@@ -330,6 +353,10 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
     const executeTurn = async (text: string): Promise<void> => {
       final = "";
       turnId = undefined;
+      if (stage === "implementation") {
+        await requireApproval(options.stage === "implementation");
+        buildBroker?.enableBuilds();
+      }
       const started = await primary.call<{ turn: CompletedTurn }>("turn/start", runSignal, { threadId, cwd,
         sandboxPolicy: stage === "analysis" ? { type: "readOnly", networkAccess: false }
           : { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
@@ -341,25 +368,27 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
       if (completed.status !== "completed") { throw new Error("Codex did not complete the SDLC turn."); }
     };
     if (options.threadId && !options.stage) { throw new Error("This interrupted task uses an older workflow. Preserve its workspace and restart it."); }
-    if (stage === "implementation") {
-      if (!approved || (await specForApproval(cwd, approved.featureId, approved)).approval.digest !== approved.digest) {
-        throw new Error("The approved SDLC specification is unavailable or has changed.");
-      }
-    }
     await startThread(options.threadId);
     if (stage === "analysis") {
       await executeTurn(options.resumeInput ?? `${prompt}\n\n先完成需求分析並準備規格；必須取得使用者明確核准後結束本回合。`);
+      // Close admission before the first await. Completed failures may already have left the set.
+      acceptingDocuments = false;
+      await Promise.allSettled(documentWrites);
+      documentStop.abort();
+      runSignal.throwIfAborted();
       let prepared: { status?: unknown; featureId?: unknown };
       try { prepared = JSON.parse(final) as typeof prepared; } catch { throw new Error("Codex did not return a valid analysis receipt."); }
-      if (prepared.status !== "prepared" || !approved || prepared.featureId !== approved.featureId ||
-        (await specForApproval(cwd, approved.featureId, approved)).approval.digest !== approved.digest) {
+      if (writeFailed || awaiting || prepared.status !== "prepared" || !approved || prepared.featureId !== approved.featureId) {
         throw new Error("The SDLC specification was not approved or has changed.");
       }
       stage = "implementation";
       await startThread();
     }
-    await executeTurn(options.stage === "implementation" && options.resumeInput ? options.resumeInput
-      : `${prompt}\n\n使用者已核准 bdd-docs/${approved!.featureId}/spec.md。依該規格從實作開始，完成審核與交付；新增的交付紀錄標題使用「## 交付 —— YYYY-MM-DD」。結束時提供指定 JSON 收據。`);
+    const reviewInstruction = options.runId
+      ? `\n本輪必須重新委派 reviewer 審核目前變更。請 reviewer 在本輪 review.md 的 VERDICT 行之後另起一行寫入「Symphony-Run: ${options.runId}」，移除舊識別碼。不得沿用先前結論。`
+      : "";
+    await executeTurn((options.stage === "implementation" && options.resumeInput ? options.resumeInput
+      : `${prompt}\n\n使用者已核准 bdd-docs/${approved!.featureId}/spec.md。依該規格從實作開始，完成審核與交付；新增的交付紀錄標題使用「## 交付 —— YYYY-MM-DD」。結束時提供指定 JSON 收據。`) + reviewInstruction);
     const outcome = parseSdlcOutcome(final);
     if (outcome.status !== "completed") { throw new Error("SDLC is blocked and is not ready for review."); }
     if (!approved || outcome.featureId !== approved.featureId ||
@@ -373,6 +402,8 @@ export async function runSdlcSession(executable: string, cwd: string, prompt: st
     throw error;
   } finally {
     timer.close();
+    documentStop.abort();
+    await Promise.allSettled(documentWrites);
     try { await primary.close(); } finally {
       try { await buildBroker?.close(); } finally {
         if (analysisRoot && within(await realpath(path.dirname(runtime.root)), analysisRoot)) {

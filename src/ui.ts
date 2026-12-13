@@ -1,3 +1,4 @@
+import { verdict } from "./review-service";
 import type { Issue, Job } from "./core";
 import type { View } from "./controller";
 
@@ -149,20 +150,24 @@ export function translateDiagnostic(value: string): string {
 
 export interface DashboardEvent { at: string; text: string; }
 export interface DashboardIssue {
+  revision: string;
   key: string; project: string; iid: number; title: string; status: string; detail?: string;
   ready: boolean; phase?: Job["phase"]; busy: boolean; actions: string[];
 }
 export interface DashboardState {
+  revision: string;
   connection?: { url: string; group: string; user: string; enabled: boolean };
   owner: boolean; trusted: boolean; hasSession: boolean; hasSnapshot: boolean; connecting: boolean; refreshing: boolean;
   management: View["management"]; recovering?: string; draining: boolean;
   lastSync?: number; activeIssue?: string; status?: string; issues: DashboardIssue[]; events: DashboardEvent[];
+  pending: DashboardIssue[];
 }
 
 export const dashboardCommands: Record<string, string> = {
   connect: "symphony.connect", disconnect: "symphony.disconnect", start: "symphony.start", stop: "symphony.stop",
   refresh: "symphony.refresh", logs: "symphony.logs", settings: "symphony.settings", markReady: "symphony.markReady",
   unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review", answerInput: "symphony.answerInput",
+  requestRework: "symphony.requestRework", reconcile: "symphony.reconcile",
   publish: "symphony.publish", openIssue: "symphony.openIssue", openWorkspace: "symphony.openWorkspace", openMr: "symphony.openMr",
   claimManagement: "symphony.claimManagement", checkManagement: "symphony.checkManagement",
   releaseManagement: "symphony.releaseManagement", confirmRecovery: "symphony.confirmRecovery",
@@ -172,16 +177,17 @@ export function dashboardActionAllowed(state: DashboardState, action: string, ke
   if (!Object.hasOwn(dashboardCommands, action)) { return false; }
   if (key !== undefined) {
     if (typeof key !== "string" || !/^\d+:\d+$/.test(key) || key.length > 40) { return false; }
-    return state.issues.some((issue) => issue.key === key && issue.actions.includes(action));
+    const rows = action === "reconcile" ? state.pending : state.issues;
+    return rows.some((issue) => issue.key === key && issue.actions.includes(action));
   }
   switch (action) {
     case "claimManagement": return !state.owner && state.management !== "initializing" && state.management !== "waiting";
     case "checkManagement": return !state.owner && state.management === "waiting";
     case "releaseManagement": return state.owner && !state.draining;
     case "confirmRecovery": return state.owner && Boolean(state.recovering) && !state.draining;
-    case "connect": return state.owner && !state.connecting && !state.draining;
-    case "disconnect": return state.owner && Boolean(state.connection) && !state.connecting && !state.draining;
-    case "start": return state.owner && state.hasSession && state.trusted && !state.connection?.enabled && !state.connecting && !state.draining;
+    case "connect": return !state.recovering && state.owner && !state.connecting && !state.draining;
+    case "disconnect": return !state.recovering && state.owner && Boolean(state.connection) && !state.connecting && !state.draining;
+    case "start": return !state.recovering && state.owner && state.hasSession && state.trusted && !state.connection?.enabled && !state.connecting && !state.draining;
     case "stop": return state.owner && state.hasSession && Boolean(state.connection?.enabled) && !state.connecting && !state.draining;
     case "refresh": return state.hasSession && !state.connecting;
     case "logs":
@@ -190,33 +196,76 @@ export function dashboardActionAllowed(state: DashboardState, action: string, ke
   }
 }
 
+export function actionRevision(view: View, key?: string): string {
+  const record = key ? view.records[key] : undefined;
+  return [view.sessionId, view.connection?.revision, view.management, view.connection?.enabled,
+    key, key && view.snapshot?.issues.get(key)?.ready, record?.revision, record?.job.phase, record?.review?.sha].join("/");
+}
+
+export function currentAction(view: View, action: string, key: string | undefined, revision: unknown): boolean {
+  return typeof revision === "string" && revision === actionRevision(view, key) &&
+    dashboardActionAllowed(dashboardState(view, []), action, key);
+}
+
 export function issueModel(view: View, issue: Issue, redact: (value: string) => string = (value) => value): DashboardIssue {
     const record = view.records[issue.key];
+    const limited = Boolean(record?.publicationRetryAt && record.publicationRetryAt > Date.now());
     const job = record?.job;
     const busy = view.busyIssues.includes(issue.key);
-    const writable = view.owner && view.hasSession && !view.connecting && !view.draining && !busy;
+    const origin = record?.sdlc?.pending?.groupId;
+    const foreign = job?.phase === "waitingForInput" && origin !== undefined && origin !== view.connection?.group.id;
+    const writable = !foreign && !view.recovering && view.owner && view.hasSession && !view.connecting && !view.draining && !busy;
     const actions = ["openIssue"];
     if (writable) { actions.push(issue.ready ? "unmarkReady" : "markReady"); }
     if (record?.review) { actions.push("review"); }
-    const canAnswer = view.owner && view.hasSession && !view.connecting && !busy && view.trusted &&
-      (!view.draining || view.activeIssue === issue.key);
+    const canAnswer = !foreign && !view.recovering && view.owner && view.hasSession && !view.connecting && !busy && view.trusted &&
+      (view.activeIssue === issue.key || (!view.activeIssue && view.connection?.enabled && !view.draining));
     if (canAnswer && issue.ready && job?.phase === "waitingForInput" && record?.sdlc?.pending) { actions.push("answerInput"); }
     if (writable && view.trusted && issue.ready && (job?.phase === "blocked" || job?.phase === "retryWaiting")) { actions.push("retry"); }
-    if (writable && view.trusted && !view.publishing && issue.ready && job?.phase === "review" && record?.review) {
-      actions.push("publish");
+    if (writable && view.trusted && !view.publishing && view.activeIssue !== issue.key && job?.phase === "review" && record?.review) {
       const branch = view.snapshot?.projects.get(issue.projectId)?.defaultBranch;
-      if (branch && branch !== record.review.target) { actions.push("rebuild"); }
+      if (record.publicationPending) { actions.push("reconcile"); }
+      else if (issue.ready && branch && !record.mr) {
+        if (branch !== record.review.target) { actions.push("rebuild"); }
+        else if (verdict(record) !== "PASS") { actions.push("requestRework"); }
+        else if (!limited) { actions.push("publish"); }
+      }
     }
-    if (job && ["review", "published", "blocked", "retryWaiting", "waitingForInput"].includes(job.phase)) { actions.push("openWorkspace"); }
+    if (!foreign && job && ["review", "published", "blocked", "retryWaiting", "waitingForInput"].includes(job.phase)) { actions.push("openWorkspace"); }
     if (record?.mr) { actions.push("openMr"); }
     let status = job ? phaseText[job.phase] : issue.ready ? "待派送" : "尚未標記待派送";
     if (job?.phase === "queued" && !issue.ready) { status = "尚未標記待派送"; }
     if (record?.mr?.state === "closed") { status = "草稿 MR 已關閉"; }
-    return { key: issue.key, project: redact(view.snapshot?.projects.get(issue.projectId)?.path ?? String(issue.projectId)),
+    if (foreign) { status = "其他群組待答，請切回原群組"; }
+    if (job?.phase === "review") {
+      status = record?.publicationPending ? "發布結果待核對" : limited ? "GitLab 限流 · 等待重試" : `待審查 · ${verdict(record)}`;
+    }
+    return { key: issue.key, revision: actionRevision(view, issue.key), project: redact(view.snapshot?.projects.get(issue.projectId)?.path ?? String(issue.projectId)),
       iid: issue.iid, title: redact(issue.title), status,
-      detail: [job?.message ? translateDiagnostic(redact(job.message)) : "", ...(record?.deliveryWarnings ?? []).map(redact)]
+      detail: [job?.phase === "review" && !record?.publicationPending && verdict(record) !== "PASS"
+        ? "可檢視差異，修正並重新審核通過後才能發布。" : "", limited
+        ? `請於 ${new Date(record!.publicationRetryAt!).toLocaleString()} 後重新檢視差異並確認發布。`
+        : job?.message && !record?.publicationRetryAt ? translateDiagnostic(redact(job.message)) : "", ...(record?.deliveryWarnings ?? []).map(redact)]
         .filter(Boolean).join(" ") || undefined,
       ready: issue.ready, phase: job?.phase, busy, actions };
+}
+
+/** Pending publications have no dispatch or label actions, even if the issue has disappeared. */
+export function pendingPublications(view: View, redact: (value: string) => string = (value) => value): DashboardIssue[] {
+  const rows: DashboardIssue[] = [];
+  if (!view.connection || view.snapshot?.group.id !== view.connection.group.id) { return rows; }
+  for (const [key, record] of Object.entries(view.records)) {
+    if (!record.publicationPending || !record.review || record.job.phase !== "review") { continue; }
+    const [projectId, iid] = key.split(":").map(Number);
+    const project = projectId && view.snapshot.reconciliationProjects.get(projectId);
+    if (!project || !iid || iid < 1 || !Number.isSafeInteger(iid) || key !== `${projectId}:${iid}`) { continue; }
+    const busy = view.busyIssues.includes(key);
+    const enabled = view.owner && view.hasSession && view.trusted && !view.connecting && !view.publishing && !view.draining && !view.recovering && !busy;
+    rows.push({ key, iid, project: redact(project.path), title: "草稿 MR", ready:false, busy, revision:actionRevision(view,key),
+      status:"發布結果待核對", detail:redact(`symphony/${view.connection.user.id}/${iid} → ${record.review.target} · ${record.review.sha}`),
+      actions: enabled ? ["reconcile"] : [] });
+  }
+  return rows;
 }
 
 export function dashboardState(view: View, events: DashboardEvent[], redact: (value: string) => string = (value) => value): DashboardState {
@@ -224,9 +273,9 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
     .sort((a, b) => a.project.localeCompare(b.project) || a.iid - b.iid);
   const connection = view.connection ? { url: redact(view.connection.url), group: redact(view.connection.group.full_path),
     user: redact(view.connection.user.username), enabled: view.connection.enabled } : undefined;
-  return { connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
+  return { revision: actionRevision(view), connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
     trusted: view.trusted, hasSession: view.hasSession, hasSnapshot: Boolean(view.snapshot), connecting: view.connecting,
     refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue,
-    status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues,
+    status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues, pending: pendingPublications(view, redact),
     events: events.map((event) => ({ ...event, text: redact(event.text) })) };
 }

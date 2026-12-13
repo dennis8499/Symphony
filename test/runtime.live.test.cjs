@@ -25,18 +25,22 @@ test("installed Codex and PowerShell prepare an isolated SDLC runtime", {
   const docs = path.join(checkout, "bdd-docs", "fixture-task");
   await fs.mkdir(docs, { recursive: true });
   await fs.writeFile(path.join(docs, "spec.md"), "# Fixture\n\n## 交付 —— 2026-12-12\n殘留風險：無\n");
-  await fs.writeFile(path.join(docs, "review.md"), "VERDICT: PASS\n");
+  await fs.writeFile(path.join(docs, "review.md"), "VERDICT: PASS\nSymphony-Run: fixture-run\n");
   await fs.mkdir(path.join(checkout, "test-results"));
   await fs.writeFile(path.join(checkout, "test-results", "junit.xml"), '<testsuites><testsuite name="fixture" /></testsuites>');
   await fs.writeFile(path.join(checkout, "test-results", "not-report.xml"), "<application />");
   const outcome = { status: "completed", featureId: "fixture-task", testResults: ["test-results/junit.xml"], summary: "ok", blockers: [] };
   await assert.rejects(deliveryCheck(checkout, runtime, { ...outcome, testResults: ["test-results/not-report.xml"] }, AbortSignal.timeout(30_000)), /TRX or JUnit/);
-  await deliveryCheck(checkout, runtime, outcome, AbortSignal.timeout(30_000));
+  // Match the portable runtime suite's opt-in allowance for slower PowerShell hosts.
+  const checkSignal = () => AbortSignal.timeout(Number(process.env.SYMPHONY_TEST_POWERSHELL_TIMEOUT_MS || 30_000));
+  const approved = await deliveryCheck(checkout, runtime, outcome, checkSignal(), "fixture-run");
+  assert.equal(approved.reviewVerdict, "PASS");
   await fs.writeFile(path.join(docs, "review.md"), "VERDICT: FAIL\n");
-  await assert.rejects(deliveryCheck(checkout, runtime, outcome, AbortSignal.timeout(30_000)), /review-fail-without-must/);
+  await assert.rejects(deliveryCheck(checkout, runtime, outcome, checkSignal()), /review-fail-without-must/);
   await fs.writeFile(path.join(docs, "review.md"), "VERDICT: FAIL\n1. [必修] fixture.ts:1 —— 已接受風險\n");
   await fs.writeFile(path.join(docs, "spec.md"), "# Fixture\n\n## 交付 —— 2026-12-12\n殘留風險：fixture.ts 仍需後續處理。\n");
-  await deliveryCheck(checkout, runtime, outcome, AbortSignal.timeout(30_000));
+  const failed = await deliveryCheck(checkout, runtime, outcome, checkSignal(), "fixture-run");
+  assert.equal(failed.reviewVerdict, "FAIL");
   await verifyAppliedRuntime(runtime, checkout, AbortSignal.timeout(30_000));
   await fs.appendFile(path.join(runtime.root, ".codex", "agents", "reviewer.toml"), "\n# changed\n");
   await assert.rejects(verifyAppliedRuntime(runtime, checkout, AbortSignal.timeout(30_000)), /modified/);

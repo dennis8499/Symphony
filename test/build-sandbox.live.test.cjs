@@ -55,6 +55,7 @@ fs.writeFileSync('build-ran.txt','ok');}`);
   const runtime = await prepareSdlcRuntime(path.resolve(__dirname, "../dist/sdlc"), checkout, executable,
     { pwshPath: process.env.SYMPHONY_TEST_PWSH_PATH ?? "" }, signal);
   const broker = await BuildBroker.start(executable, checkout, runtime, () => {}, isolatedRpc);
+  broker.enableBuilds();
   try {
     const payload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "apply_patch",
       tool_input: { command: "*** Begin Patch\n*** Update File: src/App.cs\n*** End Patch" } });

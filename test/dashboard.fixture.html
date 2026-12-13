@@ -51,6 +51,36 @@
           busy: false, actions: ["openIssue", "markReady"] }
       ], events: [{ at: new Date().toISOString(), text: "8:12 Codex 回合已開始。" }]
     };
+    const params = new URLSearchParams(location.search);
+    fixture.revision = "fixture";
+    fixture.issues.forEach((issue) => { issue.revision = "fixture/" + issue.key; });
+    fixture.pending = [{ key:"8:59", iid:59, project:"team/repository", title:"草稿 MR", status:"發布結果待核對",
+      detail:"symphony/3/59 → main · " + "a".repeat(40), revision:"fixture/pending", actions:["reconcile"] }];
+    if (params.has("waiting")) {
+      Object.assign(fixture.issues[0], { phase: "waitingForInput", status: "等待回覆", actions: ["answerInput", "openIssue"] });
+      Object.assign(fixture.issues[1], { status: "待審查 · FAIL", actions: ["review", "requestRework", "openIssue"] });
+    }
+    if (params.has("zoom")) { document.documentElement.style.zoom = "200%"; }
+    if (params.has("probe")) {
+      window.addEventListener("message", (event) => {
+        if (event.data?.type !== "state" || document.body.dataset.probed) { return; }
+        document.body.dataset.probed = "starting";
+        setTimeout(() => {
+          const review = document.querySelector('button[data-action="review"]');
+          review.focus();
+          review.click();
+          setTimeout(() => {
+            const sent = window.fixtureMessages.find((item) => item.type === "action");
+            const lookup = document.querySelector('button[data-action="reconcile"][data-key="8:59"]');
+            document.body.dataset.probed = String(sent?.revision === "fixture/8:13" && sent.key === "8:13" &&
+              lookup?.dataset.revision === "fixture/pending" && !document.querySelector('button[data-key="8:59"]:not([data-action="reconcile"])') &&
+              !document.querySelector("#app img") && document.activeElement?.dataset.focusKey === "review:8:13" &&
+              Array.from(document.querySelectorAll("#app button")).every((item) => item.textContent.trim() && item.type === "button"));
+            document.body.dataset.overflow = String(document.documentElement.scrollWidth > window.innerWidth);
+          }, 100);
+        }, 100);
+      });
+    }
     document.body.dataset.xss = "clean";
     if (new URLSearchParams(location.search).has("highContrast")) { document.documentElement.dataset.contrast = "high"; }
     if (new URLSearchParams(location.search).has("xss")) {

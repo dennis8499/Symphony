@@ -1,54 +1,36 @@
+import { cleanStorage, storagePreview, type StoragePreview } from "./storage-maintenance";
+import { IssueRunner } from "./issue-runner";
+import { LocalArtifacts } from "./artifacts";
+import { recoverDocuments, type ConfirmOrphans } from "./document-recovery";
+import { DispatchCoordinator } from "./dispatch-coordinator";
+import { SessionManager, foreignPending, type Session } from "./session-manager";
+import { RunStateStore, type RecordPatch } from "./run-state-store";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { buildPrompt, planTick, transition, type Issue, type JobEvent, type Project } from "./core";
-import { BuildUncertainError } from "./build-broker";
-import { CodexShutdownUncertainError, findCodex, runCodex, workflowBody } from "./codex";
-import { LocalArtifacts } from "./artifacts";
-import { deliveryCheck } from "./delivery";
-import { specForApproval } from "./spec";
-import { Git, type Checkout, type Review } from "./git";
-import { GitLab, GitLabError, instanceUrl, TransientError, type Snapshot } from "./gitlab";
+import { planTick, transition, type Issue, type JobEvent, type Project } from "./core";
+import { checkoutIdentity, Git, type Checkout, type Review } from "./git";
+import { GitLab, GitLabError, instanceUrl, type Snapshot } from "./gitlab";
 import { inputResponse, type InputQuestion } from "./interaction";
 import { Management, type ManagementState, type TransferExpectation, type TransferMode, type TransferResult } from "./management";
-import { publishDraft, type Publication } from "./publish";
-import { prepareSdlcRuntime, verifyAppliedRuntime } from "./runtime";
-import { runSdlcSession } from "./sdlc-session";
+import type { Publication } from "./publish";
+import { ReviewService, checkPublishDelay, type PublicationPreview } from "./review-service";
 import type { SdlcPreferences } from "./sdlc";
-import { accountKey, Store, type Connection, type Records, type RunGuard, type RunRecord, type SdlcState, type SdlcPending } from "./storage";
+import { accountKey, Store, type Connection, type Records, type RunGuard, type SdlcState, type SdlcPending } from "./storage";
 
 const interval = 30_000;
 export interface Settings { codex: string; caFile: string; sdlc?: SdlcPreferences; }
 export interface Secrets { get(key: string): Thenable<string | undefined>; store(key: string, value: string): Thenable<void>; delete(key: string): Thenable<void>; }
 
-interface Session {
-  connection: Connection;
-  client: GitLab;
-  git: Git;
-  records: Records;
-  lifetime: AbortController;
-  snapshot?: Snapshot;
-  active?: { key: string; stop: AbortController; done: Promise<void> };
-  waiting?: { key: string; id: string; kind: SdlcPending["kind"]; questions: InputQuestion[]; details?: string;
-    resolve: (answers: Record<string, string>) => void; reject: (error: Error) => void; answering: boolean };
-  publishing?: Promise<Publication>;
-  busyIssues: Set<string>;
-  labelUpdates: Map<string, Promise<void>>;
-  updateVersion: number;
-  syncVersion: number;
-  pollAbort?: AbortController;
-  lastSync?: number;
-  failures: number;
-  nextPoll: number;
-}
-
 export interface OperatorPrompt { id: string; kind: SdlcPending["kind"]; stale: boolean; restartRequired?: boolean; questions: InputQuestion[]; details?: string; }
 
 export interface View {
+  sessionId?: string;
   connection: Connection | null;
   owner: boolean;
   management: ManagementState;
   recovering?: string;
+  recoveringCandidate?: boolean;
   draining: boolean;
   snapshot?: Snapshot;
   records: Records;
@@ -86,8 +68,13 @@ export class Controller {
   private pendingRelease?: Promise<void>;
   private directRelease?: Promise<void>;
   private readonly operations = new Set<Promise<unknown>>();
-  private recovery: RunGuard | null = null;
-  private failedWrite?: { session: Session; key: string; record: RunRecord };
+  readonly reviews: ReviewService;
+  private readonly dispatch: DispatchCoordinator;
+  private readonly sessions: SessionManager;
+  private readonly state: RunStateStore;
+  private get recovery(): RunGuard | null { return this.sessions.recovery; }
+  private set recovery(value: RunGuard | null) { this.sessions.recovery = value; }
+  private get failedWrite() { return this.state.failed; }
   private activityRun?: AbortController;
   private activityPublication?: Promise<Publication>;
   private activityId = randomUUID();
@@ -95,21 +82,32 @@ export class Controller {
   private connection: Connection | null = null;
   private notice?: string;
   private timer?: NodeJS.Timeout;
+  private retryTimer?: NodeJS.Timeout;
+  private readonly previews = new Map<string, PublicationPreview>();
   private polling?: Promise<void>;
   private configuring?: Promise<void>;
   private readonly closing = new AbortController();
   private readonly sensitive = new Set<string>();
   private closed = false;
+  private cleaning = false;
+  private reconciling = false;
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
     private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void,
     private readonly sdlcPayload: string = path.join(__dirname, "sdlc")) {
+    this.sessions = new SessionManager(store, () => settings().caFile);
+    this.state = new RunStateStore(store, () => { this.schedulePublishRefresh(); changed(); });
+    this.reviews = new ReviewService(this.state);
+    this.dispatch = new DispatchCoordinator((session) => this.session === session && this.management.owned && this.ownerReady &&
+      !this.closed && !this.configuring && !this.draining && !this.recovery && !this.sessions.unsafeStop && !this.failedWrite && this.trusted(),
+      changed, (error) => { this.notice = message(error); this.log(this.notice); });
     this.management = new Management(store, secrets, (mode, activity) => this.transfer(mode, activity), () => this.acquired(), () => this.changed());
   }
 
   view(): View {
-    return { connection: this.connection, owner: this.management.owned && this.ownerReady, management: this.draining ? "waiting" : this.managementState,
-      recovering: this.management.owned && this.ownerReady ? this.recovery?.issue : undefined, draining: this.draining, snapshot: this.session?.snapshot,
+    return { sessionId: this.session?.id, connection: this.connection, owner: this.management.owned && this.ownerReady, management: this.draining ? "waiting" : this.managementState,
+      recovering: this.management.owned && this.ownerReady ? this.recovery?.issue ?? (this.sessions.unsafeStop ? "派送設定" : this.failedWrite?.key) : undefined, draining: this.draining, snapshot: this.session?.snapshot,
+      recoveringCandidate: Boolean(this.recovery?.finalReviewCheckpoint || (this.recovery && this.session?.records[this.recovery.issue]?.candidateRunId)),
       records: this.session?.records ?? {}, status: this.notice, hasSession: Boolean(this.session),
       connecting: Boolean(this.configuring), refreshing: Boolean(this.polling), publishing: Boolean(this.session?.publishing), trusted: this.trusted(),
       lastSync: this.session?.lastSync, activeIssue: this.session?.active?.key,
@@ -139,32 +137,12 @@ export class Controller {
     await this.polling?.catch(() => {});
     await this.releaseViewOnlySession();
     if (this.closed) { throw new Error("Symphony is closing."); }
-    this.recovery = await this.store.runGuard();
+    await this.sessions.acquire();
     await this.restore(true);
     if (this.closed) { throw new Error("Symphony is closing."); }
     this.ownerReady = true;
     this.managementState = "owner";
     this.changed();
-  }
-
-  private async makeSession(connection: Connection, client: GitLab, recoverOwner: boolean): Promise<Session> {
-    const git = new Git(path.join(this.store.account(connection), "workspaces"),
-      client.base.protocol === "https:" ? this.settings().caFile || undefined : undefined);
-    const records = await this.store.records(connection);
-    if (recoverOwner) {
-      await git.init();
-      for (const [key, record] of Object.entries(records)) {
-        if (record.job.phase === "running") {
-          if (!this.recovery) {
-            this.recovery = { id: randomUUID(), account: accountKey(connection), issue: key };
-            await this.store.saveRunGuard(this.recovery);
-          }
-        } else { record.job = transition(record.job, { type: "recover" }); }
-      }
-      await this.store.saveRecords(connection, records);
-    }
-    return { connection, client, git, records, lifetime: new AbortController(), failures: 0, nextPoll: 0,
-      busyIssues: new Set(), labelUpdates: new Map(), updateVersion: 0, syncVersion: 0 };
   }
 
   private async restore(recoverOwner = false): Promise<void> {
@@ -175,7 +153,8 @@ export class Controller {
         this.sensitive.add(token);
         try {
           const client = await this.gitLabClient(this.connection.url, token);
-          this.session = await this.makeSession(this.connection, client, recoverOwner);
+          this.session = await this.sessions.create(this.connection, client, recoverOwner);
+          this.schedulePublishRefresh();
         } catch (error) { this.notice = message(error); }
       } else { this.notice = "Connect again to update the GitLab token."; }
     }
@@ -193,6 +172,8 @@ export class Controller {
     if (!this.management.owned || !this.ownerReady) { throw new Error("請先在此視窗取得 Symphony 管理權。"); }
     if (this.draining && !allowDraining) { throw new Error("正在釋放管理權，請等待目前操作完成。"); }
     if (this.configuring) { throw new Error("Wait for the current connection change to finish."); }
+    if (this.cleaning) { throw new Error("正在清理本機文件版本，請稍候。"); }
+    if (this.reconciling) { throw new Error("正在復原，請稍候。"); }
   }
 
   private async ownedOperation<T>(action: () => Promise<T>, allowDraining = false): Promise<T> {
@@ -216,6 +197,7 @@ export class Controller {
     if (!this.initialized) { throw new Error("Symphony 正在初始化，請稍後再試。"); }
     if (this.claiming) { throw new Error("正在取得管理權，請稍候。"); }
     if (this.management.owned && !this.ownerReady) { throw new Error("正在取得管理權，請稍候。"); }
+    const awaitingRelease = this.managementState === "waiting";
     this.managementRevision++;
     this.claiming = true;
     let finishClaim!: () => void;
@@ -224,7 +206,7 @@ export class Controller {
     if (!this.management.owned) { this.managementState = "initializing"; this.changed(); }
     let result: TransferResult;
     try {
-      result = await this.management.claim(mode, expected);
+      result = await this.management.claim(mode, expected, awaitingRelease);
       if (result.kind === "acquired") { this.managementState = "owner"; this.changed(); }
       else if (result.kind === "waiting") { this.watchRelease(); }
       else { this.managementState = await this.management.status(); this.changed(); }
@@ -342,23 +324,26 @@ export class Controller {
     await this.polling?.catch(() => {});
     const session = this.session;
     if (session) { await Promise.allSettled([session.active?.done, session.publishing, ...session.labelUpdates.values()]); }
-    if (this.failedWrite) {
-      const { session: failedSession, key, record } = this.failedWrite;
-      failedSession.records[key] = record;
-      await this.store.saveRecords(failedSession.connection, failedSession.records);
-      this.failedWrite = undefined;
-      if (record.job.phase !== "running" && this.recovery?.account === accountKey(failedSession.connection) && this.recovery.issue === key) {
-        await this.store.saveRunGuard(null);
-        this.recovery = null;
-      }
-    }
-    await this.store.retryFailedWrites();
+    // Retrying a state write cannot prove that a Codex or build process actually stopped.
+    // A guard left by the runner must survive the transfer until explicit recovery.
+    await this.state.retry();
     this.recovery = await this.store.runGuard();
   }
 
   private async finishRelease(): Promise<void> {
     await this.quiesce();
-    await this.management.releaseOwned();
+    try {
+      await this.management.releaseOwned(() => this.sessions.release());
+    } catch (error) {
+      if (this.management.owned && this.connection?.enabled) {
+        try { await this.store.saveDispatchLease(true); }
+        catch {
+          this.connection.enabled = false;
+          this.sessions.unsafeStop = true;
+        }
+      }
+      throw error;
+    }
     this.ownerReady = false;
     await this.releaseViewOnlySession();
     this.draining = false;
@@ -367,28 +352,86 @@ export class Controller {
     this.changed();
   }
 
-  async confirmRecovery(): Promise<void> {
+  private recoveryGit(guard: RunGuard): Git {
+    if (this.session && accountKey(this.session.connection) === guard.account) { return this.session.git; }
+    return new Git(path.join(this.store.accountDirectory(guard.account), "workspaces"));
+  }
+
+  private async recoverCandidate(guard: RunGuard, records: Records, git: Git, checkout?: Checkout): Promise<void> {
+    const checkpoint = guard.finalReviewCheckpoint;
+    if (!checkpoint) { return; }
+    const record = records[guard.issue];
+    if (!record) { throw new Error("找不到本輪審查紀錄，請先核對本機資料。"); }
+    if (!checkout || checkoutIdentity(checkout) !== checkpoint.checkout) {
+      throw new Error("候選工作目錄已變更，請先還原本機資料。");
+    }
+    // A crash after saving the verdict must not undo it when clearing the guard is retried.
+    const saved = record.job.phase === "review" && checkpoint.stage === "saved" && record.revision === checkpoint.revision + 1 &&
+      record.evidence?.runId === guard.id && record.review?.sha === checkpoint.review.sha &&
+      record.evidence?.treeSha === checkpoint.evidence.treeSha && record.review?.baseSha === checkpoint.review.baseSha &&
+      record.review?.target === checkpoint.review.target;
+    if (record.job.phase === "blocked" && checkpoint.stage === "preparing" && record.revision === checkpoint.revision + 1) { return; }
+    if (!saved && (record.job.phase !== "running" || (record.revision ?? 0) !== checkpoint.revision)) {
+      throw new Error("待復原的候選與任務版本不符，請先核對本機資料。");
+    }
+    if (checkpoint.stage === "preparing") {
+      record.job = transition(record.job, { type: "runFailed", transient: false, now: Date.now(),
+        message: "建立審查版本時中斷。工作目錄已保留，請檢查後再決定是否手動重試完整流程。" });
+    } else {
+      const { review, evidence } = checkpoint;
+      if (evidence.runId !== guard.id ||
+        !evidence.treeSha || evidence.reviewSha !== review.sha || evidence.baseSha !== review.baseSha || evidence.target !== review.target) {
+        throw new Error("候選版本或工作目錄不符，請先還原本機資料。");
+      }
+      await git.archive(checkout, review, this.closing.signal, evidence.treeSha);
+      if (saved) { return; }
+      record.job = transition(record.job, { type: "readyForReview" });
+      record.review = review;
+      record.evidence = { ...evidence, reviewVerdict: evidence.originalVerdict === "FAIL" ? "FAIL" : "UNKNOWN" };
+      record.activeRework = undefined;
+      record.deliveryWarnings = [...checkpoint.warnings, "已保留中斷的候選版本，請檢視差異後手動修正並重新審核。"];
+    }
+    record.candidateRunId = undefined;
+    record.revision = checkpoint.revision + 1;
+  }
+
+  async confirmRecovery(confirmOrphans?: ConfirmOrphans): Promise<void> {
     return this.ownedOperation(async () => {
-      const guard = this.recovery;
-      if (!guard) { return; }
-      // Replay any failed durable write before reconciling the run marker. A
-      // later retry of an old write must not resurrect a stale running state.
-      await this.store.retryFailedWrites();
-      const records = await this.store.recordsForAccount(guard.account);
-      if (this.failedWrite && accountKey(this.failedWrite.session.connection) === guard.account) {
-        records[this.failedWrite.key] = this.failedWrite.record;
-      }
-      for (const record of Object.values(records)) {
-        if (record.job.phase === "running") {
-          record.job = transition(record.job, record.sdlc?.pending ? { type: "awaitInput" } : { type: "recover" });
+      if (this.session?.active || this.session?.publishing || this.operations.size) { throw new Error("請等待目前操作完成。"); }
+      this.reconciling = true;
+      try {
+        this.session?.pollAbort?.abort(new Error("正在復原。"));
+        await this.polling?.catch(() => {});
+        await this.state.retry();
+        if (this.session) { await this.state.recoverPublications(this.session); }
+        const guard = this.recovery;
+        if (guard) {
+          const [projectId, iid] = guard.issue.split(":").map(Number);
+          const git = this.recoveryGit(guard);
+          const checkout = await git.existing({ projectId: projectId!, iid: iid! });
+          const records = await this.store.recordsForAccount(guard.account);
+          await this.recoverCandidate(guard, records, git, checkout);
+          if (checkout) {
+            const artifacts = new LocalArtifacts(path.join(this.store.accountDirectory(guard.account), "projects", String(projectId), "sdlc"));
+            await recoverDocuments(checkout, guard.id, git, this.closing.signal,
+              () => artifacts.recoverSwap(path.dirname(checkout.path), checkout.path), confirmOrphans);
+          }
+          for (const record of Object.values(records)) {
+            if (record.job.phase === "running") {
+              record.revision = (record.revision ?? 0) + 1;
+              record.job = transition(record.job, record.candidateRunId
+                ? { type: "runFailed", transient: false, now: Date.now(), message: "實作完成後中斷，請核對工作目錄後再決定是否重試。" }
+                : record.sdlc?.pending ? { type: "awaitInput" } : { type: "recover" });
+              record.candidateRunId = undefined;
+            }
+          }
+          await this.store.saveRecordsForAccount(guard.account, records);
+          await this.store.saveRunGuard(null);
+          if (this.session && accountKey(this.session.connection) === guard.account) { this.session.records = records; }
+          this.recovery = null;
         }
-      }
-      await this.store.saveRecordsForAccount(guard.account, records);
-      await this.store.saveRunGuard(null);
-      if (this.session && accountKey(this.session.connection) === guard.account) { this.session.records = records; }
-      if (this.failedWrite && accountKey(this.failedWrite.session.connection) === guard.account) { this.failedWrite = undefined; }
-      this.recovery = null;
-      this.changed();
+        await this.sessions.confirmStop(this.connection);
+      } finally { this.reconciling = false; this.changed(); }
       await this.refresh();
     });
   }
@@ -399,6 +442,7 @@ export class Controller {
 
   private async connectOwned(url: string, groupPath: string, token: string): Promise<void> {
     this.requireOwner();
+    if (this.failedWrite || this.sessions.unsafeStop || this.recovery) { throw new Error("請先完成復原。"); }
     this.sensitive.add(token);
     const connectionChange = (async () => {
       const client = await this.gitLabClient(url, token);
@@ -407,13 +451,15 @@ export class Controller {
       const group = await client.group(groupPath, verification);
       if (this.closed) { return; }
       const oldConnection = this.connection;
-      await this.releaseSession();
+      await this.endConnection();
       const connection: Connection = { url: client.base.href, user, group, enabled: false, revision: randomUUID() };
-      const session = await this.makeSession(connection, client, true);
+      const session = await this.sessions.create(connection, client, true);
       await this.secrets.store(accountKey(connection), token);
       await this.store.saveConnection(connection);
+      await this.sessions.release();
       this.connection = connection;
       this.session = session;
+      this.schedulePublishRefresh();
       this.notice = undefined;
       if (oldConnection && accountKey(oldConnection) !== accountKey(connection)) {
         await this.secrets.delete(accountKey(oldConnection));
@@ -431,10 +477,12 @@ export class Controller {
 
   private async disconnectOwned(): Promise<void> {
     this.requireOwner();
+    if (this.failedWrite || this.sessions.unsafeStop || this.recovery) { throw new Error("請先完成復原。"); }
     const connectionChange = (async () => {
-      await this.releaseSession();
+      await this.endConnection();
       const old = this.connection;
       await this.store.saveConnection(null);
+      await this.sessions.release();
       this.connection = null;
       this.notice = undefined;
       if (old) { await this.secrets.delete(accountKey(old)); }
@@ -444,12 +492,27 @@ export class Controller {
     try { await connectionChange; } finally { this.configuring = undefined; this.changed(); }
   }
 
+  private async endConnection(): Promise<void> {
+    const session = this.session;
+    if (session) {
+      if (session.publishing || session.busyIssues.size) { throw new Error("Wait for the current issue operation to finish."); }
+      await this.sessions.settled();
+      if (session.connection.enabled) { await this.sessions.setEnabled(session, false); }
+    }
+    await this.releaseSession();
+    if (this.failedWrite || this.sessions.unsafeStop || this.recovery) { throw new Error("請先完成復原。"); }
+  }
+
   private async releaseSession(): Promise<void> {
+    this.previews.clear();
+    clearTimeout(this.retryTimer);
     const session = this.session;
     this.session = undefined;
     if (session) {
       session.lifetime.abort(new Error("The Symphony session changed."));
       await Promise.allSettled([session.active?.done, session.publishing, this.polling, ...session.labelUpdates.values()]);
+      await this.sessions.settled();
+      await this.state.settled();
     }
   }
 
@@ -461,10 +524,10 @@ export class Controller {
     this.requireOwner();
     if (enabled) { this.requireTrust(); }
     const session = this.requireSession();
-    session.connection.enabled = enabled;
-    if (!enabled) { session.active?.stop.abort(new Error("Dispatching was stopped.")); }
-    await this.store.saveConnection(session.connection);
+    if (enabled && (this.recovery || this.failedWrite || this.sessions.unsafeStop)) { throw new Error("請先完成復原。"); }
+    const saving = this.sessions.setEnabled(session, enabled);
     this.changed();
+    try { await saving; } finally { this.changed(); }
     if (enabled) { await this.refresh(); }
   }
 
@@ -491,7 +554,7 @@ export class Controller {
     const session = this.requireSession();
     const issue = session.snapshot?.issues.get(key);
     if (!issue) { throw new Error("The issue is outside the current visible scope."); }
-    if (session.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
+    if (session.busyIssues.has(key) || foreignPending(session, key)) { throw new Error("Wait for the current issue operation to finish."); }
     session.busyIssues.add(key);
     session.updateVersion++;
     session.pollAbort?.abort(new Error("The issue data is being updated."));
@@ -548,9 +611,11 @@ export class Controller {
   private async rebuildReviewOwned(key: string): Promise<void> {
     this.requireOwner();
     this.requireTrust();
-    if (this.requireSession().busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
+    if (this.recovery || this.failedWrite || this.sessions.unsafeStop) { throw new Error("請先完成復原。"); }
+    const initial = this.requireSession();
+    if (initial.active?.key === key || initial.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
     const { session, project, issue, review } = await this.visibleIssue(key);
-    if (!issue.ready || !review || !project.defaultBranch || project.defaultBranch === review.target) {
+    if (!issue.ready || !review || session.records[key]?.publicationPending || !project.defaultBranch || project.defaultBranch === review.target) {
       throw new Error("Rebuild is available when a ready issue has a review against the previous default branch.");
     }
     const branch = `symphony/${session.connection.user.id}/${issue.iid}`;
@@ -560,12 +625,16 @@ export class Controller {
     if (this.session !== session || session.publishing || session.busyIssues.has(key) || session.records[key]?.review?.sha !== review.sha) {
       throw new Error("The current review changed. Open it again before rebuilding.");
     }
-    await this.move(session, key, { type: "rebuild" }, { review: undefined });
+    const record = session.records[key]!;
+    await this.move(session, key, { type: "rebuild" }, { review: undefined, evidence: undefined, deliveryWarnings: undefined,
+      // The checkout is only replaced at dispatch. Its report identities expire with that checkout.
+      activeRework: undefined,
+      history: [...(record.history ?? []), {review, evidence: record.evidence}] });
     await this.refresh();
   }
 
   async refresh(): Promise<void> {
-    if (!this.initialized || this.closed || this.claiming || this.configuring || (this.draining && this.management.owned)) { return; }
+    if (!this.initialized || this.closed || this.reconciling || this.claiming || this.configuring || (this.draining && this.management.owned)) { return; }
     if (this.polling) { return this.polling; }
     const polling = this.poll();
     this.polling = polling;
@@ -607,16 +676,25 @@ export class Controller {
       signal.throwIfAborted();
       if (!this.management.owned) { session.records = await this.store.records(session.connection); }
       if (this.session !== session || session.updateVersion !== updateVersion) { return; }
-      const hiddenWaiting = Object.entries(session.records).filter(([key, record]) =>
-        record.job.phase === "waitingForInput" && !snapshot.issues.has(key));
-      for (const [key, record] of hiddenWaiting) {
+      // Only adopt legacy questions after GitLab has confirmed their membership.
+      for (const [key, record] of Object.entries(session.records)) {
+        if (record.job.phase !== "waitingForInput" || foreignPending(session, key)) { continue; }
+        const pending = record.sdlc?.pending;
+        const visible = snapshot.issues.get(key);
+        if (pending?.groupId === undefined && !visible && session.active?.key !== key) { continue; }
+        if (visible?.ready) {
+          if (pending && pending.groupId === undefined && this.management.owned && this.ownerReady && !session.active) {
+            await this.saveSdlc(session, key, { ...record.sdlc!, pending: { ...pending, groupId: session.connection.group.id } });
+          }
+          continue;
+        }
         const match = /^(\d+):(\d+)$/.exec(key);
         if (!match) { throw new Error("Invalid saved issue identity."); }
-        const inspected = await session.client.inspectAssignedIssue(session.connection.user.id,
+        const inspected = visible ? undefined : await session.client.inspectAssignedIssue(session.connection.user.id,
           { projectId: Number(match[1]), iid: Number(match[2]) }, signal);
         signal.throwIfAborted();
         if (this.session !== session || session.updateVersion !== updateVersion) { return; }
-        if (inspected) {
+        if (inspected?.issue.ready && inspected.issue.key === key && inspected.project.path.startsWith(snapshot.group.full_path + "/")) {
           snapshot.projects.set(inspected.project.id, inspected.project);
           snapshot.issues.set(key, inspected.issue);
         } else if (this.management.owned && this.ownerReady) {
@@ -632,19 +710,23 @@ export class Controller {
           }
         }
       }
+      signal.throwIfAborted();
+      if (this.session !== session || session.updateVersion !== updateVersion) { return; }
       session.snapshot = snapshot;
       session.lastSync = Date.now();
       session.syncVersion++;
       session.failures = 0;
       session.nextPoll = 0;
       this.notice = undefined;
-      const candidates = [...snapshot.issues.values()].map(({ key, ready, createdAt }) => ({ key, ready, createdAt, job: session.records[key]?.job }));
+      const candidates = [...snapshot.issues.values()].filter(({ key }) => !foreignPending(session, key)).map(({ key, ready, createdAt }) => ({ key, ready, createdAt, job: session.records[key]?.job }));
       const active = session.active;
       const shouldRun = Boolean(this.management.owned && this.ownerReady && session.connection.enabled && this.trusted());
       const decision = planTick(candidates, shouldRun, active?.key, Date.now());
       if (decision.stop) { active?.stop.abort(new Error("The issue no longer meets the dispatch conditions.")); }
       const next = decision.next ? snapshot.issues.get(decision.next) : undefined;
-      if (next && !session.active && !this.draining && !this.recovery && !this.failedWrite) { this.launch(session, next); }
+      if (next && !session.active && !this.reconciling && !this.draining && !this.recovery && !this.failedWrite && !this.sessions.unsafeStop) {
+        await this.launch(session, next);
+      }
     } catch (error) {
       if (signal.aborted || this.session !== session || session.updateVersion !== updateVersion) { return; }
       session.failures++;
@@ -654,8 +736,7 @@ export class Controller {
         session.snapshot = undefined;
         session.active?.stop.abort(new Error("GitLab no longer authorizes the session."));
         if (this.management.owned && this.ownerReady && session.connection.enabled) {
-          session.connection.enabled = false;
-          await this.store.saveConnection(session.connection);
+          await this.sessions.setEnabled(session, false);
         }
       }
       this.notice = message(error);
@@ -664,48 +745,24 @@ export class Controller {
   }
 
   private async releaseViewOnlySession(): Promise<void> {
+    this.previews.clear();
+    clearTimeout(this.retryTimer);
     this.session?.lifetime.abort(new Error("The Symphony session changed."));
     this.session = undefined;
   }
 
-  private async move(session: Session, key: string, event: JobEvent | JobEvent[], extra: { review?: Review; mr?: Publication; sdlc?: SdlcState; deliveryWarnings?: string[] } = {}): Promise<void> {
-    const old = session.records[key];
-    const events = Array.isArray(event) ? event : [event];
-    let job = old?.job;
-    for (const step of events) { job = transition(job, step); }
-    if (!job) { throw new Error("An issue transition is required."); }
-    const record = { ...old, ...extra, job };
-    session.records[key] = record;
-    try {
-      await this.store.saveRecords(session.connection, session.records);
-      if (this.failedWrite?.session === session) { this.failedWrite = undefined; }
-    }
-    catch (error) {
-      this.failedWrite = { session, key, record };
-      if (old) { session.records[key] = old; } else { delete session.records[key]; }
-      throw error;
-    } finally { this.changed(); }
+  private move(session: Session, key: string, event: JobEvent | JobEvent[], extra?: RecordPatch): Promise<void> {
+    return this.state.move(session, key, event, extra);
   }
 
-  private async saveSdlc(session: Session, key: string, sdlc: SdlcState): Promise<void> {
-    const old = session.records[key];
-    if (!old) { throw new Error("The SDLC issue state is unavailable."); }
-    const record: RunRecord = { ...old, sdlc };
-    session.records[key] = record;
-    try {
-      await this.store.saveRecords(session.connection, session.records);
-      if (this.failedWrite?.session === session) { this.failedWrite = undefined; }
-    } catch (error) {
-      this.failedWrite = { session, key, record };
-      session.records[key] = old;
-      throw error;
-    } finally { this.changed(); }
+  private saveSdlc(session: Session, key: string, sdlc: SdlcState): Promise<void> {
+    return this.state.saveSdlc(session, key, sdlc);
   }
 
   pendingInput(key: string): OperatorPrompt | undefined {
     const session = this.session;
     const pending = session?.records[key]?.sdlc?.pending;
-    if (!pending || session?.records[key]?.job.phase !== "waitingForInput") { return undefined; }
+    if (!session || !pending || foreignPending(session, key) || session.records[key]?.job.phase !== "waitingForInput") { return undefined; }
     const waiting = session.waiting;
     if (waiting?.key === key && waiting.id === pending.id) {
       return { id: waiting.id, kind: waiting.kind, stale: false, questions: waiting.questions, details: waiting.details };
@@ -721,7 +778,7 @@ export class Controller {
       this.requireTrust();
       const session = this.requireSession();
       const pending = session.records[key]?.sdlc?.pending;
-      if (!pending || pending.id !== id || session.records[key]?.job.phase !== "waitingForInput") {
+      if (foreignPending(session, key) || !pending || pending.id !== id || session.records[key]?.job.phase !== "waitingForInput") {
         throw new Error("The SDLC question has changed. Open the current question again.");
       }
       const waiting = session.waiting;
@@ -734,6 +791,9 @@ export class Controller {
           // Keep the pending request durable until Codex has completed a turn.
           // A crash between accepting and delivering an answer must re-prompt.
           await this.move(session, key, { type: "answerInput" }, { sdlc });
+          if (session.waiting !== waiting || session.active?.stop.signal.aborted || session.lifetime.signal.aborted) {
+            throw new Error("任務已停止，請在恢復後重新回答。");
+          }
           waiting.resolve(answers!);
         } catch (error) { waiting.answering = false; throw error; }
         return;
@@ -746,197 +806,25 @@ export class Controller {
       const saved = session.records[key]!.sdlc!;
       if (restart || saved.restartRequired || !saved.stage || saved.mcpServers?.length || pending.kind === "mcp" ||
         (saved.stage === "implementation" && !saved.approvedSpec?.specLength)) {
-        await this.move(session, key, [{ type: "answerInput" }, { type: "pause" }],
-          { sdlc: { ...saved, pending: undefined, legacyThreadId: saved.threadId } });
-        this.launch(session, issue, false);
+        // Retain the question and its group until the new guarded run starts.
+        await this.launch(session, issue, false, () => this.saveSdlc(session, key, { ...saved, legacyThreadId: saved.threadId }));
         return;
       }
-      this.launch(session, issue, true);
+      await this.launch(session, issue, true);
     }, true);
   }
 
-  private async askOperator(session: Session, key: string, kind: SdlcPending["kind"], questions: InputQuestion[],
-    details: string | undefined, artifacts: LocalArtifacts, checkout: Checkout, signal: AbortSignal): Promise<Record<string, string>> {
-    signal.throwIfAborted();
-    if (session.waiting) { throw new Error("Another SDLC decision is already waiting."); }
-    await artifacts.save(checkout.path, checkout.baseSha);
-    const sdlc = session.records[key]?.sdlc;
-    if (!sdlc) { throw new Error("The SDLC issue state is unavailable."); }
-    const id = randomUUID();
-    let resolve!: (answers: Record<string, string>) => void;
-    let reject!: (error: Error) => void;
-    const answer = new Promise<Record<string, string>>((yes, no) => { resolve = yes; reject = no; });
-    void answer.catch(() => {});
-    const waiting = { key, id, kind, questions, details, resolve, reject, answering: false };
-    session.waiting = waiting;
-    const abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("The SDLC task stopped."));
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      if (session.records[key]?.job.phase === "waitingForInput") {
-        await this.saveSdlc(session, key, { ...sdlc, pending: { id, kind } });
-      } else {
-        await this.move(session, key, { type: "awaitInput" }, { sdlc: { ...sdlc, pending: { id, kind } } });
-      }
-      if (signal.aborted) { abort(); }
-      return await answer;
-    } finally {
-      signal.removeEventListener("abort", abort);
-      if (session.waiting === waiting) { session.waiting = undefined; }
-    }
+  private launch(session: Session, issue: Issue, resume = false, prepare?: () => Promise<void>): Promise<void> {
+    return this.dispatch.launch(session, issue, (signal, id) => this.runIssue(session, issue, signal, resume, id), prepare);
   }
 
-  private launch(session: Session, issue: Issue, resume = false): void {
-    const stop = new AbortController();
-    const signal = AbortSignal.any([stop.signal, session.lifetime.signal]);
-    const done = this.runIssue(session, issue, signal, resume).catch((error) => {
-      this.notice = message(error);
-      this.log(this.notice);
-    }).finally(() => { session.active = undefined; this.changed(); });
-    session.active = { key: issue.key, stop, done };
+  private runIssue(session: Session, issue: Issue, signal: AbortSignal, resume = false, id?: string): Promise<void> {
+    return this.runner().runIssue(session, issue, signal, resume, id);
   }
 
-  private async runIssue(session: Session, issue: Issue, signal: AbortSignal, resume = false): Promise<void> {
-    const connection = session.connection;
-    const guard: RunGuard = { id: randomUUID(), account: accountKey(connection), issue: issue.key };
-    await this.store.saveRunGuard(guard);
-    try {
-      const previous = session.records[issue.key]?.sdlc;
-      if (resume && (!previous?.pending || !previous.threadId)) { throw new Error("The interrupted SDLC state is unavailable."); }
-      if (!resume) { await this.move(session, issue.key, { type: "start" }); }
-      this.log(`Starting ${issue.key}.`);
-      let artifacts: LocalArtifacts | undefined;
-      let checkout: Checkout | undefined;
-      let documentsPrepared = false;
-      let localTools: string[] = [];
-      let testResults: string[] = [];
-      let deliveryWarnings: string[] = [];
-      let resumedInteraction = false;
-      let missingReissue = false;
-      try {
-        const executable = await findCodex(this.settings().codex);
-        const verified = await session.client.verifyIssue(connection.group.id, connection.user.id, issue, signal);
-        checkout = await session.git.checkout(verified.issue, verified.project, session.client.repoUrl(verified.project), session.client.gitHeader(), signal);
-        const prompt = buildPrompt(verified.issue, await workflowBody(checkout.path));
-        if (this.sdlcPayload) {
-          artifacts = new LocalArtifacts(path.join(this.store.account(connection), "projects", String(issue.projectId), "sdlc"));
-          await artifacts.prepare(checkout.path, checkout.baseSha);
-          documentsPrepared = true;
-          const preferences = this.settings().sdlc ?? {};
-          const runtime = resume ? await verifyAppliedRuntime(previous!.runtime, checkout.path, signal)
-            : await prepareSdlcRuntime(this.sdlcPayload, checkout.path, executable, preferences, signal);
-          localTools = Object.keys(runtime.integrity).filter((name) => name.startsWith(".codex/") || name.startsWith(".agents/"));
-          if (resume && (previous?.mcpServers?.length || previous?.pending?.kind === "mcp")) {
-            throw new Error("This interrupted task used an older tool configuration. Its workspace was preserved; restart the task to continue with Codex settings.");
-          }
-          await this.saveSdlc(session, issue.key, resume
-            ? { ...previous!, runtime, threadId: previous!.threadId,
-              interruptedPending: previous!.interruptedPending ?? previous!.pending }
-            : { runtime, legacyThreadId: previous?.legacyThreadId });
-          const local = artifacts;
-          const currentCheckout = checkout;
-          const interactionStop = new AbortController();
-          const interactionSignal = AbortSignal.any([signal, interactionStop.signal]);
-          const pendingInteractions = new Set<Promise<Record<string, string>>>();
-          const ask = async (kind: SdlcPending["kind"], questions: InputQuestion[], details?: string) => {
-            const interrupted = session.records[issue.key]?.sdlc?.interruptedPending;
-            const reissued = !resume || !interrupted || interrupted.kind === kind;
-            if (reissued) { resumedInteraction = true; }
-            const waiting = this.askOperator(session, issue.key, kind, questions, details, local, currentCheckout, interactionSignal);
-            pendingInteractions.add(waiting);
-            try {
-              const answers = await waiting;
-              await verifyAppliedRuntime(runtime, currentCheckout.path, signal);
-              if (resume && reissued && interrupted) {
-                await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, interruptedPending: undefined });
-              }
-              return answers;
-            } finally { pendingInteractions.delete(waiting); }
-          };
-          const approve = (id: string, question: string): InputQuestion => ({ id, header: "需要確認", question, isSecret: false,
-            options: [{ label: "批准本次", description: "僅允許本次操作" }, { label: "拒絕", description: "不執行這次操作" }] });
-          let outcome;
-          try { outcome = await runSdlcSession(executable, checkout.path, prompt, signal, (line) => this.log(`${issue.key} ${line}`), {
-            runtime,
-            threadId: resume ? previous!.threadId : undefined,
-            stage: resume ? previous!.stage : undefined,
-            approvedSpec: resume ? previous!.approvedSpec : undefined,
-            runtimeApproved: (await this.store.approvedRuntime()) === runtime.digest,
-            resumeInput: resume ? `${prompt}\n\n先前執行已中斷。請恢復進度，重新提出尚未回答的問題；先前未完成的工具核准一律失效，必須重新確認。` : undefined,
-            onThread: async (threadId, stage) => {
-              const saved = session.records[issue.key]!.sdlc!;
-              const advancing = stage === "implementation" && saved.stage === "analysis";
-              await this.saveSdlc(session, issue.key, { ...saved, threadId, stage,
-                pending: advancing ? undefined : saved.pending,
-                interruptedPending: advancing ? undefined : saved.interruptedPending,
-                analysisThreadId: advancing ? saved.threadId : saved.analysisThreadId });
-            },
-            onQuestion: async (request) => ask("question", request.questions),
-            onNativeQuestion: async (questions, details) => ask("native", questions, details),
-            onSpecApproval: async (_approval, details) => (await ask("spec", [approve("spec", "確認這份需求規格後開始實作？")], details)).spec === "批准本次",
-            onSpecApproved: async (approvedSpec) => { await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, approvedSpec }); },
-            onHookApproved: async () => { await this.store.saveApprovedRuntime(runtime.digest); },
-            onHookApproval: async () => (await ask("hooks", [approve("hooks", "允許 Codex 信任本次 SDLC 的四條工具檢查嗎？")],
-              "請確認本版 SDLC 執行環境及工具檢查。若需要，Symphony 只會登記已核對過的 hook 雜湊；若識別鍵已有其他信任設定則會停止。" )).hooks === "批准本次",
-          }); } finally {
-            interactionStop.abort(new Error("The Codex session ended before the decision was delivered."));
-            await Promise.allSettled([...pendingInteractions]);
-          }
-          if (resume && !resumedInteraction) {
-            missingReissue = true;
-            throw new Error("Codex did not reissue the interrupted question. Restart the task to continue safely.");
-          }
-          const approved = session.records[issue.key]?.sdlc?.approvedSpec;
-          if (!approved || approved.featureId !== outcome.featureId ||
-            (await specForApproval(checkout.path, approved.featureId, approved)).approval.digest !== approved.digest) {
-            throw new Error("The SDLC specification must be approved before review.");
-          }
-          await this.saveSdlc(session, issue.key, { ...session.records[issue.key]!.sdlc!, pending: undefined, interruptedPending: undefined });
-          testResults = outcome.testResults;
-          await local.save(checkout.path, checkout.baseSha);
-          deliveryWarnings = await deliveryCheck(checkout.path, runtime, outcome, signal) ?? [];
-        } else {
-          await runCodex(executable, checkout.path, prompt, signal, (line) => this.log(`${issue.key} ${line}`));
-        }
-        const review = await session.git.snapshot(checkout, issue, connection.user, signal, localTools, testResults);
-        signal.throwIfAborted();
-        await this.move(session, issue.key, { type: review ? "readyForReview" : "noChanges" }, { review, deliveryWarnings });
-      } catch (error) {
-        let detail = message(error);
-        if (documentsPrepared && artifacts && checkout) {
-          try { await artifacts.save(checkout.path, checkout.baseSha); }
-          catch (saveError) { detail = message(saveError); }
-        }
-        this.log(`${issue.key} ${signal.aborted ? "Run stopped." : detail}`);
-        if (error instanceof BuildUncertainError || error instanceof CodexShutdownUncertainError) { throw error; }
-        if (resume && !resumedInteraction && previous?.pending) {
-          const sdlc = session.records[issue.key]?.sdlc;
-          if (!sdlc) { throw new Error("The interrupted SDLC state is unavailable."); }
-          const pending = sdlc.interruptedPending ?? previous.pending;
-          if (session.records[issue.key]?.job.phase === "running") {
-            await this.move(session, issue.key, { type: "awaitInput" }, { sdlc: { ...sdlc, pending, interruptedPending: undefined, restartRequired: missingReissue } });
-          } else if (session.records[issue.key]?.job.phase === "waitingForInput") {
-            await this.saveSdlc(session, issue.key, { ...sdlc, pending, interruptedPending: undefined, restartRequired: missingReissue });
-          }
-          if (!signal.aborted) { this.notice = detail; this.changed(); }
-        } else if (session.records[issue.key]?.job.phase === "running" && session.records[issue.key]?.sdlc?.pending) {
-          await this.move(session, issue.key, { type: "awaitInput" });
-          if (!signal.aborted) { this.notice = detail; this.changed(); }
-        } else {
-          await this.move(session, issue.key, signal.aborted || session.records[issue.key]?.job.phase === "waitingForInput" ? { type: "pause" } : {
-            type: "runFailed", message: detail, now: Date.now(),
-            transient: error instanceof TransientError || (error instanceof GitLabError && error.transient),
-          });
-          if (resume && !signal.aborted && session.records[issue.key]?.job.phase === "waitingForInput") {
-            this.notice = detail;
-            this.changed();
-          }
-        }
-      }
-      await this.store.saveRunGuard(null);
-    } catch (error) {
-      this.recovery = guard;
-      throw error;
-    }
+  private runner(): IssueRunner {
+    return new IssueRunner(this.store, this.state, this.settings, this.log, this.sdlcPayload,
+      (notice) => { this.notice = notice; this.changed(); }, (guard) => { this.recovery = guard; });
   }
 
   async visibleIssue(key: string): Promise<{ session: Session; checkout: Checkout; project: Project; issue: Issue; review?: Review }> {
@@ -950,40 +838,151 @@ export class Controller {
     return { session, project: verified.project, issue: verified.issue, checkout, review: session.records[key]?.review };
   }
 
-  async publish(key: string, approvedSha: string): Promise<Publication> {
-    return this.ownedOperation(() => this.publishOwned(key, approvedSha));
+  async storagePreview(): Promise<StoragePreview> {
+    return this.ownedOperation(async () => {
+      const session = this.requireSession();
+      return storagePreview(this.store.account(session.connection), session.id);
+    });
   }
 
-  private async publishOwned(key: string, approvedSha: string): Promise<Publication> {
+  async cleanStorage(preview: StoragePreview, trash: (file: string) => PromiseLike<void>): Promise<void> {
+    return this.ownedOperation(async () => {
+      this.requireTrust();
+      const session = this.requireSession();
+      if (session.id !== preview.sessionId || session.connection.enabled || session.active || session.publishing ||
+        this.failedWrite || this.recovery || this.sessions.unsafeStop || this.operations.size || session.busyIssues.size) {
+        throw new Error("請在停止派送且沒有進行中操作時重新預覽。");
+      }
+      this.cleaning = true;
+      try { await cleanStorage(this.store.account(session.connection), preview, session.lifetime.signal, trash); }
+      finally { this.cleaning = false; }
+    });
+  }
+
+  async requestRework(key: string): Promise<void> {
+    return this.ownedOperation(async () => {
+      this.requireTrust();
+      const session = this.requireSession();
+      if (session.active?.key === key || session.busyIssues.has(key) || session.publishing || this.recovery ||
+          this.failedWrite || this.sessions.unsafeStop) {
+        throw new Error("Wait for the current issue operation to finish.");
+      }
+      session.busyIssues.add(key);
+      this.changed();
+      try {
+        const current = await this.visibleIssue(key);
+        if (this.session !== session || current.session !== session || !current.review || current.project.defaultBranch !== current.review.target) {
+          throw new Error("目前審查或預設分支已變更，請重新整理。");
+        }
+        await this.reviews.requestRework(session, current.checkout, current.issue, current.review);
+      } finally { session.busyIssues.delete(key); this.changed(); }
+      await this.refresh();
+    });
+  }
+
+  private schedulePublishRefresh(): void {
+    clearTimeout(this.retryTimer);
+    if (this.closed || !this.session?.managing) { return; }
+    const now = Date.now();
+    let next = Infinity;
+    for (const record of Object.values(this.session.records)) {
+      if (record.publicationRetryAt && record.publicationRetryAt > now) { next = Math.min(next, record.publicationRetryAt); }
+    }
+    if (Number.isFinite(next)) {
+      this.retryTimer = setTimeout(() => { this.schedulePublishRefresh(); this.changed(); }, Math.min(next - now, 2147483647));
+    }
+  }
+
+  private publicationSession(key: string): Session {
     this.requireOwner();
     this.requireTrust();
     const session = this.requireSession();
-    if (session.publishing || session.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
+    if (session.active?.key === key || session.publishing || session.busyIssues.has(key) || this.failedWrite ||
+        this.recovery || this.sessions.unsafeStop) { throw new Error("Wait for the current issue operation to finish."); }
+    return session;
+  }
+
+  private async preparePreview(session: Session, key: string, expected?: PublicationPreview) {
+    const record = session.records[key];
+    if (record) { checkPublishDelay(record); }
+    if (expected && this.previews.get(key) !== expected) { throw new Error("請重新開啟發布摘要。"); }
+    try {
+      if ((await session.client.user(session.lifetime.signal)).id !== session.connection.user.id) {
+        throw new Error("GitLab 帳號已變更，請重新連線。");
+      }
+      const current = await this.visibleIssue(key);
+      if (current.session !== session || current.issue.key !== key || !current.review) { throw new Error("請重新開啟目前審查。"); }
+      const preview = await this.reviews.preview(session, current.checkout, current.issue, current.project);
+      this.requireOwner();
+      this.requireTrust();
+      if (this.session !== session || session.records[key] !== record || this.failedWrite || this.recovery || this.sessions.unsafeStop ||
+          (expected && (this.previews.get(key) !== expected || preview.identity !== expected.identity || preview.summary !== expected.summary))) {
+        throw new Error("發布摘要已失效，請重新檢視。");
+      }
+      return { ...current, review: current.review, preview };
+    } catch (error) {
+      if (error instanceof GitLabError && error.status === 429 && record?.job.phase === "review" &&
+          !record.publicationPending && session.records[key] === record) {
+        await this.state.move(session, key, [], { publicationRetryAt: Date.now() + (error.retryAfter ?? 30_000) });
+        checkPublishDelay(session.records[key]!);
+      }
+      throw error;
+    }
+  }
+
+  async previewPublication(key: string): Promise<PublicationPreview> {
+    return this.ownedOperation(async () => {
+      const session = this.publicationSession(key);
+      const { preview } = await this.preparePreview(session, key);
+      this.publicationSession(key);
+      this.previews.set(key, preview);
+      return preview;
+    });
+  }
+
+  discardPreview(preview: PublicationPreview): void {
+    if (this.previews.get(preview.key) === preview) { this.previews.delete(preview.key); }
+  }
+
+  async validatePublicationPreview(preview: PublicationPreview): Promise<void> {
+    return this.ownedOperation(async () => {
+      try {
+        const session = this.publicationSession(preview.key);
+        await this.preparePreview(session, preview.key, preview);
+        this.publicationSession(preview.key);
+      } catch (error) {
+        this.discardPreview(preview);
+        throw error;
+      }
+    });
+  }
+
+  async reconcile(key: string): Promise<Publication> {
+    return this.ownedOperation(() => this.publishOwned(key, { reconcile: true }));
+  }
+
+  async publish(key: string, preview: PublicationPreview): Promise<Publication> {
+    return this.ownedOperation(() => this.publishOwned(key, { preview }));
+  }
+
+  private async publishOwned(key: string, action: { reconcile: true } | { preview: PublicationPreview }): Promise<Publication> {
+    const session = this.publicationSession(key);
     session.busyIssues.add(key);
     const publishing = (async () => {
-      const current = await this.visibleIssue(key);
-      const state = session.records[key]?.job.phase;
-      if (this.session !== session || current.session !== session || state !== "review" || !current.review || current.review.sha !== approvedSha) {
-        throw new Error("Open the current review and confirm its commit before publishing.");
+      if ("reconcile" in action) { return this.reviews.reconcile(session, key, session.records[key]?.review?.sha ?? ""); }
+      const { preview } = action;
+      if (!preview || preview.key !== key || this.previews.get(key) !== preview) { throw new Error("請重新開啟發布摘要。"); }
+      try {
+        const current = await this.preparePreview(session, key, preview);
+        if (this.previews.get(key) !== preview) { throw new Error("發布摘要已失效。"); }
+        return this.reviews.publish(session, current.checkout, current.issue, current.review, preview);
+      } finally {
+        this.discardPreview(preview);
       }
-      return this.publishReview(session, current.checkout, current.issue, current.review);
     })();
     session.publishing = publishing;
     this.changed();
     try { return await publishing; } finally { session.publishing = undefined; session.busyIssues.delete(key); this.changed(); }
-  }
-
-  private async publishReview(session: Session, checkout: Checkout, issue: Issue, review: Review): Promise<Publication> {
-    await this.move(session, issue.key, { type: "publish" });
-    try {
-      const result = await publishDraft(session.client, session.git, session.connection.group.id, session.connection.user.id,
-        issue, checkout, review, session.lifetime.signal);
-      await this.move(session, issue.key, { type: "published" }, { mr: result });
-      return result;
-    } catch (error) {
-      await this.move(session, issue.key, { type: "publishFailed", message: message(error) });
-      throw error;
-    }
   }
 
   async link(key: string, mr: boolean): Promise<string> {
@@ -1002,6 +1001,7 @@ export class Controller {
     this.closed = true;
     this.closing.abort(new Error("Symphony is closing."));
     clearTimeout(this.timer);
+    clearTimeout(this.retryTimer);
     this.session?.pollAbort?.abort(new Error("Symphony is closing."));
     await this.claimFence;
     await this.directRelease?.catch(() => {});
@@ -1011,6 +1011,6 @@ export class Controller {
     await this.session?.publishing?.catch(() => {});
     await this.releaseSession();
     await Promise.allSettled([...this.operations, this.pendingRelease]);
-    await this.management.close();
+    await this.management.close(this.ownerReady && !this.failedWrite ? () => this.sessions.release() : undefined);
   }
 }

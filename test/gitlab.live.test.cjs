@@ -8,7 +8,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { Git } = require("../dist/git");
 const { GitLab, TransientError } = require("../dist/gitlab");
-const { publishDraft } = require("../dist/publish");
+const { publishDraft, queryDraft } = require("../dist/publish");
 
 function fixtureApi(base, ca, token) {
   return (resource, method = "GET", value) => new Promise((resolve, reject) => {
@@ -47,7 +47,8 @@ async function waitForAccess(actor, resource) {
   }
 }
 
-test("GitLab CE 16.11.10 honors Group membership and publishes one approved draft under the developer PAT", { timeout: 120_000 }, async (t) => {
+// Includes user/project setup plus the additional eligibility checks at each remote write.
+test("GitLab CE 16.11.10 honors Group membership and publishes one approved draft under the developer PAT", { timeout: 240_000 }, async (t) => {
   const base = new URL(process.env.SYMPHONY_GITLAB_TEST_URL || "https://localhost:18443/");
   assert.equal(base.protocol, "https:");
   assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(base.hostname), "Use a disposable loopback GitLab fixture");
@@ -153,4 +154,19 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   assert.equal(created.draft, true);
   assert.equal(created.state, "opened");
   assert.equal(duplicates.length, 0);
+
+  async function assertReadOnly() {
+    const snapshot = await developer.client.snapshot(group.id, devUser.id, signal);
+    assert.equal(snapshot.projects.has(child.id), false);
+    assert.ok(snapshot.reconciliationProjects.has(child.id));
+    assert.equal(snapshot.reconciliationProjects.has(shared.id), false);
+    await assert.rejects(developer.client.verifyProject(group.id, child.id, signal));
+    assert.deepEqual(await queryDraft(developer.client, group.id, devUser.id, child.id, devIssue.iid, approved.review, signal), draft);
+    assert.equal(posts, 1);
+  }
+  await admin(`projects/${child.id}`, "PUT", { issues_access_level: "disabled" });
+  await assertReadOnly();
+  await admin(`projects/${child.id}`, "PUT", { issues_access_level: "enabled" });
+  await admin(`projects/${child.id}/archive`, "POST");
+  await assertReadOnly();
 });

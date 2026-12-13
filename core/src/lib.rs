@@ -8,9 +8,9 @@ const MAX_BROWSER_INTEGER: u64 = 9_007_199_254_740_991;
 struct GitLabProject {
     id: u64,
     path_with_namespace: String,
-    namespace: Namespace,
+    namespace: Option<Namespace>,
     default_branch: Option<String>,
-    http_url_to_repo: String,
+    http_url_to_repo: Option<String>,
     #[serde(default)]
     archived: bool,
     issues_enabled: Option<bool>,
@@ -84,29 +84,59 @@ fn write<T: Serialize>(data: T) -> Result<String, String> {
     serde_json::to_string(&data).map_err(|_| "Cannot serialize orchestration data".into())
 }
 
-fn projects(group: &str, json: &str) -> Result<String, String> {
+#[derive(Serialize)]
+struct ReadableProject {
+    id: u64,
+    path: String,
+}
+
+fn group_projects(group: &str, json: &str) -> Result<Vec<GitLabProject>, String> {
     let prefix = format!("{group}/");
     let projects: Vec<GitLabProject> = read(json)?;
-    let projects: Vec<Project> = projects
+    Ok(projects
         .into_iter()
         .filter(|p| {
-            let parent = p
-                .namespace
-                .full_path
-                .as_deref()
-                .or_else(|| p.path_with_namespace.rsplit_once('/').map(|(path, _)| path));
-            !group.is_empty()
-                && parent.is_some_and(|path| path == group || path.starts_with(&prefix))
-                && !p.archived
+            let Some((parent, name)) = p.path_with_namespace.rsplit_once('/') else {
+                return false;
+            };
+            valid_id(p.id)
+                && !group.is_empty()
+                && !name.is_empty()
+                && (parent == group || parent.starts_with(&prefix))
+                && p.namespace
+                    .as_ref()
+                    .and_then(|n| n.full_path.as_deref())
+                    .is_none_or(|path| path == parent)
+        })
+        .collect())
+}
+
+#[wasm_bindgen]
+pub fn reconciliation_projects(group: &str, json: &str) -> Result<String, String> {
+    let readable: Vec<_> = group_projects(group, json)?
+        .into_iter()
+        .map(|p| ReadableProject {
+            id: p.id,
+            path: p.path_with_namespace,
+        })
+        .collect();
+    write(readable)
+}
+
+fn projects(group: &str, json: &str) -> Result<String, String> {
+    let projects: Vec<Project> = group_projects(group, json)?
+        .into_iter()
+        .filter(|p| {
+            !p.archived
                 && p.issues_enabled != Some(false)
                 && p.issues_access_level.as_deref() != Some("disabled")
         })
         .filter_map(|p| {
-            valid_id(p.id).then_some(Project {
+            Some(Project {
                 id: p.id,
                 path: p.path_with_namespace,
                 default_branch: p.default_branch,
-                remote_url: p.http_url_to_repo,
+                remote_url: p.http_url_to_repo.filter(|url| !url.is_empty())?,
             })
         })
         .collect();
@@ -192,6 +222,7 @@ enum Event {
     Pause,
     Retry,
     Rebuild,
+    RequestRework,
     Recover,
     RunFailed {
         message: String,
@@ -227,7 +258,9 @@ fn step(mut job: Job, event: Event) -> Result<Job, String> {
         Event::Retry if matches!(job.phase, Phase::Blocked | Phase::RetryWaiting) => {
             return Ok(Job::default())
         }
-        Event::Rebuild if job.phase == Phase::Review => return Ok(Job::default()),
+        Event::Rebuild | Event::RequestRework if job.phase == Phase::Review => {
+            return Ok(Job::default())
+        }
         Event::RunFailed {
             message,
             transient,
@@ -295,9 +328,15 @@ fn decide(tick: Tick) -> Decision {
         };
     }
     if tick.candidates.iter().any(|c| {
-        c.ready && c.job.as_ref().is_some_and(|job| job.phase == Phase::WaitingForInput)
+        c.ready
+            && c.job
+                .as_ref()
+                .is_some_and(|job| job.phase == Phase::WaitingForInput)
     }) {
-        return Decision { stop: false, next: None };
+        return Decision {
+            stop: false,
+            next: None,
+        };
     }
     let next = tick
         .enabled
@@ -365,6 +404,23 @@ pub fn build_prompt(issue: &str, workflow: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn reconciliation_does_not_expand_dispatch_eligibility() {
+        let items = json!([
+            {"id":1,"path_with_namespace":"team/repo","archived":true},
+            {"id":2,"path_with_namespace":"team/sub/repo","issues_enabled":false,"http_url_to_repo":null},
+            {"id":3,"path_with_namespace":"teams/repo"},
+            {"id":4,"path_with_namespace":"team/repo","namespace":{"full_path":"other"}},
+            {"id":5,"path_with_namespace":"team/ok","http_url_to_repo":"https://test/team/ok.git"}
+        ]).to_string();
+        let readable: Value = read(&reconciliation_projects("team", &items).unwrap()).unwrap();
+        let eligible: Value = read(&projects("team", &items).unwrap()).unwrap();
+        assert_eq!(readable.as_array().unwrap().len(), 3);
+        assert_eq!(readable[1], json!({"id":2,"path":"team/sub/repo"}));
+        assert_eq!(eligible.as_array().unwrap().len(), 1);
+        assert_eq!(eligible[0]["id"], 5);
+    }
 
     #[test]
     fn group_namespace_excludes_shared_and_sibling_prefix_projects() {
@@ -439,9 +495,13 @@ mod tests {
             {"key": "2:1", "createdAt": "2025-01-01", "ready": false, "job": waiting},
             {"key": "2:2", "createdAt": "2025-01-02", "ready": true, "job": null}
         ]});
-        let next: Value = serde_json::from_str(&plan_tick(&cancelled.to_string()).unwrap()).unwrap();
+        let next: Value =
+            serde_json::from_str(&plan_tick(&cancelled.to_string()).unwrap()).unwrap();
         assert_eq!(next, json!({"stop": false, "next": "2:2"}));
-        assert_eq!(step(waiting, Event::AnswerInput).unwrap().phase, Phase::Running);
+        assert_eq!(
+            step(waiting, Event::AnswerInput).unwrap().phase,
+            Phase::Running
+        );
     }
 
     #[test]
@@ -484,6 +544,11 @@ mod tests {
             Event::ReadyForReview,
         )
         .unwrap();
+        assert!(step(Job::default(), Event::RequestRework).is_err());
+        assert_eq!(
+            step(review.clone(), Event::RequestRework).unwrap().phase,
+            Phase::Queued
+        );
         let queued = step(review.clone(), Event::Rebuild).unwrap();
         assert_eq!(queued.phase, Phase::Queued);
         assert_eq!(queued.attempts, 0);

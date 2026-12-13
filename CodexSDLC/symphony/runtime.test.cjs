@@ -8,6 +8,13 @@ const { spawn, spawnSync } = require('node:child_process');
 const net = require('node:net');
 const { prepareRuntime, auditRuntime } = require('./runtime.cjs');
 
+// A slow Windows runner can spend most of a fixture's budget starting a fresh shell.
+// Scope this override to test children only. Never shorten or disable the normal timeout.
+const timeoutFloor = Number(process.env.SYMPHONY_TEST_POWERSHELL_TIMEOUT_MS ?? 0);
+assert.ok(Number.isSafeInteger(timeoutFloor) && timeoutFloor >= 0 && timeoutFloor <= 120000,
+  'SYMPHONY_TEST_POWERSHELL_TIMEOUT_MS must be an integer from 0 to 120000.');
+const shellTimeout = (normal) => Math.max(normal, timeoutFloor);
+
 const source = path.resolve(__dirname, '..');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -87,7 +94,7 @@ test('portable runtime is reproducible and retains the source release', async (t
 
 const psParserAvailable = process.platform === 'win32' && spawnSync('powershell.exe', [
   '-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.Major'
-], { timeout: 10000, stdio: 'ignore' }).status === 0;
+], { timeout: shellTimeout(10000), stdio: 'ignore' }).status === 0;
 
 test('generated production PowerShell scripts parse when read as UTF-8', { skip: !psParserAvailable }, async (t) => {
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'symphony-sdlc-runtime-test-'));
@@ -107,13 +114,14 @@ Get-ChildItem -LiteralPath (Join-Path $env:SYMPHONY_SDLC_TEST_ROOT '.codex/scrip
 if ($bad.Count) { [Console]::Error.WriteLine(($bad -join [Environment]::NewLine)); exit 1 }
 `;
   const ps = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(expression, 'utf16le').toString('base64')], {
-    env: { ...process.env, SYMPHONY_SDLC_TEST_ROOT: output }, encoding: 'utf8', timeout: 30000,
+    env: { ...process.env, SYMPHONY_SDLC_TEST_ROOT: output }, encoding: 'utf8', timeout: shellTimeout(30000),
   });
+  if (ps.error) throw ps.error;
   assert.equal(ps.status, 0, ps.stderr || String(ps.error));
 });
 
 const pwshProbe = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.Major'], {
-  timeout: 10000, encoding: 'utf8', windowsHide: true,
+  timeout: shellTimeout(10000), encoding: 'utf8', windowsHide: true,
 });
 const pwshAvailable = pwshProbe.status === 0 && Number(pwshProbe.stdout.trim()) >= 7;
 
@@ -190,12 +198,12 @@ test('sandbox build wrapper reads a bounded request and propagates the check res
   await fs.writeFile(request, '{"fixture":true}');
   const host = pwshAvailable ? 'pwsh' : 'powershell.exe';
   const invoke = (file) => spawnSync(host, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-    path.join(scripts, 'build-sandbox.ps1'), '-Request', file], { cwd: sandbox, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    path.join(scripts, 'build-sandbox.ps1'), '-Request', file], { cwd: sandbox, encoding: 'utf8', timeout: shellTimeout(15000), windowsHide: true });
   const ok = invoke(request);
   assert.equal(ok.status, 0, ok.stderr || String(ok.error));
   assert.equal(ok.stdout, 'received');
   const positional = spawnSync(host, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-    path.join(scripts, 'build-sandbox.ps1'), request], { cwd: sandbox, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    path.join(scripts, 'build-sandbox.ps1'), request], { cwd: sandbox, encoding: 'utf8', timeout: shellTimeout(15000), windowsHide: true });
   assert.equal(positional.status, 0, positional.stderr || String(positional.error));
   assert.equal(positional.stdout, 'received');
   assert.equal(invoke('request.json').status, 2, 'the request path must be absolute');
@@ -209,9 +217,11 @@ async function runPostToolGateCases(t, host) {
   const output = path.join(sandbox, 'runtime with spaces');
   const issue = path.join(sandbox, 'issue with spaces');
   for (const dir of ['bdd-docs', 'guidelines', 'src']) await fs.mkdir(path.join(issue, dir), { recursive: true });
-  await fs.writeFile(path.join(issue, 'bdd-docs', 'notes.md'), 'Contact test.user@example.com');
-  await fs.writeFile(path.join(issue, 'src', 'query.sql'), 'SELECT * FROM t WITH (NOLOCK)');
-  await fs.writeFile(path.join(issue, 'src', 'App.cs'), 'class App {}');
+  // PostToolUse receives an event immediately after a file change. Generating the
+  // runtime and starting multiple shells can outlast the hook's 120-second window.
+  const writeNotes = () => fs.writeFile(path.join(issue, 'bdd-docs', 'notes.md'), 'Contact test.user@example.com');
+  const writeQuery = () => fs.writeFile(path.join(issue, 'src', 'query.sql'), 'SELECT * FROM t WITH (NOLOCK)');
+  const writeSource = () => fs.writeFile(path.join(issue, 'src', 'App.cs'), 'class App {}');
   await fs.writeFile(path.join(issue, 'guidelines', 'rules.json'), JSON.stringify({ rules: [
     { id: 'no-nolock', pattern: 'NOLOCK', severity: 'block', message: 'no nolock' },
   ] }));
@@ -230,32 +240,43 @@ async function runPostToolGateCases(t, host) {
   const invoke = (script, tool, command, args = [], extra = {}) => {
     const input = tool === 'write_stdin' ? { session_id: 7, chars: command } : { cmd: command, ...extra };
     if (windowsPowerShell && script === 'dlp-gate.ps1') args = [...args, '-ScanScript', path.join(output, '.codex', 'scripts', 'dlp-residual-scan.ps1')];
-    return spawnSync(host, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    const result = spawnSync(host, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
       path.join(output, '.codex', 'scripts', script), ...args], {
       cwd: issue, input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: tool, tool_input: input }),
-      encoding: 'utf8', timeout: 15000, windowsHide: true,
+      encoding: 'utf8', timeout: shellTimeout(15000), windowsHide: true,
     });
+    if (result.error) throw result.error;
+    return result;
   };
   for (const tool of ['exec_command', 'write_stdin']) {
+    await writeNotes();
     const writeDlp = invoke('dlp-gate.ps1', tool, "Set-Content -LiteralPath 'bdd-docs/notes.md' -Value 'x'", ['-Json']);
     assert.equal(writeDlp.status, 2, `${tool}: ${writeDlp.stderr}`);
+    await writeQuery();
     const writeRules = invoke('guideline-gate.ps1', tool, "Set-Content -LiteralPath 'src/query.sql' -Value 'x'", ['-Json']);
     assert.equal(writeRules.status, 2, `${tool}: ${writeRules.stderr}`);
+    await writeSource();
     const writeCode = invoke('build-check.ps1', tool, "Set-Content -LiteralPath 'src/App.cs' -Value 'x'", ['-WhatIfPaths']);
     assert.equal(writeCode.status, 0, `${tool}: ${writeCode.stderr}`);
     assert.match(writeCode.stdout, /triggering=1/, tool);
   }
+  // Reads of recently edited files must still be recognized as reads.
+  await writeNotes();
   const readDlp = invoke('dlp-gate.ps1', 'exec_command', "Get-Content -LiteralPath 'bdd-docs/notes.md'", ['-Json']);
   assert.equal(readDlp.status, 0, readDlp.stderr);
+  await writeQuery();
   const readRules = invoke('guideline-gate.ps1', 'exec_command', "Get-Content -LiteralPath 'src/query.sql'", ['-Json']);
   assert.equal(readRules.status, 0, readRules.stderr);
+  await writeSource();
   const readCode = invoke('build-check.ps1', 'exec_command', "Get-Content -LiteralPath 'src/App.cs'", ['-WhatIfPaths']);
   assert.equal(readCode.status, 0, readCode.stderr);
   assert.match(readCode.stdout, /triggering=0/);
+  await writeQuery();
   const pipeline = invoke('guideline-gate.ps1', 'exec_command', "Get-Content 'src/query.sql' | Set-Content 'src/query.sql'", ['-Json']);
-  assert.equal(pipeline.status, 2, pipeline.stderr);
+  assert.equal(pipeline.status, 2, pipeline.stderr || pipeline.stdout);
+  await writeQuery();
   const nested = invoke('guideline-gate.ps1', 'exec_command', 'Set-Content -Path query.sql -Value x', ['-Json'], { workdir: path.join(issue, 'src') });
-  assert.equal(nested.status, 2, nested.stderr);
+  assert.equal(nested.status, 2, nested.stderr || nested.stdout);
   for (const [script, args] of [['dlp-gate.ps1', ['-Json']], ['guideline-gate.ps1', ['-Json']], ['build-check.ps1', ['-WhatIfPaths']]]) {
     const poll = invoke(script, 'write_stdin', '', args);
     assert.equal(poll.status, 0, poll.stderr);
@@ -289,7 +310,7 @@ test('apply tunes runtime agents and does not touch Issue files', { skip: !pwshA
   const script = path.join(output, '.codex', 'scripts', 'sdlc.ps1');
   const result = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
     'apply', '-Json', '-CodexPath', path.join(sandbox, 'codex-does-not-exist')], {
-    env, cwd: issue, encoding: 'utf8', timeout: 45000, windowsHide: true,
+    env, cwd: issue, encoding: 'utf8', timeout: shellTimeout(45000), windowsHide: true,
   });
   assert.equal(result.status, 0, result.stderr || String(result.error));
   assert.equal(JSON.parse(result.stdout).exit, 0);
@@ -300,13 +321,13 @@ test('apply tunes runtime agents and does not touch Issue files', { skip: !pwshA
   assert.equal(await fs.readFile(userAgent, 'utf8'), 'user-owned agent');
   assert.equal(await fs.readFile(userClaude, 'utf8'), '{"user-owned": true}');
   const trust = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, 'trust-hooks', '-Json'], {
-    env, cwd: issue, encoding: 'utf8', timeout: 10000, windowsHide: true,
+    env, cwd: issue, encoding: 'utf8', timeout: shellTimeout(10000), windowsHide: true,
   });
   assert.equal(trust.status, 2);
   assert.equal(JSON.parse(trust.stdout).data.error, 'symphony-managed');
   await fs.rm(path.join(output, '.codex', 'scripts', 'agent-lint.ps1'));
   const doctor = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, 'doctor', '-Json'], {
-    env, cwd: issue, encoding: 'utf8', timeout: 10000, windowsHide: true,
+    env, cwd: issue, encoding: 'utf8', timeout: shellTimeout(10000), windowsHide: true,
   });
   assert.equal(doctor.status, 2);
   assert.equal(JSON.parse(doctor.stdout).data.error, 'runtime-incomplete');
@@ -339,7 +360,7 @@ test('apply path uses runtime agent files in a Windows PowerShell compatibility 
   const script = path.join(output, '.codex', 'scripts', 'sdlc.ps1');
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
     'apply', '-Json', '-CodexPath', path.join(sandbox, 'codex-does-not-exist')], {
-    env, cwd: issue, encoding: 'utf8', timeout: 15000, windowsHide: true,
+    env, cwd: issue, encoding: 'utf8', timeout: shellTimeout(15000), windowsHide: true,
   });
   assert.equal(result.status, 0, result.stderr || String(result.error));
   assert.equal(JSON.parse(result.stdout).exit, 0);

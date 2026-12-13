@@ -49,7 +49,9 @@ test("real Codex resumes a stopped thread and exposes the operator tool again", 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
   const executable = await findCodex("");
-  const env = { ...childEnvironment(), SYMPHONY_FAKE_MODEL_TOKEN: "fixture" };
+  // Both processes need the same persistent thread, isolated from the operator's profile.
+  const home = await makeTemp("symphony-resume-home-");
+  const env = { ...childEnvironment(), CODEX_HOME: home, SYMPHONY_FAKE_MODEL_TOKEN: "fixture" };
   const args = ["-c", "features.hooks=false", "-c", "features.apps=false", "-c", "features.plugins=false", "-c", 'approval_policy="never"',
     "-c", 'history.persistence="none"', "app-server", "--listen", "stdio://"];
   const signal = AbortSignal.timeout(60_000);
@@ -68,10 +70,10 @@ test("real Codex resumes a stopped thread and exposes the operator tool again", 
     let deleted = false;
     try {
       if (threadId) {
-        const cleanupSignal = AbortSignal.timeout(45_000);
+        const cleanupSignal = AbortSignal.timeout(120_000);
         const cleanup = await startRpc(undefined, cleanupSignal);
         let deletionError;
-        try { await cleanup.call("thread/delete", cleanupSignal, { threadId }, 30_000); deleted = true; }
+        try { await cleanup.call("thread/delete", cleanupSignal, { threadId }, 90_000); deleted = true; }
         catch (error) { deletionError = error; }
         try { await cleanup.close(); } catch (error) { if (!deletionError) { throw error; } }
         if (deletionError) { throw deletionError; }
@@ -79,7 +81,7 @@ test("real Codex resumes a stopped thread and exposes the operator tool again", 
     } catch (error) { cleanupError = error; }
     finally {
       await new Promise((resolve) => server.close(resolve));
-      await removeTemp(cwd, "symphony-resume-live-");
+      await Promise.all([removeTemp(cwd, "symphony-resume-live-"), removeTemp(home, "symphony-resume-home-")]);
     }
     if (cleanupError) { throw new Error(`Could not complete temporary Codex thread cleanup ${threadId} (deleted=${deleted}): ${cleanupError.message}`); }
   });

@@ -262,7 +262,8 @@ test("the review commit includes new and removed files and stays fixed after wor
   await git.init();
   const repo = path.join(root, "manual-repo");
   await mkdir(repo);
-  const localGit = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
+  const gitExecutable = await git.findGit();
+  const localGit = (...args) => execFileSync(gitExecutable, ["-c", "core.fsmonitor=false", ...args],
     { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
   localGit("init", "-b", "main");
   await writeFile(path.join(repo, "before.txt"), "original\n");
@@ -274,11 +275,58 @@ test("the review commit includes new and removed files and stays fixed after wor
   await rm(path.join(repo, "before.txt"));
   await writeFile(path.join(repo, "new.txt"), "approved\n");
   const signal = new AbortController().signal;
-  const snapshot = await git.snapshot(checked, issue, user, signal);
+  const tree = await git.reviewTree(checked, signal);
+  const snapshot = await git.snapshot(checked, issue, user, signal, [], [], tree);
   assert.ok(snapshot);
+  await git.archive(checked, snapshot, signal);
+  assert.equal(localGit("rev-parse", "refs/symphony/reviews/" + snapshot.sha), snapshot.sha);
   await writeFile(path.join(repo, "new.txt"), "later edit\n");
+  assert.equal(await git.commitTree(checked, snapshot, signal), tree);
+  const finalPatch = await git.reviewPatch(checked, snapshot, signal);
+  assert.match(finalPatch, /\+approved/);
+  assert.doesNotMatch(finalPatch, /later edit/);
+  await assert.rejects(git.snapshot(checked, issue, user, signal, [], [], tree), /交付檢查期間/);
+  assert.equal(localGit("rev-parse", "refs/symphony/review"), snapshot.sha);
   assert.deepEqual(await git.changes(checked, snapshot, signal), [{ status: "D", path: "before.txt" }, { status: "A", path: "new.txt" }]);
   assert.match(await git.content(checked, snapshot.sha, "new.txt", signal), /^approved\r?\n$/);
+  await t.test("T39 T40 archive by immutable SHA without replacing a moved review or conflicting history", async () => {
+    const history = "refs/symphony/reviews/" + snapshot.sha;
+    localGit("update-ref", "refs/symphony/review", checked.baseSha);
+    localGit("update-ref", "-d", history);
+    await assert.rejects(git.commitTree(checked, snapshot, signal));
+    await git.archive(checked, snapshot, signal, tree);
+    await git.archive(checked, snapshot, signal, tree);
+    assert.equal(localGit("rev-parse", history), snapshot.sha);
+    assert.equal(localGit("rev-parse", "refs/symphony/review"), checked.baseSha);
+    await assert.rejects(git.archive(checked, snapshot, signal, "0".repeat(40)));
+    await assert.rejects(git.archive(checked, { ...snapshot, sha: "f".repeat(40) }, signal));
+    await assert.rejects(git.archive(checked, { ...snapshot, baseSha: snapshot.sha }, signal));
+    localGit("update-ref", history, checked.baseSha);
+    await assert.rejects(git.archive(checked, snapshot, signal));
+    assert.equal(localGit("rev-parse", history), checked.baseSha);
+  });
+  await t.test("T51 Git stores the candidate identity before moving the live review ref", async () => {
+    let saved;
+    await assert.rejects(git.snapshot(checked, issue, user, signal, [], [], undefined, async candidate => {
+      saved = candidate;
+      throw Error("storage failure");
+    }), /storage failure/);
+    assert.equal(localGit("rev-parse", "refs/symphony/review"), checked.baseSha);
+    assert.equal(localGit("rev-parse", saved.sha), saved.sha);
+  });
+  await t.test("T40 a child ref is not an archive and symbolic review refs cannot overwrite history", async () => {
+    const history = "refs/symphony/reviews/" + snapshot.sha;
+    localGit("update-ref", "-d", history);
+    localGit("update-ref", history + "/child", snapshot.sha);
+    await assert.rejects(git.archive(checked, snapshot, signal, tree));
+    localGit("update-ref", "-d", history + "/child");
+    await git.archive(checked, snapshot, signal, tree);
+    localGit("symbolic-ref", "refs/symphony/review", history);
+    const next = await git.snapshot(checked, issue, user, signal);
+    assert.notEqual(next.sha, snapshot.sha);
+    assert.equal(localGit("rev-parse", "refs/symphony/review"), next.sha);
+    assert.equal(localGit("rev-parse", history), snapshot.sha);
+  });
 });
 
 test("review snapshots preserve tracked SDLC documents and exclude local SDLC files without changing the real index", async (t) => {
@@ -317,6 +365,24 @@ test("review snapshots preserve tracked SDLC documents and exclude local SDLC fi
   ]);
   assert.equal(await git.content(checked, snapshot.sha, "bdd-docs/existing/spec.md", new AbortController().signal), "original\n");
   assert.equal(localGit("diff", "--cached", "--name-only"), before);
+  await t.test("T24 unchanged prior reports stay local, changed and staged files remain visible", async () => {
+    const { reportSet } = require("../dist/delivery");
+    const signal = new AbortController().signal;
+    for (const name of ["a.xml", "b.xml"]) await writeFile(path.join(repo,name), "<testsuite />");
+    const previous = await reportSet(checked, git, ["a.xml"], undefined, signal);
+    const next = await reportSet(checked, git, ["b.xml"], previous, signal);
+    const files = async reports => {
+      const snapshot = await git.snapshot(checked, issue, user, signal, [], Object.keys(reports.files));
+      return (await git.changes(checked, snapshot, signal)).filter(f=>f.path.endsWith(".xml")).map(f=>f.path);
+    };
+    assert.deepEqual(await files(next), []);
+    localGit("add","a.xml");
+    assert.deepEqual(await files(await reportSet(checked, git, ["b.xml"], previous, signal)), ["a.xml"]);
+    localGit("restore","--staged","a.xml");
+    await writeFile(path.join(repo,"a.xml"),"<application />");
+    assert.deepEqual(await files(await reportSet(checked, git, ["b.xml"], previous, signal)), ["a.xml"]);
+    assert.deepEqual(await files(await reportSet({...checked, id:"new"}, git, ["b.xml"], previous, signal)), ["a.xml"]);
+  });
 });
 
 test("local SDLC documents follow a project across issue checkouts and refuse conflicting upstream edits", async (t) => {
@@ -648,6 +714,9 @@ test("build checks cross the broker only with the session token and sandbox poli
   });
   assert.equal((await send("0".repeat(64))).exit, 2);
   assert.equal(commands.length, 1, "an invalid token never executes a build");
+  assert.deepEqual(await send(broker.token), { exit: 0, stdout: "", stderr: "" });
+  assert.equal(commands.length, 1, "analysis hooks cannot trigger a writable build before approval");
+  broker.enableBuilds();
   assert.deepEqual(await send(broker.token), { exit: 0, stdout: "checked", stderr: "" });
   assert.equal(commands.length, 2);
   assert.equal(commands[1].sandboxPolicy.networkAccess, false);
@@ -703,6 +772,7 @@ test("SDLC session verifies hooks, waits for consent and returns only a structur
   const specAnswer = deferred();
   let trustWritten = false;
   let questionAnswered = false;
+  let lateWrite;
   let approvedSpec;
   let starts = 0;
   const createRpc = (_exe, _cwd, _log, callbacks) => ({
@@ -744,6 +814,7 @@ test("SDLC session verifies hooks, waits for consent and returns only a structur
         questionAnswered = true;
         await callbacks.onRequest("item/tool/call", { threadId: "thread-1", turnId: "turn-1", callId: "approval-1",
           tool: "symphony_approve_spec", arguments: { featureId: "fixture-task" } });
+        lateWrite?.(callbacks);
       }
       callbacks.onNotification("item/completed", { threadId: `thread-${current}`, item: { type: "agentMessage", phase: "final_answer",
         text: JSON.stringify({ status: current === 1 ? "prepared" : "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] }) } });
@@ -777,6 +848,27 @@ test("SDLC session verifies hooks, waits for consent and returns only a structur
   }, createRpc), /not approved/);
   assert.equal(starts, 1, "denial must never start the implementation thread");
   assert.equal(approvedSpec, undefined);
+  await t.test("T17 drain an overlapping document write before starting implementation", async t => {
+    starts = 0;
+    const spec = require("../dist/spec");
+    const write = spec.writeSdlcDocument;
+    let writing;
+    t.mock.method(spec, "writeSdlcDocument", async (...args) => {
+      if (args[2] === "changed") await new Promise(resolve => setTimeout(resolve, 100));
+      return write(...args);
+    });
+    lateWrite = callbacks => {
+      writing = callbacks.onRequest("item/tool/call", { threadId: "thread-1", turnId: "turn-1", callId: "late",
+        tool: "symphony_write_document", arguments: {path:"fixture-task/spec.md", content:"changed"} });
+    };
+    await assert.rejects(runSdlcSession("fixture", root, "task", new AbortController().signal, () => {}, {
+      runtime, runtimeApproved: true, onThread: async () => {}, onNativeQuestion: async () => ({}),
+      onQuestion: async () => ({ scope: "同意" }), onHookApproval: async () => true, onHookApproved: async () => {},
+      onSpecApproval: async () => true, onSpecApproved: async () => {},
+    }, createRpc), /specification/i);
+    await writing;
+    assert.equal(starts, 1);
+  });
 });
 
 function publicationFixture() {
@@ -790,8 +882,166 @@ function publicationFixture() {
     createDraft: async () => { state.posts++; state.drafts.push(draft); throw new GitLabError(502, "projects"); },
   };
   const git = { push: async (_, approved, __, name) => { assert.equal(name, branchName); state.pushes++; state.branch = approved.sha; } };
-  return { client, git, state };
+  return { client, git, state, draft };
 }
+
+test("T38 T52 distinguish direct POST throttling from throttling during confirmation", async () => {
+  const { PublicationUncertainError } = require("../dist/publish");
+  for (const phase of ["post", "confirm", "lookup"]) {
+    const { client, git, state, draft } = publicationFixture();
+    const limited = new GitLabError(429, "projects", 5000);
+    client.createDraft = async () => {
+      state.posts++;
+      if (phase === "post") throw limited;
+      return draft;
+    };
+    if (phase === "lookup") client.mergeRequests = async () => { throw limited; };
+    client.branch = async () => { if (state.posts) throw limited; return state.branch; };
+    await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal),
+      error => phase === "confirm" ? error instanceof PublicationUncertainError : error === limited);
+    assert.equal(state.posts, phase === "lookup" ? 0 : 1);
+  }
+});
+
+test("T41 T42 T53 disabled or archived projects support read-only reconciliation without clone metadata", async () => {
+  const requests = [];
+  const all = [wireProject(8, "group"), { ...wireProject(9, "group/sub"), archived:true, http_url_to_repo: null },
+    { ...wireProject(10, "group"), issues_enabled:false }, { ...wireProject(11, "group"), issues_access_level:"disabled" },
+    wireProject(12, "group-other")];
+  const client = new GitLab(origin, "fixture", undefined, async (url, method) => {
+    assert.equal(method, "GET");
+    requests.push(url.pathname);
+    if (url.pathname.endsWith("/groups/1")) return reply(group);
+    if (url.pathname.endsWith("/projects")) {
+      assert.equal(url.searchParams.has("archived"), false);
+      return reply(all);
+    }
+    if (url.pathname.endsWith("/8/issues")) return reply([]);
+    if (url.pathname.endsWith("/merge_requests")) return reply([{
+      ...publicationFixture().draft, source_project_id: 9, target_project_id: 9 }]);
+    if (url.pathname.includes("/branches/")) return reply({commit:{id:sha}});
+    if (url.pathname.endsWith("/user")) return reply(user);
+    const p = all.find(p => url.pathname.endsWith("/projects/" + p.id));
+    if (p) return reply(p);
+    throw Error(url.pathname);
+  });
+  const signal = new AbortController().signal;
+  const snapshot = await client.snapshot(1, 3, signal);
+  assert.deepEqual([...snapshot.projects.keys()], [8]);
+  assert.deepEqual([...snapshot.reconciliationProjects.keys()], [8, 9, 10, 11]);
+  assert.equal(requests.filter(x => x.endsWith("/issues")).length, 1);
+  const query = require("../dist/publish").queryDraft;
+  assert.equal((await query(client,1,3,9,1,review,signal)).iid, 7);
+  await assert.rejects(query(client,1,3,12,1,review,signal));
+  await assert.rejects(client.verifyProject(1,9,signal));
+});
+
+test("T18 a concurrent draft cannot skip rechecking eligibility after push", async () => {
+  const { client, git, state, draft } = publicationFixture();
+  const push = git.push;
+  git.push = async (...args) => { await push(...args); state.drafts.push(draft); };
+  client.verifyIssue = async () => {
+    if (state.pushes) throw Error("unassigned");
+    return {project, issue};
+  };
+  await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal), /unassigned/);
+  assert.equal(state.posts, 0);
+});
+
+test("T19 approval is checked again after preparing the private push repository", async t => {
+  const root = await temp(t);
+  const git = new Git(root);
+  const {client, state} = publicationFixture();
+  let valid = true;
+  t.mock.method(git, "run", async (_cwd, args) => {
+    if (args[0] === "fetch") valid = false;
+    if (args[0] === "push") { state.pushes++; state.branch = sha; }
+    return Buffer.from(args[0] === "rev-parse" ? sha : "");
+  });
+  await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal, {
+    checkApproval: async () => { if (!valid) throw new (require("../dist/publish").ApprovalInvalidatedError)(); },
+  }), /審核/);
+  assert.deepEqual([state.pushes,state.posts],[0,0]);
+});
+
+test("T19 a moved review ref during fetch invalidates PASS even if push never starts", async t => {
+  const git = new Git(await temp(t));
+  const { client, state } = publicationFixture();
+  const { ApprovalInvalidatedError } = require("../dist/publish");
+  let moved = false;
+  t.mock.method(git, "run", async (_cwd, args) => {
+    if (args[0] === "fetch") moved = true;
+    if (args[0] === "push") state.pushes++;
+    return Buffer.from(args[0] === "rev-parse" ? "0".repeat(40) : "");
+  });
+  await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal, {
+    checkApproval: async () => { if (moved) throw new ApprovalInvalidatedError(); },
+  }), ApprovalInvalidatedError);
+  assert.deepEqual([state.pushes, state.posts], [0, 0]);
+});
+
+test("T18 a draft appearing while saving the marker is accepted without another POST", async () => {
+  const { client, git, state, draft } = publicationFixture();
+  const existing = await publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal, {
+    beforePost: async () => { state.drafts.push(draft); },
+  });
+  assert.equal(existing.iid,draft.iid);
+  assert.equal(state.posts,0);
+});
+
+test("T27 final review refuses a writable sandbox, external tools, requests and incomplete verdicts", async () => {
+  const { runFinalReview } = require("../dist/final-review");
+  const data = { diff:"fixed patch", specification:"approved text", review, treeSha:"e".repeat(40), runId:"run" };
+  for (const mode of ["writable","server","request","tool","invalid","complete"]) {
+    let called = false;
+    const create = (_exe, _cwd, _log, callbacks) => ({
+      notify(){}, async interrupt(){}, async close(){},
+      async call(method, _signal, params) {
+        if (method === "initialize") return {};
+        if (method === "windowsSandbox/readiness") return { status:"ready" };
+        if (method === "config/read") return { config:{ mcp_servers:{local:{}}, plugins:{test:{}} } };
+        if (method === "thread/start") {
+          assert.equal(params.config.mcp_servers.local.enabled,false);
+          assert.equal(params.config.plugins.test.enabled,false);
+          for (const flag of ["multi_agent","apps","shell_tool","hooks"]) assert.equal(params.config.features[flag],false);
+          assert.equal(params.approvalPolicy,"never");
+          return {thread:{id:"audit"},approvalPolicy:"never",sandbox:{type:mode==="writable"?"workspaceWrite":"readOnly",networkAccess:false}};
+        }
+        if (method === "mcpServerStatus/list") return {data:[{name:"local",runtimeStatus:mode==="server"?"connected":"disabled",
+          tools:{},resources:[],resourceTemplates:[]}]};
+        if (method === "hooks/list") return {data:[]};
+        if (method === "turn/start") {
+          called = true;
+          assert.match(params.input[0].text,/fixed patch/);
+          assert.equal(params.sandboxPolicy.type,"readOnly");
+          return {turn:{id:"turn"}};
+        }
+        throw Error(method);
+      },
+      async waitForTurn() {
+        if (mode==="request") await callbacks.onRequest("item/commandExecution/requestApproval",{});
+        if (mode==="tool") callbacks.onNotification("item/started",{threadId:"audit",turnId:"turn",item:{type:"mcpToolCall"}});
+        callbacks.onNotification("item/completed",{threadId:"audit",turnId:"turn",item:{type:"agentMessage",phase:"final_answer",
+          text:mode==="invalid"?"{}":JSON.stringify({verdict:"PASS",findings:[]})}});
+        return {status:"completed",id:"turn"};
+      },
+    });
+    const running = runFinalReview("fixture", data, undefined, new AbortController().signal, () => {}, create);
+    if (mode === "complete") assert.equal((await running).verdict, "PASS");
+    else await assert.rejects(running);
+    if (["writable","server"].includes(mode)) assert.equal(called,false);
+  }
+});
+
+test("T26 recheck approval after writing the submission marker", async () => {
+  const { client, git, state } = publicationFixture();
+  let valid = true;
+  await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal, {
+    checkApproval: async () => { if (!valid) throw Error("changed"); },
+    beforePost: async () => { valid = false; },
+  }), /changed/);
+  assert.equal(state.posts, 0);
+});
 
 test("an ambiguous Draft MR response is recovered without pushing or posting twice", async () => {
   const { client, git, state } = publicationFixture();
@@ -958,9 +1208,12 @@ test("label changes and publication are mutually exclusive for the same issue", 
     await publishGate.promise;
     return { session: app.session, checkout, project, issue, review };
   });
-  t.mock.method(app, "publishReview", async () => ({ iid: 7, url: `${origin}mr/7`, state: "opened" }));
+  t.mock.method(app.reviews, "publish", async () => ({ iid: 7, url: `${origin}mr/7`, state: "opened" }));
   app.view().records[issue.key] = { job: { phase: "review", attempts: 1, retryAt: null, message: null }, review };
-  const publishing = app.publish(issue.key, sha);
+  const preview = Object.freeze({ key: issue.key, sha, projectPath: project.path, identity: "fixture", summary: "fixture" });
+  app.previews.set(issue.key, preview);
+  t.mock.method(app.reviews, "preview", async () => preview);
+  const publishing = app.publish(issue.key, preview);
   await publishStarted.promise;
   await assert.rejects(app.setReady(issue.key, false), /current issue operation/);
   publishGate.resolve();
@@ -1034,7 +1287,13 @@ test("dashboard state limits actions to current ownership, trust and issue ident
   const view = { connection: { url: origin, user, group, enabled: false, token: "fixture-token" }, owner: true,
     hasSession: true, connecting: false, refreshing: false, trusted: true, busyIssues: [],
     snapshot: { group, projects: new Map([[8, project]]), issues: new Map([[issue.key, { ...issue, title: "fixture-token title" }]]) },
-    records: { [issue.key]: { job: { phase: "review", attempts: 1, retryAt: null, message: null }, review } } };
+    records: { [issue.key]: { job: { phase: "review", attempts: 1, retryAt: null, message: null }, review,
+      sdlc: { approvedSpec: { digest: "b".repeat(64) } },
+      evidence: { runId: require("node:crypto").randomUUID(), reviewSha: sha, reviewDigest: "a".repeat(64),
+        specDigest: "b".repeat(64), reviewVerdict: "PASS", version:2, treeSha:"c".repeat(40), baseSha:review.baseSha,
+        target:review.target, originalVerdict:"PASS", finalReview:{verdict:"PASS",findings:[]} } } } };
+  const evidence = view.records[issue.key].evidence;
+  evidence.finalDigest = require("../dist/final-review").reviewDigest(evidence);
   const state = dashboardState(view, [{ at: "2026-01-01T00:00:00.000Z", text: "fixture-token" }],
     (text) => text.replaceAll("fixture-token", "[已隱藏權杖]"));
   assert.ok(!JSON.stringify(state).includes("fixture-token"));
@@ -1046,4 +1305,136 @@ test("dashboard state limits actions to current ownership, trust and issue ident
   assert.equal(dashboardActionAllowed(dashboardState({ ...view, publishing: true }, []), "publish", issue.key), false);
   assert.equal(dashboardActionAllowed(dashboardState({ ...view, owner: false }, []), "unmarkReady", issue.key), false);
   assert.equal(dashboardActionAllowed(dashboardState({ ...view, busyIssues: [issue.key] }, []), "unmarkReady", issue.key), false);
+});
+
+test("T05 failed atomic document write keeps the original and removes the temporary file", async (t) => {
+  const root = await temp(t);
+  const fs = require("node:fs/promises");
+  const { writeSdlcDocument } = require("../dist/spec");
+  await writeSdlcDocument(root, "task/spec.md", "original");
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (to.endsWith("spec.md")) { throw new Error("disk full"); }
+    return rename(from, to);
+  });
+  await assert.rejects(writeSdlcDocument(root, "task/spec.md", "replacement"), /disk full/);
+  const dir = path.join(root, "bdd-docs", "task");
+  assert.equal(await fs.readFile(path.join(dir, "spec.md"), "utf8"), "original");
+  assert.deepEqual(await fs.readdir(dir), ["spec.md"]);
+});
+
+test("T11 closed or merged drafts and missing branches cannot satisfy approval", async () => {
+  for (const status of ["closed", "merged", "opened"]) {
+    const { client, git, state } = publicationFixture();
+    await client.createDraft().catch(() => {});
+    state.drafts[0].state = status;
+    if (status !== "opened") { state.branch = sha; }
+    await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal));
+    assert.deepEqual([state.pushes, state.posts], [0, 1]);
+  }
+});
+
+test("T12 eligibility lost during push prevents creating a draft", async () => {
+  const { client, git, state } = publicationFixture();
+  client.verifyIssue = async () => { if (state.pushes) { throw new Error("unassigned"); } return { project, issue }; };
+  await assert.rejects(publishDraft(client, git, 1, 3, issue, checkout, review, new AbortController().signal), /unassigned/);
+  assert.equal(state.posts, 0);
+});
+
+test("storage preview protects active and archived checkouts, unchanged saves and edits after preview", async (t) => {
+  const { LocalArtifacts } = require("../dist/artifacts");
+  const { storagePreview, cleanStorage } = require("../dist/storage-maintenance");
+  const fs = require("node:fs/promises");
+  const account = await temp(t);
+  const docs = path.join(account, "projects", "8", "sdlc");
+  const local = new LocalArtifacts(docs);
+  const work = path.join(account, "workspaces", "8");
+  const checkout = path.join(work, "1", "repo");
+  const archive = path.join(work, "1-previous-old");
+  await mkdir(path.join(checkout, "bdd-docs"), { recursive: true });
+  await mkdir(archive);
+  const spec = path.join(checkout, "bdd-docs", "spec.md");
+  await writeFile(spec, "first");
+  await local.prepare(checkout, baseSha);
+  await local.save(checkout, baseSha);
+  assert.equal((await storagePreview(account, "session")).versions, 1);
+  await fs.copyFile(path.join(work, "1", "sdlc-documents.json"), path.join(archive, "sdlc-documents.json"));
+  for (const value of ["second", "third"]) { await writeFile(spec, value); await local.save(checkout, baseSha); }
+  const preview = await storagePreview(account, "session");
+  assert.equal(preview.versions, 3);
+  assert.equal(preview.candidates.length, 1);
+  const candidate = path.join(docs, "versions", preview.candidates[0].id);
+  const moved = [];
+  const trash = async (file) => { moved.push(file); };
+  await cleanStorage(account, preview, new AbortController().signal, trash);
+  assert.deepEqual(moved, [candidate, candidate + ".json"]);
+  await writeFile(path.join(candidate, "spec.md"), "edited");
+  await assert.rejects(cleanStorage(account, preview, new AbortController().signal, trash), /重新預覽/);
+  assert.equal((await storagePreview(account, "session")).candidates.length, 0);
+  assert.equal(await fs.readFile(spec, "utf8"), "third");
+});
+
+test("publication summary includes target, all changes and unique unopened count", () => {
+  const { publicationSummary } = require("../dist/review-service");
+  const summary = publicationSummary(project.path, issue, user.id, review,
+    [{ status: "M", path: "a.ts" }, { status: "D", path: "b.ts" }], new Set(["a.ts", "a.ts"]));
+  for (const value of [project.path, "#1", "symphony/3/1", "main", sha, "未開啟 1 個", 'M  "a.ts"', 'D  "b.ts"']) {
+    assert.ok(summary.includes(value), value);
+  }
+});
+
+test("snapshot caps concurrent projects and stops admitting work after a 429", async () => {
+  const { measure } = require("../scripts/benchmark-sync.cjs");
+  const normal = await measure(10);
+  assert.equal(normal.requests, 12);
+  assert.equal(normal.peak, 4);
+  const limited = await measure(50, true);
+  assert.equal(limited.throttled, 1);
+  assert.equal(limited.requests, 6);
+});
+
+test("a placeholder, ambiguous or duplicate review verdict is never a PASS", () => {
+  const { deliveryReceipt } = require("../dist/delivery");
+  const data = { passed: true, feature_id: "task", review: { path: "bdd-docs/task/review.md", verdict: "PASS" } };
+  for (const text of ["PASS | FAIL", "PASS?", "PASS\nVERDICT: FAIL", "PASS\nverdict: unknown", "PASS\nSymphony-Run: stale"]) {
+    const report = { digest: "fixture", text: "VERDICT: " + text + "\nSymphony-Run: current\n" };
+    assert.equal(deliveryReceipt(data, "task", "current", report.digest, report).reviewVerdict, "UNKNOWN");
+  }
+});
+
+test("concurrent or aborted document replacements cannot overwrite the saved specification", async (t) => {
+  const { writeSdlcDocument } = require("../dist/spec");
+  const fs = require("node:fs/promises");
+  const root = await temp(t);
+  await writeSdlcDocument(root, "task/spec.md", "original");
+  const entered = deferred(), finish = deferred();
+  const open = fs.open;
+  const stop = new AbortController();
+  t.mock.method(fs, "open", async (...args) => { entered.resolve(); await finish.promise; return open(...args); });
+  const first = writeSdlcDocument(root, "task/spec.md", "one", stop.signal);
+  await entered.promise;
+  try {
+    await assert.rejects(writeSdlcDocument(root, "task/spec.md", "two"), /正在寫入/);
+  } finally { stop.abort(); finish.resolve(); }
+  await assert.rejects(first, /aborted/);
+  assert.equal(await fs.readFile(path.join(root, "bdd-docs", "task", "spec.md"), "utf8"), "original");
+});
+
+test("a concurrent editor save during the document swap is restored and reported", async (t) => {
+  const { LocalArtifacts } = require("../dist/artifacts");
+  const fs = require("node:fs/promises");
+  const root = await temp(t);
+  const artifact = new LocalArtifacts(path.join(root, "docs"));
+  const repo = path.join(root, "issue", "repo");
+  const docs = path.join(repo, "bdd-docs");
+  await mkdir(docs, { recursive: true });
+  const file = path.join(docs, "spec.md");
+  await writeFile(file, "before");
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (path.basename(from) === "bdd-docs" && path.basename(to) === "previous") { await writeFile(file, "user edit"); }
+    return rename(from, to);
+  });
+  await assert.rejects(artifact.prepare(repo, baseSha), /changed during synchronization/);
+  assert.equal(await fs.readFile(file, "utf8"), "user edit");
 });

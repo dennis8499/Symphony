@@ -1,8 +1,8 @@
-import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { within } from "./git";
+import { documentWrite, journalDocument, type DocumentOwner } from "./document-recovery";
 
 export interface ApprovedSpec { featureId: string; digest: string; specLength: number; }
 
@@ -25,8 +25,14 @@ async function documentRoot(checkout: string): Promise<string> {
   return actual;
 }
 
+const writing = new Set<string>();
+
 /** The analysis turn may only write documents through this bounded interface. */
-export async function writeSdlcDocument(checkout: string, name: string, content: string): Promise<void> {
+export async function writeSdlcDocument(checkout: string, name: string, content: string, signal?: AbortSignal, owner?: DocumentOwner): Promise<void> {
+  return documentWrite(checkout, () => saveDocument(checkout, name, content, signal, owner));
+}
+
+async function saveDocument(checkout: string, name: string, content: string, signal?: AbortSignal, owner?: DocumentOwner): Promise<void> {
   if (typeof content !== "string" || Buffer.byteLength(content) > 1024 * 1024) { throw new Error("SDLC document is too large."); }
   const parts = documentParts(name);
   const root = await documentRoot(checkout);
@@ -40,10 +46,44 @@ export async function writeSdlcDocument(checkout: string, name: string, content:
     parent = actual;
   }
   const file = path.join(parent, parts.at(-1)!);
+  const key = process.platform === "win32" ? file.toLowerCase() : file;
+  if (writing.has(key)) { throw new Error("同一份 SDLC 文件正在寫入，請稍後再試。"); }
+  writing.add(key);
+  try {
+    signal?.throwIfAborted();
+    await replaceDocument(path.dirname(root), parent, file, content, signal, owner);
+  } finally { writing.delete(key); }
+}
+
+async function replaceDocument(repo: string, parent: string, file: string, content: string, signal?: AbortSignal, owner?: DocumentOwner): Promise<void> {
   const old = await lstat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") { return undefined; } throw error; });
   if (old && (!old.isFile() || old.isSymbolicLink())) { throw new Error("SDLC documents must be regular files."); }
-  const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try { await handle.writeFile(content, "utf8"); } finally { await handle.close(); }
+  const baseline = old && await readFile(file);
+  const temp = path.join(parent, `.symphony-${randomUUID()}.tmp`);
+  const handle = await open(temp, "wx", 0o600);
+  let journal: string | undefined;
+  let renamed = false;
+  try {
+    try {
+      if (owner) { journal = await journalDocument(repo, temp, file, handle, owner); }
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally { await handle.close(); }
+    const now = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") { throw error; }
+      return undefined;
+    });
+    if (await realpath(parent) !== parent || (now ? !now.isFile() || now.isSymbolicLink() ||
+      !baseline?.equals(await readFile(file)) : baseline !== undefined)) {
+      throw new Error("SDLC document changed during writing; the current file was preserved.");
+    }
+    signal?.throwIfAborted();
+    await rename(temp, file);
+    renamed = true;
+  } finally {
+    const removed = renamed || await unlink(temp).then(() => true, () => false);
+    if (removed && journal) { await unlink(journal).catch(() => {}); }
+  }
 }
 
 /** Bind all existing specification text; only a new dated delivery section may be appended. */
