@@ -5,7 +5,8 @@ import { RunStateStore, type RecordPatch } from "./run-state-store";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { planTick, transition, type Issue, type JobEvent, type Project } from "./core";
+import { planSnapshot, transition, type Issue, type IssueSummary, type JobEvent, type Project } from "./core";
+import { updateSnapshotIssue } from "./issue-index";
 import { checkoutIdentity, Git, type Checkout, type Review } from "./git";
 import { GitLab, GitLabError, instanceUrl, type Snapshot } from "./gitlab";
 import { Management, type ManagementState, type TransferExpectation, type TransferMode, type TransferResult } from "./management";
@@ -534,8 +535,7 @@ export class Controller {
       session.lifetime.signal.throwIfAborted();
       if (this.session !== session) { throw new Error("The Symphony session changed."); }
       if (updated && updated.ready !== ready) { throw new Error("GitLab did not confirm the requested label change."); }
-      if (updated) { session.snapshot?.issues.set(key, updated); }
-      else { session.snapshot?.issues.delete(key); }
+      if (session.snapshot) { updateSnapshotIssue(session.snapshot, key, updated); }
       if ((!ready || !updated) && session.active?.key === key) {
         session.active.stop.abort(new Error("The issue no longer meets the dispatch conditions."));
       }
@@ -642,10 +642,9 @@ export class Controller {
       session.failures = 0;
       session.nextPoll = 0;
       this.notice = undefined;
-      const candidates = [...snapshot.issues.values()].map(({ key, ready, createdAt }) => ({ key, ready, createdAt, job: session.records[key]?.job }));
       const active = session.active;
       const shouldRun = Boolean(this.management.owned && this.ownerReady && session.connection.enabled && this.trusted());
-      const decision = planTick(candidates, shouldRun, active?.key, Date.now());
+      const decision = planSnapshot(snapshot.issues, session.records, shouldRun, active?.key, Date.now());
       if (decision.stop) { active?.stop.abort(new Error("The issue no longer meets the dispatch conditions.")); }
       const next = decision.next ? snapshot.issues.get(decision.next) : undefined;
       if (next && !session.active && !this.reconciling && !this.draining && !this.recovery && !this.failedWrite && !this.sessions.unsafeStop) {
@@ -679,11 +678,11 @@ export class Controller {
     return this.state.move(session, key, event, extra);
   }
 
-  private launch(session: Session, issue: Issue): Promise<void> {
+  private launch(session: Session, issue: IssueSummary): Promise<void> {
     return this.dispatch.launch(session, issue, (signal, id) => this.runIssue(session, issue, signal, id));
   }
 
-  private runIssue(session: Session, issue: Issue, signal: AbortSignal, id?: string): Promise<void> {
+  private runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id?: string): Promise<void> {
     const runner = new IssueRunner(this.store, this.state, this.settings, this.log, guard => { this.recovery = guard; });
     return runner.runIssue(session, issue, signal, id);
   }

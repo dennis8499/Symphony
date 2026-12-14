@@ -42,7 +42,7 @@ async function temp(t) {
   return dir;
 }
 
-test("GitLab pages use the configured origin and Wasm limits the Group and assignee", async () => {
+test("GitLab pages use the configured origin and limit the group and assignee", async () => {
   const requests = [];
   const client = new GitLab(origin, "fixture-token", undefined, async (url, method, token) => {
     assert.equal(url.origin, new URL(origin).origin);
@@ -436,13 +436,9 @@ test("package input fingerprints detect changed and newly added source files", a
   await writeFile(path.join(root, "src", "two.ts"), "new");
   assert.notEqual(await fingerprint(root, ["src"]), original);
   await assert.rejects(verifyRecordedPackage(root, record, ["src"]), /stale/);
-  await mkdir(path.join(root, "core", "target"), { recursive: true });
-  await writeFile(path.join(root, "core", "Cargo.toml"), "fixture");
-  const cargo = await fingerprint(root, ["core"]);
-  await writeFile(path.join(root, "core", "target", "generated"), "output");
-  assert.equal(await fingerprint(root, ["core"]), cargo);
-  await writeFile(path.join(root, "core", "build.rs"), "fn main() {}");
-  assert.notEqual(await fingerprint(root, ["core"]), cargo);
+  const current = await fingerprint(root, ["src"]);
+  await writeFile(path.join(root, "dist", "stale.js"), "old build");
+  assert.equal(await fingerprint(root, ["src"]), current);
 });
 
 function publicationFixture() {
@@ -980,16 +976,18 @@ test("T11 a new state directory isolates earlier jobs, workspaces, recovery and 
 });
 
 test("T11 inspect all open targets and only the current target's history before dispatch", async t => {
-  const client = new GitLab(origin, "fixture-token");
   const name = "symphony/3/1";
   const previous = { source_project_id: 8, source_branch: name, target_project_id: 8, target_branch: "old-default", state: "opened" };
   let requests = [previous];
-  t.mock.method(client, "branch", async () => undefined);
-  t.mock.method(client, "pages", async (resource, signal, query) => {
-    assert.equal(resource, "projects/8/merge_requests");
-    assert.deepEqual(query, { state: "all", source_branch: name, scope: "all" });
-    return requests;
+  const client = new GitLab(origin, "fixture-token", undefined, async (url, method) => {
+    assert.equal(method, "GET");
+    assert.equal(url.pathname, "/api/v4/projects/8/merge_requests");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      state: "all", source_branch: name, scope: "all", page: "1", per_page: "100",
+    });
+    return reply(requests);
   });
+  t.mock.method(client, "branch", async () => undefined);
   const preflight = () => client.verifyDispatchBranch(project, name, new AbortController().signal);
   await assert.rejects(preflight(), /開啟中合併請求/);
   for (const state of ["merged", "closed"]) {
@@ -1001,15 +999,15 @@ test("T11 inspect all open targets and only the current target's history before 
 });
 
 for (const when of ["preview", "pre-push", "pre-post"]) {
-  test("T07 a competing MR against another target blocks publication at " + when, async t => {
+  test("T07 a competing MR against another target blocks publication at " + when, async () => {
     const { client, state, draft, git } = publicationFixture();
-    const api = new GitLab(origin, "fixture-token");
     const other = { ...draft, target_branch: "release" };
     const conflict = () => { state.drafts.push(other); };
-    t.mock.method(api, "pages", async (resource, signal, query) => {
-      assert.equal(query.source_branch, draft.source_branch);
-      assert.ok(!("target_branch" in query));
-      return state.drafts;
+    const api = new GitLab(origin, "fixture-token", undefined, async (url, method) => {
+      assert.equal(method, "GET");
+      assert.equal(url.searchParams.get("source_branch"), draft.source_branch);
+      assert.ok(!url.searchParams.has("target_branch"));
+      return reply(state.drafts);
     });
     client.mergeRequests = api.mergeRequests.bind(api);
     if (when !== "pre-push") state.branch = sha;

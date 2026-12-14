@@ -61,7 +61,7 @@ async function main() {
     const output = await run(executable, ["--skip-welcome", "--skip-release-notes", "--user-data-dir", profile, "--extensions-dir", extensions,
       "--extensionDevelopmentPath", harness, "--extensionTestsPath", path.join(workspace, "test", "installed-extension.cjs")], env, 120_000);
     if (await readFile(sentinel, "utf8").catch(() => "") !== "passed") { throw new Error(`VS Code did not complete the installed VSIX test.\n${output}`); }
-    console.log("PASS: installed VSIX activated and its bundled workflow and Wasm core passed verification.");
+    console.log("PASS: installed VSIX activated and its bundled workflow and TypeScript core passed verification.");
   } finally {
     const actual = await realpath(temporary).catch(() => "");
     if (actual && path.dirname(actual) === tempRoot && path.basename(actual).startsWith("symphony-vsix-test-")) {

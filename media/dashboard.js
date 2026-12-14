@@ -8,6 +8,9 @@
   let nextId = 0;
   let receivedState = false;
   let lastEvent = "";
+  let searchTimer;
+  let composing = false;
+  let draftQuery;
 
   const labels = {
     connect: "連線 GitLab", disconnect: "中斷連線", start: "開始派送", stop: "停止派送", refresh: "重新整理",
@@ -101,9 +104,106 @@
     return card;
   }
 
+  function sendFilter(page, pendingPage) {
+    clearTimeout(searchTimer);
+    vscode.postMessage({ type: "filter", revision: current.revision, query: draftQuery ?? current.query, page, pendingPage });
+  }
+
+  function searchBox(state) {
+    const group = el("div", "issue-search");
+    const label = el("label", "search-label", "搜尋 Issue");
+    label.htmlFor = "issue-search";
+    const input = el("input", "text-input");
+    input.type = "search";
+    input.id = label.htmlFor;
+    input.dataset.focusKey = "search";
+    input.placeholder = "專案路徑、標題或編號";
+    input.maxLength = 256;
+    input.value = draftQuery ?? state.query;
+    function changed() {
+      clearTimeout(searchTimer);
+      draftQuery = input.value;
+      if (!composing) { searchTimer = setTimeout(() => sendFilter(1, current.pendingPage), 200); }
+    }
+    input.addEventListener("compositionstart", () => { composing = true; clearTimeout(searchTimer); });
+    input.addEventListener("compositionend", () => { composing = false; changed(); });
+    input.addEventListener("input", changed);
+    input.addEventListener("keydown", event => {
+      if (composing || event.isComposing) { return; }
+      if (event.key === "Enter") { sendFilter(1, current.pendingPage); }
+      if (event.key === "Escape") { event.preventDefault(); input.value = ""; changed(); }
+    });
+    group.append(label, input);
+    return group;
+  }
+
+  function pagination(state, isPending) {
+    const [page, pages, total, name, id] = isPending
+      ? [state.pendingPage, state.pendingPages, state.pendingTotal, "待核對的發布", "pending"]
+      : [state.page, state.pages, state.total, "我的 Issue", "issues"];
+    const nav = el("nav", "pager");
+    nav.setAttribute("aria-label", name + "分頁");
+    nav.append(el("span", "section-meta", `共 ${total} 筆 · 第 ${page} / ${pages} 頁`));
+    if (pages === 1) { return nav; }
+    function go(to) {
+      if (!Number.isSafeInteger(to) || to < 1 || to > pages || to === page) { return; }
+      if (isPending) { sendFilter(current.page, to); }
+      else { sendFilter(to, current.pendingPage); }
+    }
+    function control(text, target, disabled = false) {
+      const item = el("button", "button button-secondary", text);
+      item.type = "button";
+      item.setAttribute("aria-label", name + " " + text);
+      item.dataset.focusKey = id + "-" + text;
+      item.disabled = disabled;
+      item.addEventListener("click", () => go(target()));
+      return item;
+    }
+    const input = el("input", "text-input page-number");
+    input.type = "number";
+    input.min = "1";
+    input.max = String(pages);
+    input.value = String(page);
+    input.dataset.focusKey = id + "-page";
+    input.setAttribute("aria-label", name + "頁碼");
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") { go(input.valueAsNumber); }
+    });
+    nav.append(control("上一頁", () => page - 1, page === 1), control("下一頁", () => page + 1, page === pages),
+      input, control("跳頁", () => input.valueAsNumber));
+    return nav;
+  }
+
+  function eventSection(state) {
+    const events = section("即時事件", "顯示此視窗目前帳戶與群組的最近 200 筆事件。");
+    if (!state.events.length) { events.append(el("p", "empty-compact", "目前沒有事件。")); }
+    else {
+      const list = el("ol", "event-list");
+      for (const entry of [...state.events].reverse()) {
+        const line = el("li", "event");
+        const time = el("time", "event-time", new Date(entry.at).toLocaleTimeString("zh-TW"));
+        time.dateTime = entry.at;
+        line.append(time, el("span", "event-text", entry.text));
+        list.append(line);
+      }
+      events.append(list);
+    }
+    events.id = "events";
+    return events;
+  }
+
+  function announceEvent() {
+    const latest = current.events.at(-1);
+    const eventId = latest ? `${latest.at}\0${latest.text}` : "";
+    if (receivedState && eventId && eventId !== lastEvent && announcer) { announcer.textContent = `新事件：${latest.text}`; }
+    lastEvent = eventId;
+    receivedState = true;
+  }
+
   function render(state) {
     if (!app) { return; }
     const focused = document.activeElement?.dataset?.focusKey;
+    const selection = focused === "search" ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : undefined;
     const expanded = [...app.querySelectorAll("details[open]")].map((item) => item.dataset.issueKey).filter(Boolean);
     const content = document.createDocumentFragment();
     const header = el("header", "hero");
@@ -187,12 +287,7 @@
     }
     content.append(controls);
 
-    const counts = {
-      queued: state.issues.filter((issue) => issue.ready && (!issue.phase || issue.phase === "queued" || issue.phase === "retryWaiting")).length,
-      running: state.issues.filter((issue) => issue.phase === "running").length,
-      review: state.issues.filter((issue) => issue.phase === "review").length,
-      attention: state.issues.filter((issue) => issue.phase === "blocked").length,
-    };
+    const counts = state.counts;
     const metrics = el("div", "metrics");
     metrics.setAttribute("role", "group");
     metrics.setAttribute("aria-label", "任務狀態總覽");
@@ -202,7 +297,7 @@
     content.append(metrics);
 
     const running = section("目前任務", "任務會依派送狀態自動更新。");
-    const active = state.issues.find((issue) => issue.key === state.activeIssue) || state.issues.find((issue) => issue.phase === "running");
+    const active = state.activeTask;
     if (active) {
       const currentTask = el("div", "current-task");
       currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
@@ -215,41 +310,26 @@
       const pending = section("待核對的發布", "只查詢原分支及草稿 MR，不會推送或重送建立請求。");
       const list = el("div", "issue-list");
       for (const row of state.pending) { list.append(issueCard(row)); }
-      pending.append(list);
+      pending.append(pagination(state, true), list);
       content.append(pending);
     }
 
     const tasks = section("我的 Issue", "顯示目前群組與子群組中指派給你的未結 Issue。");
     const sync = state.lastSync ? `上次同步：${new Date(state.lastSync).toLocaleString("zh-TW")}` : "尚未完成同步";
     tasks.querySelector(".section-heading").append(el("span", "section-meta", sync));
+    if (state.hasSnapshot) { tasks.append(searchBox(state), pagination(state, false)); }
     if (!state.connection) { tasks.append(el("p", "empty", "連線 GitLab 後，這裡會顯示可派送的 Issue。")); }
     else if (!state.hasSnapshot) { tasks.append(el("p", "empty", state.status ? "無法載入 Issue，請檢查上方訊息後重新整理。" : "正在等待 GitLab 資料。")); }
-    else if (!state.issues.length) { tasks.append(el("p", "empty", "此群組目前沒有指派給你的未結 Issue。")); }
+    else if (!state.issues.length) { tasks.append(el("p", "empty", state.query ? "沒有符合搜尋條件的 Issue。" : "此群組目前沒有指派給你的未結 Issue。")); }
     else {
       const list = el("div", "issue-list");
-      for (const issue of state.issues) {
-        list.append(issueCard(state.pending?.some(row => row.key === issue.key)
-          ? { ...issue, actions: issue.actions.filter(action => action !== "reconcile") } : issue));
-      }
+      for (const issue of state.issues) { list.append(issueCard(issue)); }
       tasks.append(list);
       tasks.append(el("p", "help", "標記待派送後可能立即開始；移除標籤會停止執行中的任務，並使尚未開始的發布失去資格。若標籤不存在，GitLab 可能建立專案標籤。"));
     }
     content.append(tasks);
 
-    const events = section("即時事件", "顯示此視窗目前帳戶與群組的最近 200 筆事件。");
-    if (!state.events.length) { events.append(el("p", "empty-compact", "目前沒有事件。")); }
-    else {
-      const list = el("ol", "event-list");
-      for (const entry of [...state.events].reverse()) {
-        const line = el("li", "event");
-        const time = el("time", "event-time", new Date(entry.at).toLocaleTimeString("zh-TW"));
-        time.dateTime = entry.at;
-        line.append(time, el("span", "event-text", entry.text));
-        list.append(line);
-      }
-      events.append(list);
-    }
-    content.append(events);
+    content.append(eventSection(state));
     app.replaceChildren(content);
     for (const item of app.querySelectorAll("details[data-issue-key]")) { if (expanded.includes(item.dataset.issueKey)) { item.open = true; } }
     if (focused) {
@@ -260,8 +340,10 @@
       const candidates = [...app.querySelectorAll("[data-focus-key]")];
       const replacement = candidates.find((item) => item.dataset.focusKey === focused && !item.disabled)
         || candidates.find((item) => item.dataset.focusKey === alternate && !item.disabled)
+        || candidates.find(item => item.dataset.focusKey === focused.split("-")[0] + "-page")
         || app.querySelector(".controls button:not([disabled])");
       replacement?.focus({ preventScroll: true });
+      if (selection && replacement?.type === "search") { replacement.setSelectionRange(...selection); }
     }
   }
 
@@ -277,19 +359,39 @@
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message?.type === "state") {
+      const previous = current;
       current = message.state;
+      if (previous?.scope !== current.scope) {
+        clearTimeout(searchTimer);
+        draftQuery = undefined;
+        composing = false;
+        pending.clear();
+      }
+      if (!composing && draftQuery === current.query) { draftQuery = undefined; }
       revisions = new Map([...current.issues, ...(current.pending ?? [])].map((issue) => [issue.key, issue.revision]));
-      const latest = current.events.at(-1);
-      const eventId = latest ? `${latest.at}\0${latest.text}` : "";
-      if (receivedState && eventId && eventId !== lastEvent && announcer) { announcer.textContent = `新事件：${latest.text}`; }
-      lastEvent = eventId;
-      receivedState = true;
-      render(current);
+      announceEvent();
+      if (!composing) { render(current); }
+      if (previous && announcer) {
+        if (previous.page !== current.page || previous.query !== current.query) {
+          announcer.textContent = `共 ${current.total} 筆 Issue，第 ${current.page} 頁`;
+        } else if (previous.pendingPage !== current.pendingPage) {
+          announcer.textContent = `待核對的發布，第 ${current.pendingPage} 頁`;
+        }
+      }
+    }
+    else if (message?.type === "events" && current && current.revision === message.revision) {
+      current.events = message.events;
+      announceEvent();
+      document.getElementById("events")?.replaceWith(eventSection(current));
     }
     else if (message?.type === "result") {
+      const focusKey = pending.get(message.requestId);
+      if (!focusKey) { return; }
       pending.delete(message.requestId);
+      for (const item of app.querySelectorAll("button[aria-disabled]")) {
+        if (item.dataset.focusKey === focusKey) { item.removeAttribute("aria-disabled"); }
+      }
       if (!message.ok && announcer) { announcer.textContent = "目前狀態不允許此操作，請重新確認。"; }
-      if (current) { render(current); }
     }
   });
   vscode.postMessage({ type: "ready" });

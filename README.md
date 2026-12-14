@@ -8,6 +8,10 @@ Symphony 在 VS Code 桌面版中，將符合條件的 GitLab Issue 交給本機
 2. 在活動列開啟 **Symphony**，選擇「在此視窗取得管理權」及「連線至 GitLab」。輸入 GitLab HTTPS 基底網址、群組完整路徑或數字 ID，以及具備 `api` 範圍的個人存取權杖。權杖存於 VS Code SecretStorage。使用私人 CA 時，先將 `symphony.gitlabCaFile` 設為 PEM 憑證的絕對路徑。只有本機 `127.0.0.1` 允許 HTTP，該連線不提供 TLS 加密。
 3. 側欄與「開啟儀表板」會顯示群組及子群組內指派給你且尚未關閉的 Issue。分享進群組的外部專案不在派送範圍。請先確認 GitLab 帳號的 commit 電子郵件及專案的複製、推送和建立 MR 權限。
 
+## 瀏覽大量 Issue
+
+儀表板可搜尋完整清單中的專案路徑、標題、編號（例如 `#51`）或識別碼（例如 `8:51`）。清單每頁 50 筆，另有獨立的「待核對的發布」分頁。搜尋或翻頁只影響顯示，統計、目前任務與自動派送仍涵蓋完整快照。切換帳戶或群組會重設搜尋和頁碼。超過 1,000 張 Issue 時，側欄會預設收合專案，並在同一工作階段保留手動展開或收合的選擇。
+
 ## 從 Issue 到草稿 MR
 
 1. 選擇「標記待派送」，將 `symphony:ready` 加到 GitLab Issue。其他標籤會保留。選擇「開始派送」，Symphony 約每 30 秒同步一次，每次執行一張 Issue。派送已啟用時，標記後可能立即開始。
@@ -43,7 +47,7 @@ Symphony 在 VS Code 桌面版中，將符合條件的 GitLab Issue 交給本機
 
 ## 建置與驗證
 
-需要 Node.js 22 以上版本、Git、含 `wasm32-unknown-unknown` 目標的 Rust 及 `wasm-pack`。Windows 請使用已安裝 Visual Studio C++ 建置工具與 Windows SDK 的開發人員終端機。
+需要 Node.js 22 以上版本與 Git。核心和擴充主程式都用 TypeScript 編譯，建置及安裝不需要 Rust、wasm-pack 或 .NET。Windows PowerShell 可使用 `npm.cmd`。
 
 ```text
 npm ci
@@ -56,9 +60,10 @@ npm run package
 npm run test:vsix
 ```
 
-- `verify` 檢查 Rust 格式、執行 Rust 測試、建置 WASM、編譯 TypeScript、執行主程式測試及同步效能測試。
+- `verify` 編譯 TypeScript，執行核心、快照及主程式測試，再跑兩組模擬效能測試。
+- `npm run benchmark:sync` 模擬延遲、四個並行請求與 HTTP 429。`npm run benchmark:core` 使用含 1 KiB 描述的 1,000 和 10,000 張 Issue，分別量測核心載入、解析、排程、清單、單筆操作與 100 個專案的無網路延遲同步。可加上 `-- <舊版的 dist 目錄>` 在相同環境比較可信任的舊版。冷載入取 15 個新 Node.js 程序，其餘項目暖機後取 21 次，列出中位數與 P95。同步在獨立程序執行，列出取樣記憶體、程序最高 RSS 及下一輪事件迴圈等待時間。實際同步時間也受 GitLab 回應速度影響。
 - 儀表板及擴充功能測試使用隔離的 Chrome、VS Code 桌面版設定檔。可用 `SYMPHONY_CHROME_EXE` 與 `SYMPHONY_CODE_EXE` 指定路徑。
 - `test:codex:live` 使用已設定的本機 Codex CLI 與迴圈位址的模擬模型服務。可用 `SYMPHONY_CODEX_EXE` 指定原生執行檔。
 - `test:gitlab:container` 需要本機 Docker 已有 `gitlab/gitlab-ce:16.11.10-ce.0` 映像。測試使用拋棄式 HTTPS 實例並於結束後移除。只在本機測試環境執行。
-- `package` 依清單封裝，使用新檔名並保留既有 VSIX。`test:vsix` 核對來源與產物雜湊後，在暫存目錄安裝 VSIX，檢查命令、設定、內附工作流程及 WASM。來源或建置輸出變更後須重新封裝。
+- `package` 依清單封裝，使用新檔名並保留既有 VSIX。`test:vsix` 核對來源與產物雜湊後，在暫存目錄安裝 VSIX，檢查命令、設定、內附工作流程與 TypeScript 核心，並確認沒有夾帶舊版 WASM 產物。來源或建置輸出變更後須重新封裝。
 - GitLab CI 預設在 Windows Runner 執行驗證與封裝，桌面、Codex 和 Docker 整合測試在對應的隔離 Runner 手動觸發。

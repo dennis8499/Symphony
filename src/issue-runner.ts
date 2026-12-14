@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { buildPrompt, type Issue } from "./core";
+import { buildPrompt, type IssueSummary } from "./core";
 import { CodexShutdownUncertainError, findCodex, runCodex, workflowBody } from "./codex";
 import { checkoutIdentity } from "./git";
 import { GitLabError, TransientError } from "./gitlab";
@@ -12,7 +12,7 @@ export class IssueRunner {
   constructor(private readonly store: Store, private readonly state: RunStateStore, private readonly settings: () => Settings,
     private readonly log: (line: string) => void, private readonly recover: (guard: RunGuard) => void) {}
 
-  async runIssue(session: Session, issue: Issue, signal: AbortSignal, id: string = randomUUID()): Promise<void> {
+  async runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id: string = randomUUID()): Promise<void> {
     const { connection, client, git } = session;
     const { key } = issue;
     const log = (line: string) => this.log(`${key} ${line}`);

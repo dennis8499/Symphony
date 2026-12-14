@@ -1,4 +1,5 @@
-import type { Issue, Job } from "./core";
+import type { IssueSummary, Job } from "./core";
+import { matchingIssues } from "./issue-index";
 import type { View } from "./controller";
 
 export const phaseText: Record<Job["phase"], string> = {
@@ -102,7 +103,7 @@ const diagnostics: Record<string, string> = {
   "GitLab did not confirm the expected draft merge request.": "GitLab 未確認預期的草稿合併請求。",
   "GitLab cannot confirm the draft's source commit.": "GitLab 無法確認草稿的來源 commit。",
   "Publishing was interrupted. Review and retry to check the remote result.": "發布已中斷。請重新審查並重試，以確認遠端結果。",
-  "Cannot serialize orchestration data": "無法序列化任務排程資料。",
+  "Invalid input": "GitLab 或本機任務資料格式無效。",
   "Invalid GitLab user or project ID": "GitLab 使用者或專案 ID 無效。",
   "Invalid GitLab user ID": "GitLab 使用者 ID 無效。",
   "Invalid GitLab project ID": "GitLab 專案 ID 無效。",
@@ -135,7 +136,15 @@ export interface DashboardIssue {
   key: string; project: string; iid: number; title: string; status: string; detail?: string;
   ready: boolean; phase?: Job["phase"]; busy: boolean; actions: string[];
 }
-export interface DashboardState {
+export interface DashboardQuery { query: string; page: number; pendingPage: number; }
+export const firstPage: DashboardQuery = { query: "", page: 1, pendingPage: 1 };
+export const pageSize = 50;
+
+export interface DashboardState extends DashboardQuery {
+  scope?: string;
+  total: number; pages: number; pendingTotal: number; pendingPages: number;
+  counts: { queued: number; running: number; review: number; attention: number };
+  activeTask?: Pick<DashboardIssue, "key" | "iid" | "title" | "project">;
   revision: string;
   connection?: { url: string; group: string; user: string; enabled: boolean };
   owner: boolean; trusted: boolean; hasSession: boolean; hasSnapshot: boolean; connecting: boolean; refreshing: boolean;
@@ -161,6 +170,10 @@ export function dashboardActionAllowed(state: DashboardState, action: string, ke
     const rows = action === "reconcile" ? state.pending : state.issues;
     return rows.some((issue) => issue.key === key && issue.actions.includes(action));
   }
+  return globalActionAllowed(state, action);
+}
+
+function globalActionAllowed(state: DashboardState | View, action: string): boolean {
   switch (action) {
     case "claimManagement": return !state.owner && state.management !== "initializing" && state.management !== "waiting";
     case "checkManagement": return !state.owner && state.management === "waiting";
@@ -184,11 +197,16 @@ export function actionRevision(view: View, key?: string): string {
 }
 
 export function currentAction(view: View, action: string, key: string | undefined, revision: unknown): boolean {
-  return typeof revision === "string" && revision === actionRevision(view, key) &&
-    dashboardActionAllowed(dashboardState(view, []), action, key);
+  if (!Object.hasOwn(dashboardCommands, action) || typeof revision !== "string" ||
+    (key !== undefined && (typeof key !== "string" || key.length > 40 || !/^\d+:\d+$/.test(key))) ||
+    revision !== actionRevision(view, key)) { return false; }
+  if (key === undefined) { return globalActionAllowed(view, action); }
+  if (action === "reconcile") { return pendingRow(view, key)?.actions.includes(action) ?? false; }
+  const issue = view.snapshot?.issues.get(key);
+  return Boolean(issue && issueModel(view, issue).actions.includes(action));
 }
 
-export function issueModel(view: View, issue: Issue, redact: (value: string) => string = (value) => value): DashboardIssue {
+export function issueModel(view: View, issue: IssueSummary, redact: (value: string) => string = (value) => value): DashboardIssue {
     const record = view.records[issue.key];
     const limited = Boolean(record?.publicationRetryAt && record.publicationRetryAt > Date.now());
     const job = record?.job;
@@ -222,32 +240,67 @@ export function issueModel(view: View, issue: Issue, redact: (value: string) => 
       ready: issue.ready, phase: job?.phase, busy, actions };
 }
 
-/** Pending publications have no dispatch or label actions, even if the issue has disappeared. */
-export function pendingPublications(view: View, redact: (value: string) => string = (value) => value): DashboardIssue[] {
+/** A publication remains queryable even if its issue disappeared from the assigned list. */
+function pendingRow(view: View, key: string, redact: (value: string) => string = value => value): DashboardIssue | undefined {
+  const record = view.records[key];
+  if (!view.connection || view.snapshot?.group.id !== view.connection.group.id ||
+    !record?.publicationPending || !record.review || record.job.phase !== "review") { return undefined; }
+  const [projectId, iid] = key.split(":").map(Number);
+  const project = projectId && view.snapshot.reconciliationProjects.get(projectId);
+  if (!project || !iid || iid < 1 || !Number.isSafeInteger(iid) || key !== `${projectId}:${iid}`) { return undefined; }
+  const busy = view.busyIssues.includes(key);
+  const enabled = view.owner && view.hasSession && view.trusted && !view.connecting && !view.publishing &&
+    !view.draining && !view.recovering && !busy;
+  return { key, iid, project: redact(project.path), title: "草稿 MR", ready: false, busy, revision: actionRevision(view, key),
+    status: "發布結果待核對", detail: redact(`symphony/${view.connection.user.id}/${iid} → ${record.review.target} · ${record.review.sha}`),
+    actions: enabled ? ["reconcile"] : [] };
+}
+
+export function pendingPublications(view: View, redact: (value: string) => string = value => value): DashboardIssue[] {
   const rows: DashboardIssue[] = [];
-  if (!view.connection || view.snapshot?.group.id !== view.connection.group.id) { return rows; }
-  for (const [key, record] of Object.entries(view.records)) {
-    if (!record.publicationPending || !record.review || record.job.phase !== "review") { continue; }
-    const [projectId, iid] = key.split(":").map(Number);
-    const project = projectId && view.snapshot.reconciliationProjects.get(projectId);
-    if (!project || !iid || iid < 1 || !Number.isSafeInteger(iid) || key !== `${projectId}:${iid}`) { continue; }
-    const busy = view.busyIssues.includes(key);
-    const enabled = view.owner && view.hasSession && view.trusted && !view.connecting && !view.publishing && !view.draining && !view.recovering && !busy;
-    rows.push({ key, iid, project: redact(project.path), title: "草稿 MR", ready:false, busy, revision:actionRevision(view,key),
-      status:"發布結果待核對", detail:redact(`symphony/${view.connection.user.id}/${iid} → ${record.review.target} · ${record.review.sha}`),
-      actions: enabled ? ["reconcile"] : [] });
+  for (const key of Object.keys(view.records)) {
+    const row = pendingRow(view, key, redact);
+    if (row) { rows.push(row); }
   }
   return rows;
 }
 
-export function dashboardState(view: View, events: DashboardEvent[], redact: (value: string) => string = (value) => value): DashboardState {
-  const issues = [...(view.snapshot?.issues.values() ?? [])].map((issue) => issueModel(view, issue, redact))
-    .sort((a, b) => a.project.localeCompare(b.project) || a.iid - b.iid);
+function paginate<T>(rows: T[], requested: number) {
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const page = Math.max(1, Math.min(requested, pages));
+  return { page, pages, total: rows.length, rows: rows.slice((page - 1) * pageSize, page * pageSize) };
+}
+
+export function dashboardState(view: View, events: DashboardEvent[], redact: (value: string) => string = value => value,
+  filter: DashboardQuery = firstPage): DashboardState {
+  const counts = { queued: 0, running: 0, review: 0, attention: 0 };
+  let active = view.activeIssue ? view.snapshot?.issues.get(view.activeIssue) : undefined;
+  if (view.snapshot) {
+    for (const issue of view.snapshot.issues.values()) {
+      const phase = Object.hasOwn(view.records, issue.key) ? view.records[issue.key]?.job.phase : undefined;
+      if (phase === "running") { counts.running++; active ??= issue; }
+      else if (phase === "review") { counts.review++; }
+      else if (phase === "blocked") { counts.attention++; }
+      else if (issue.ready && (!phase || phase === "queued" || phase === "retryWaiting")) { counts.queued++; }
+    }
+  }
+  const activeTask = active ? { key: active.key, iid: active.iid, title: redact(active.title),
+    project: redact(view.snapshot?.projects.get(active.projectId)?.path ?? String(active.projectId)) } : undefined;
+  const page = paginate(view.snapshot ? matchingIssues(view.snapshot, filter.query, redact) : [], filter.page);
+  const pending = paginate(pendingPublications(view, redact), filter.pendingPage);
+  const issues = page.rows.map(issue => {
+    const model = issueModel(view, issue, redact);
+    // Reconciliation has an independent page. Never duplicate that command on an ordinary card.
+    if (model.actions.includes("reconcile")) { model.actions = model.actions.filter(action => action !== "reconcile"); }
+    return model;
+  });
   const connection = view.connection ? { url: redact(view.connection.url), group: redact(view.connection.group.full_path),
     user: redact(view.connection.user.username), enabled: view.connection.enabled } : undefined;
-  return { revision: actionRevision(view), connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
+  return { scope: view.sessionId, revision: actionRevision(view), connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
     trusted: view.trusted, hasSession: view.hasSession, hasSnapshot: Boolean(view.snapshot), connecting: view.connecting,
-    refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue,
-    status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues, pending: pendingPublications(view, redact),
-    events: events.map((event) => ({ ...event, text: redact(event.text) })) };
+    refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue, activeTask, counts,
+    status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues, pending: pending.rows,
+    query: redact(filter.query), page: page.page, pages: page.pages, total: page.total,
+    pendingPage: pending.page, pendingPages: pending.pages, pendingTotal: pending.total,
+    events: events.map(event => ({ ...event, text: redact(event.text) })) };
 }

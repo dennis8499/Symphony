@@ -3,24 +3,18 @@ const { createHash } = require("node:crypto");
 const path = require("node:path");
 
 const inputs = [
-  "src", "core", ".cargo", "rust-toolchain", "rust-toolchain.toml", "tsconfig.json", "package.json", "package-lock.json",
+  "src", "tsconfig.json", "package.json", "package-lock.json",
   "README.md", "LICENSE", "NOTICE", ".vscodeignore", "media", "scripts/package.cjs", "scripts/package-inputs.cjs", "WORKFLOW.md",
 ];
 
 async function fingerprint(root, selected = inputs) {
   const digest = createHash("sha256");
-  const optional = new Set([".cargo", "rust-toolchain", "rust-toolchain.toml"]);
   const walk = async (relative) => {
     if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/).some((part) => !part || part === "." || part === "..")) {
       throw new Error("Invalid package input path.");
     }
-    if (relative.replace(/\\/g, "/") === "core/target") return;
     const file = path.join(root, relative);
-    const info = await fs.lstat(file).catch((error) => {
-      if (error.code === "ENOENT" && optional.has(relative)) { digest.update(`missing:${relative}`); return undefined; }
-      throw error;
-    });
-    if (!info) return;
+    const info = await fs.lstat(file);
     if (info.isSymbolicLink()) throw new Error(`Package input is a link: ${relative}`);
     if (info.isDirectory()) {
       for (const name of (await fs.readdir(file)).sort()) await walk(`${relative}/${name}`);

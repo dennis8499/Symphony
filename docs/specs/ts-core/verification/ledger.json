@@ -1,0 +1,25 @@
+{
+  "kind": "refactor",
+  "title": "Symphony 派送決策與重試相容性",
+  "goal": "檢查遷移到 TypeScript 後，重試期限、執行中任務的停止條件及單工派送均維持既有規則。",
+  "current": "舊版 db70479 的 core/src/lib.rs 使用 step 和 decide。新版以核心測試覆蓋 88 種狀態與事件組合，另比對陣列和快照兩種派送入口。",
+  "scope": "此模型只涵蓋一個執行中的任務與一個候選任務的決策，以及執行失敗時的等待秒數。",
+  "design": "重試回傳等待秒數，0 表示阻擋。派送輸出依序為停止目前任務、選擇下一項。候選資格包含待派送標籤、任務狀態與重試期限。",
+  "limits": "模型驗證只涵蓋列出的規則。實際 TypeScript 行為、資料解碼、排序、畫面、效能及封裝以專案測試和基準量測為準。",
+  "sources": ["../../../src/core.ts", "../../../test/core.test.cjs", "../../../test/snapshot.test.cjs"],
+  "decisions": ["沿用 0.1.4 的單工規則。停止執行中的工作時，下一次輪詢才能選擇新工作。", "僅暫時性錯誤在第一、二次失敗時自動重試。"],
+  "questions": [],
+  "requirements": [
+    {"id":"R1","text":"暫時性錯誤依序等待 30、60 秒，其餘錯誤須手動重試。","source":"README 暫停、交接與復原"},
+    {"id":"R2","text":"停用派送或失去資格時停止目前任務。任何執行中的任務都會排除同輪新派送。","source":"README 與舊版 decide"},
+    {"id":"R3","text":"無執行中任務、已啟用且存在合格候選時才派送。","source":"舊版 decide 與新版快照測試"}
+  ],
+  "acceptance": [
+    {"id":"A1","req":["R1"],"role":"preserve","check":"delay","transfer":false,
+     "given":"嘗試次數在 0 至 255 之間","when":"收到執行失敗事件","then":"僅第一次及第二次暫時性錯誤設定重試期限。","basis":"由既有使用者操作說明的秒數推導。",
+     "examples":[{"args":[1,true],"expect":30},{"args":[2,true],"expect":60},{"args":[3,true],"expect":0},{"args":[1,false],"expect":0},{"args":[255,true],"expect":0}]},
+    {"id":"A2","req":["R2","R3"],"role":"preserve","check":"dispatch","transfer":false,
+     "given":"依序輸入派送開關、是否執行中、目前任務是否仍合格、是否有合格候選","when":"一次同步完成","then":"停止與新派送互斥。","basis":"由管理者停用、移除標籤及單工規則逐一列出。",
+     "examples":[{"args":[true,true,false,true],"expect":[true,false]},{"args":[true,true,true,true],"expect":[false,false]},{"args":[false,true,true,true],"expect":[true,false]},{"args":[true,false,false,true],"expect":[false,true]},{"args":[false,false,false,true],"expect":[false,false]}]}
+  ]
+}

@@ -3,6 +3,68 @@ const { writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const vscode = require("vscode");
 
+async function inspectLargeSnapshot(fromExtension) {
+  const { IssueTree } = fromExtension("extension");
+  const { Dashboard } = fromExtension("dashboard");
+  const group = { id: 1, full_path: "team" };
+  const project = { id: 7, path: "team/example" };
+  const issues = new Map();
+  for (let iid = 1001; iid > 0; iid--) {
+    const key = "7:" + iid;
+    issues.set(key, { key, projectId: 7, iid, title: "Example " + iid, ready: false });
+  }
+  const snapshot = { group, projects: new Map([[7, project]]), issues, reconciliationProjects: new Map() };
+  const view = { sessionId: "a", hasSession: true, owner: true, management: "owner", trusted: true, busyIssues: [],
+    connection: { group, url: "https://gitlab.example.test/", user: { username: "dev" } }, snapshot, records: {} };
+  const tree = new IssueTree(() => view, text => text);
+  const dashboard = new Dashboard({}, () => view, () => [], text => text);
+  const sent = [];
+  const panel = { visible: true, dispose() {}, webview: { postMessage(message) { sent.push(message); } } };
+  dashboard.panel = panel;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    tree.refresh();
+    const repo = tree.getChildren().find(item => item.kind === "project");
+    assert.equal(tree.getTreeItem(repo).collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
+    tree.setExpanded(repo, true);
+    tree.refresh();
+    assert.equal(tree.getTreeItem(repo).collapsibleState, vscode.TreeItemCollapsibleState.Expanded);
+    assert.equal(tree.getChildren(repo)[0].issue.iid, 1);
+    assert.equal(tree.getChildren(repo).at(-1).issue.iid, 1001);
+    dashboard.update();
+    dashboard.update();
+    await tick();
+    assert.equal(sent.length, 1);
+    const first = sent[0].state;
+    assert.equal(first.issues.length, 50);
+    const filter = { type: "filter", revision: first.revision, query: "", page: 21, pendingPage: 1 };
+    for (const invalid of [{ query: "x".repeat(257) }, { page: 1.5 }, { pendingPage: -1 }, { revision: "stale" }]) {
+      await dashboard.receive(panel, { ...filter, ...invalid });
+      await tick();
+      assert.equal(sent.at(-1).state.page, 1);
+    }
+    await dashboard.receive(panel, filter);
+    await tick();
+    assert.equal(sent.at(-1).state.issues.length, 1);
+    await dashboard.receive(panel, { ...filter, query: "#1001" });
+    await tick();
+    assert.equal(sent.at(-1).state.page, 1);
+    assert.equal(sent.at(-1).state.issues[0].key, "7:1001");
+    dashboard.updateEvents();
+    await tick();
+    assert.equal(sent.at(-1).type, "events");
+    view.sessionId = "b";
+    tree.refresh();
+    assert.equal(tree.getTreeItem(repo).collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
+    await dashboard.receive(panel, filter);
+    await tick();
+    assert.equal(sent.at(-1).state.query, "");
+    assert.equal(sent.at(-1).state.page, 1);
+    view.snapshot = { ...snapshot, issues: new Map([...issues].slice(0, 1000)) };
+    assert.equal(tree.getTreeItem(repo).collapsibleState, vscode.TreeItemCollapsibleState.Expanded);
+  } finally { tree.dispose(); dashboard.dispose(); }
+}
+
 async function inspectPublication(extension) {
   // VS Code and the test loader can spell the same Windows drive letter differently.
   const fromExtension = name => {
@@ -11,6 +73,7 @@ async function inspectPublication(extension) {
     assert.ok(loaded, "expected the activated extension to have loaded " + name);
     return require.cache[loaded].exports;
   };
+  await inspectLargeSnapshot(fromExtension);
   const { Controller } = fromExtension("controller");
   const { actionRevision } = fromExtension("ui");
   const { checkoutIdentity } = fromExtension("git");
@@ -74,7 +137,10 @@ async function inspectPublication(extension) {
 exports.run = async () => {
   const extension = vscode.extensions.getExtension("symphony-local.symphony-gitlab");
   assert.ok(extension, "Symphony is available to the desktop Extension Host");
+  const start = performance.now();
+  const alreadyActive = extension.isActive;
   await extension.activate();
+  console.log("Symphony activation", { alreadyActive, ms: performance.now() - start });
   assert.equal(extension.isActive, true);
   const commands = await vscode.commands.getCommands();
   assert.ok(commands.includes("symphony.connect"));
@@ -136,5 +202,5 @@ exports.run = async () => {
   while (dashboards().length === 0 && Date.now() < reopenDeadline) { await new Promise((resolve) => setTimeout(resolve, 50)); }
   assert.equal(dashboards().length, 1, "a closed dashboard can be opened again");
   await writeFile(process.env.SYMPHONY_EXTENSION_TEST_RESULT, "passed");
-  console.log("PASS: VS Code activated Symphony, registered commands and ran its packaged Wasm scheduler.");
+  console.log("PASS: VS Code activated Symphony, registered commands and ran its TypeScript scheduler.");
 };

@@ -1,23 +1,34 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { Controller, type View } from "./controller";
-import type { Issue, Project } from "./core";
+import type { IssueSummary, Project } from "./core";
+import { issueIndex } from "./issue-index";
 import type { ChangedFile } from "./git";
 import { Store } from "./storage";
 import { Dashboard } from "./dashboard";
 import { DiffRequiredError, reviewIdentity, type PublicationPreview } from "./review-service";
 import { actionRevision, currentAction, issueModel, pendingPublications, translateDiagnostic, type DashboardEvent } from "./ui";
 
-type Item = { kind: "status"; label: string; detail?: string } | { kind: "project"; project: Project } | { kind: "issue"; issue: Issue; revision: string }
+type Item = { kind: "status"; label: string; detail?: string } | { kind: "project"; project: Project } | { kind: "issue"; issue: IssueSummary; revision: string }
   | { kind:"pending"; key:string; revision:string; label?:string; detail?:string; enabled?:boolean };
 
-class IssueTree implements vscode.TreeDataProvider<Item> {
+export class IssueTree implements vscode.TreeDataProvider<Item> {
   private readonly events = new vscode.EventEmitter<Item | undefined>();
+  private readonly expanded = new Map<number, boolean>();
+  private sessionId?: string;
   readonly onDidChangeTreeData = this.events.event;
 
   constructor(private readonly state: () => View, private readonly redact: (value: string) => string) {}
 
-  refresh(): void { this.events.fire(undefined); }
+  setExpanded(item: Item, expanded: boolean): void {
+    if (item.kind === "project") { this.expanded.set(item.project.id, expanded); }
+  }
+
+  refresh(): void {
+    const sessionId = this.state().sessionId;
+    if (sessionId !== this.sessionId) { this.sessionId = sessionId; this.expanded.clear(); }
+    this.events.fire(undefined);
+  }
   dispose(): void { this.events.dispose(); }
 
   getChildren(item?: Item): Item[] {
@@ -25,8 +36,8 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
     const snapshot = view.snapshot;
     if (item?.kind === "project") {
       const id = item.project.id;
-      return [...(snapshot?.issues.values() ?? [])].filter((issue) => issue.projectId === id)
-        .sort((a, b) => a.iid - b.iid).map((issue) => ({ kind: "issue", issue, revision: actionRevision(view, issue.key) }));
+      const issues = snapshot && issueIndex(snapshot).byProject.get(id);
+      return (issues ?? []).map((issue) => ({ kind: "issue", issue, revision: actionRevision(view, issue.key) }));
     }
     if (item || !view.connection) { return []; }
     const management = view.draining ? "等待釋放管理權" : view.owner ? "此視窗管理中"
@@ -34,9 +45,7 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
       : view.management === "available" ? "尚無管理視窗" : "無法確認管理狀態";
     const status: Item = { kind: "status", label: snapshot?.group.full_path ?? view.connection.group.full_path,
       detail: `${view.connection.user.username} · ${management} · ${!view.trusted && view.connection.enabled ? "等待工作區信任" : view.connection.enabled ? "派送已啟用" : "派送已停止"}` };
-    const found = new Set([...(snapshot?.issues.values() ?? [])].map((issue) => issue.projectId));
-    const projects = [...(snapshot?.projects.values() ?? [])].filter((entry) => found.has(entry.id))
-      .sort((a, b) => a.path.localeCompare(b.path)).map((project): Item => ({ kind: "project", project }));
+    const projects = (snapshot ? issueIndex(snapshot).projects : []).map((project): Item => ({ kind: "project", project }));
     projects.unshift(...pendingPublications(view, this.redact).map((row): Item => ({
       kind:"pending", key:row.key, revision:row.revision, label:`核對發布 · ${row.project} #${row.iid}`,
       detail:row.detail, enabled:row.actions.includes("reconcile"),
@@ -64,7 +73,9 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
       return item;
     }
     if (entry.kind === "project") {
-      const item = new vscode.TreeItem(entry.project.path, vscode.TreeItemCollapsibleState.Expanded);
+      const expanded = this.expanded.get(entry.project.id) ?? ((this.state().snapshot?.issues.size ?? 0) <= 1000);
+      const item = new vscode.TreeItem(entry.project.path, expanded
+        ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
       item.id = `project:${entry.project.id}`;
       item.iconPath = new vscode.ThemeIcon("repo");
       return item;
@@ -135,11 +146,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     output.appendLine(`${entry.at} ${translated}`);
     events.push(entry);
     if (events.length > 200) { events.splice(0, events.length - 200); }
-    dashboard?.update();
+    dashboard?.updateEvents();
   }
   tree = new IssueTree(() => app.view(), (value) => app.redact(value));
   dashboard = new Dashboard(context, () => app.view(), () => events, (value) => app.redact(value));
-  context.subscriptions.push(output, tree, dashboard, vscode.window.createTreeView("symphony.issues", { treeDataProvider: tree }));
+  const issueView = vscode.window.createTreeView("symphony.issues", { treeDataProvider: tree });
+  context.subscriptions.push(output, tree, dashboard, issueView,
+    issueView.onDidExpandElement(event => tree.setExpanded(event.element, true)),
+    issueView.onDidCollapseElement(event => tree.setExpanded(event.element, false)));
 
   function handle<T extends unknown[]>(command: string, callback: (...args: T) => unknown | Promise<unknown>): void {
     context.subscriptions.push(vscode.commands.registerCommand(`symphony.${command}`, async (...args: T) => {

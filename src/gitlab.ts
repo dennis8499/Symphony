@@ -1,6 +1,7 @@
 import { request as httpsRequest } from "node:https";
 import { Agent as HttpAgent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
-import { issues, projects, reconciliationProjects, type Issue, type Project, type ReadableProject } from "./core";
+import { classifyProjects, issueSummaries, issues, projects, readyLabel, reconciliationProjects,
+  type Issue, type IssueSummary, type Project, type ReadableProject } from "./core";
 
 export interface GitLabUser {
   id: number;
@@ -27,7 +28,7 @@ export interface Snapshot {
   group: Group;
   projects: Map<number, Project>;
   reconciliationProjects: Map<number, ReadableProject>;
-  issues: Map<string, Issue>;
+  issues: Map<string, IssueSummary>;
 }
 
 type Query = Record<string, string | number | boolean>;
@@ -171,18 +172,18 @@ export class GitLab {
     catch { throw new Error("GitLab returned an invalid JSON response."); }
   }
 
-  private async pages<T>(resource: string, signal: AbortSignal, query: Query): Promise<T[]> {
-    const items: T[] = [];
+  private async *pages<T>(resource: string, signal: AbortSignal, query: Query): AsyncGenerator<T[]> {
     let page = 1;
     while (page <= 5000) {
       signal.throwIfAborted();
       const { data, headers } = await this.request<T[]>(resource, signal, { ...query, page, per_page: 100 });
       if (!Array.isArray(data)) { throw new Error("GitLab returned an invalid page."); }
-      items.push(...data);
+      signal.throwIfAborted();
+      yield data;
       const next = headerValue(headers["x-next-page"]);
       const link = headerValue(headers.link);
       if (next === "" || (next === undefined && !/rel="next"/.test(link ?? "") && (link !== undefined || data.length < 100))) {
-        return items;
+        return;
       }
       if (next !== undefined && (!/^\d+$/.test(next) || Number(next) <= page)) {
         throw new Error("GitLab returned a non-advancing pagination cursor.");
@@ -211,13 +212,24 @@ export class GitLab {
   async snapshot(groupId: number, userId: number, signal: AbortSignal): Promise<Snapshot> {
     const group = await this.group(groupId, signal);
     if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
-    const rawProjects = await this.pages<unknown>(`groups/${groupId}/projects`, signal,
-      { with_shared: false, include_subgroups: true, order_by: "id", sort: "asc" });
-    const readable = new Map(reconciliationProjects(group.full_path, rawProjects).map(project => [project.id, project]));
-    const visible = new Map(projects(group.full_path, rawProjects).map((project) => [project.id, project]));
-    const assigned = new Map<string, Issue>();
+    const readable = new Map<number, ReadableProject>();
+    const visible = new Map<number, Project>();
+    // A burst of already buffered pages can otherwise monopolize the extension host.
+    let sliceStart = performance.now();
+    const yieldTurn = async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      sliceStart = performance.now();
+    };
+    for await (const page of this.pages<unknown>(`groups/${groupId}/projects`, signal,
+      { with_shared: false, include_subgroups: true, order_by: "id", sort: "asc" })) {
+      const batch = classifyProjects(group.full_path, page);
+      for (const project of batch.readable) { readable.set(project.id, project); }
+      for (const project of batch.eligible) { visible.set(project.id, project); }
+      if (performance.now() - sliceStart >= 8) { await yieldTurn(); }
+    }
+    const assigned = new Map<string, IssueSummary>();
     const queue = [...visible.values()];
-    const results = new Map<number, Issue[]>();
+    const results = new Map<number, IssueSummary[]>();
     const stop = new AbortController();
     const active = AbortSignal.any([signal, stop.signal]);
     let cursor = 0;
@@ -226,9 +238,14 @@ export class GitLab {
         const project = queue[cursor++];
         if (!project) { return; }
         try {
-          const payload = await this.pages<unknown>(`projects/${project.id}/issues`, active,
-            { state: "opened", assignee_id: userId, scope: "all", order_by: "created_at", sort: "asc" });
-          results.set(project.id, issues(userId, project.id, payload));
+          // Keep results local until the last page: access can be lost mid-project.
+          const batch: IssueSummary[] = [];
+          for await (const page of this.pages<unknown>(`projects/${project.id}/issues`, active,
+            { state: "opened", assignee_id: userId, scope: "all", order_by: "created_at", sort: "asc" })) {
+            for (const issue of issueSummaries(userId, project.id, page)) { batch.push(issue); }
+            if (performance.now() - sliceStart >= 8) { await yieldTurn(); }
+          }
+          results.set(project.id, batch);
         } catch (error) {
           if (error instanceof GitLabError && error.unavailable) { visible.delete(project.id); continue; }
           stop.abort(error);
@@ -274,7 +291,7 @@ export class GitLab {
   async setReady(userId: number, issue: Pick<Issue, "projectId" | "iid">, ready: boolean,
     signal: AbortSignal): Promise<Issue | undefined> {
     const { data } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal, {},
-      ready ? { add_labels: "symphony:ready" } : { remove_labels: "symphony:ready" }, "PUT");
+      ready ? { add_labels: readyLabel } : { remove_labels: readyLabel }, "PUT");
     return issues(userId, issue.projectId, [data]).find((entry) => entry.iid === issue.iid);
   }
 
@@ -305,11 +322,16 @@ export class GitLab {
   }
 
   async mergeRequests(projectId: number, source: string, target: string, signal: AbortSignal): Promise<MergeRequest[]> {
-    const items = await this.pages<MergeRequest>(`projects/${projectId}/merge_requests`, signal,
-      { state: "all", scope: "all", source_branch: source });
+    const items: MergeRequest[] = [];
     // An open MR to any target occupies the source branch. Retain closed history only for this target.
-    return items.filter(mr => mr.source_project_id === projectId && mr.source_branch === source &&
-      (mr.state === "opened" || (mr.target_project_id === projectId && mr.target_branch === target)));
+    for await (const page of this.pages<MergeRequest>(`projects/${projectId}/merge_requests`, signal,
+      { state: "all", scope: "all", source_branch: source })) {
+      for (const mr of page) {
+        if (mr.source_project_id === projectId && mr.source_branch === source &&
+          (mr.state === "opened" || (mr.target_project_id === projectId && mr.target_branch === target))) { items.push(mr); }
+      }
+    }
+    return items;
   }
 
   async createDraft(projectId: number, source: string, target: string, issue: Issue,

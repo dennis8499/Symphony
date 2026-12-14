@@ -30,13 +30,13 @@
     }
   },
   "scripts": {
-    "build:wasm": "wasm-pack build core --target nodejs --out-dir ../dist/wasm --release --locked",
-    "build:host": "tsc -p tsconfig.json",
-    "build": "npm run build:wasm && npm run build:host",
+    "build:host": "tsc -p tsconfig.json --noEmitOnError",
+    "build": "npm run build:host",
     "test": "npm run build && npm run test:host",
-    "verify": "cargo fmt --manifest-path core/Cargo.toml --check && cargo test --locked --manifest-path core/Cargo.toml && npm test && npm run benchmark:sync",
+    "verify": "npm test && npm run benchmark:sync && npm run benchmark:core",
+    "benchmark:core": "node scripts/benchmark-core.cjs",
     "benchmark:sync": "node scripts/benchmark-sync.cjs",
-    "test:host": "node --test test/host.test.cjs test/management.test.cjs",
+    "test:host": "node --test test/core.test.cjs test/snapshot.test.cjs test/host.test.cjs test/management.test.cjs",
     "test:dashboard": "node scripts/test-dashboard.cjs",
     "test:extension": "node scripts/test-extension.cjs",
     "test:vsix": "node scripts/test-vsix.cjs",

@@ -22,6 +22,8 @@ exports.run = async () => {
   const root = extension.extensionUri.fsPath;
   assert.equal(extension.packageJSON.version, "0.1.4");
   const files = await fs.readdir(path.join(root, "dist"));
+  assert.ok(files.includes("core.js"));
+  assert.ok(files.every(name => name.endsWith(".js") && !/wasm|symphony_core/i.test(name)), "only compiled host modules");
   assert.equal(files.some(name => /sdlc|final-review|runtime\.js|build-broker|delivery\.js|artifacts\.js/i.test(name)), false);
   const { workflowBody } = require(path.join(root, "dist", "codex.js"));
   const cwd = path.dirname(process.env.SYMPHONY_TEST_INSTALLED_RESULT);
@@ -31,6 +33,8 @@ exports.run = async () => {
   await assert.rejects(fs.access(path.join(cwd, "WORKFLOW.md")), {code: "ENOENT"});
   const core = require(path.join(extension.extensionUri.fsPath, "dist", "core.js"));
   assert.equal(core.transition(undefined, { type: "start" }).phase, "running");
+  assert.deepEqual(core.planTick([{ key: "1:2", ready: true, createdAt: "2026" }], true, undefined, 1), { stop: false, next: "1:2" });
+  assert.deepEqual(core.reconciliationProjects("team", [{ id: 7, path_with_namespace: "team/a" }]), [{ id: 7, path: "team/a" }]);
   await fs.writeFile(process.env.SYMPHONY_TEST_INSTALLED_RESULT, "passed");
-  console.log("PASS: installed VSIX activated, verified its bundled workflow and Wasm core.");
+  console.log("PASS: installed VSIX activated, verified its bundled workflow and TypeScript core.");
 };

@@ -20,11 +20,12 @@ async function main() {
       const body = html.match(/<body[^>]*>/)?.[0] ?? "";
       console.log(width, theme, body);
       assert.match(body, /data-probed="true"/);
+      assert.match(body, /data-paging="true"/);
       assert.match(body, /data-overflow="false"/);
       assert.match(body, /data-xss="clean"/);
       if (extra.includes("retry")) {
         assert.ok(html.includes('class="current-indicator">執行中<'));
-        assert.ok(html.includes('data-action="retry"'));
+        assert.match(body, /data-retry="true"/);
       }
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 4 }); }
   }

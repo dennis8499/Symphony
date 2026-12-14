@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Issue } from "./core";
+import type { IssueSummary } from "./core";
 import type { Session } from "./session-manager";
 
 /** Reserve synchronously, before another poll can dispatch this issue. */
@@ -7,7 +7,7 @@ export class DispatchCoordinator {
   constructor(private readonly current: (session: Session) => boolean, private readonly changed: () => void,
     private readonly report: (error: unknown) => void) {}
 
-  async launch(session: Session, issue: Issue, run: (signal: AbortSignal, id: string) => Promise<void>): Promise<void> {
+  async launch(session: Session, issue: IssueSummary, run: (signal: AbortSignal, id: string) => Promise<void>): Promise<void> {
     const { key } = issue;
     const revision = session.connection.revision;
     const valid = () => this.current(session) && session.connection.revision === revision && session.connection.enabled &&

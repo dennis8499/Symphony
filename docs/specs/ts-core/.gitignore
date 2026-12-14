@@ -1,0 +1,4 @@
+# Local reports include the verification tool's absolute installation path.
+/development-spec.md
+/verification/results.json
+/verification/counterexamples.json
