@@ -271,26 +271,6 @@ export class GitLab {
     return { project, issue: verified };
   }
 
-  /** Check a saved waiting issue even when it is outside the visible Group. */
-  async inspectAssignedIssue(userId: number, issue: Pick<Issue, "projectId" | "iid">,
-    signal: AbortSignal): Promise<{ project: Project; issue: Issue } | undefined> {
-    try {
-      const { data: rawProject } = await this.request<unknown>(`projects/${issue.projectId}`, signal);
-      if (!rawProject || typeof rawProject !== "object" || Array.isArray(rawProject)) { throw new Error("Invalid GitLab project response."); }
-      const fullPath = (rawProject as { path_with_namespace?: unknown }).path_with_namespace;
-      if (typeof fullPath !== "string" || !fullPath.includes("/")) { throw new Error("Invalid GitLab project response."); }
-      const namespace = fullPath.slice(0, fullPath.lastIndexOf("/"));
-      const project = projects(namespace, [rawProject]).find((entry) => entry.id === issue.projectId);
-      if (!project) { return undefined; }
-      const { data: rawIssue } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal);
-      const found = issues(userId, issue.projectId, [rawIssue]).find((entry) => entry.iid === issue.iid);
-      return found?.ready ? { project, issue: found } : undefined;
-    } catch (error) {
-      if (error instanceof GitLabError && error.unavailable) { return undefined; }
-      throw error;
-    }
-  }
-
   async setReady(userId: number, issue: Pick<Issue, "projectId" | "iid">, ready: boolean,
     signal: AbortSignal): Promise<Issue | undefined> {
     const { data } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal, {},
@@ -310,11 +290,26 @@ export class GitLab {
     }
   }
 
+  async verifyDispatchBranch(project: Project, source: string, signal: AbortSignal): Promise<void> {
+    if (!project.defaultBranch) { throw new Error("The project needs a default branch before it can be dispatched."); }
+    if (await this.branch(project.id, source, signal)) {
+      throw new Error(`GitLab 已有 ${source} 遠端分支，請先核對後再重試。`);
+    }
+    const requests = await this.mergeRequests(project.id, source, project.defaultBranch, signal);
+    if (requests.some(mr => mr.state === "opened")) {
+      throw new Error(`GitLab 已有來源為 ${source} 的開啟中合併請求，請先核對後再重試。`);
+    }
+    if (requests.length) {
+      throw new Error(`${source} 至 ${project.defaultBranch} 已有關閉或合併的歷史紀錄。請在 GitLab 核對，如需新工作請建立另一張 Issue。`);
+    }
+  }
+
   async mergeRequests(projectId: number, source: string, target: string, signal: AbortSignal): Promise<MergeRequest[]> {
     const items = await this.pages<MergeRequest>(`projects/${projectId}/merge_requests`, signal,
-      { state: "all", scope: "all", source_branch: source, target_branch: target });
-    return items.filter((mr) => mr.source_project_id === projectId && mr.target_project_id === projectId &&
-      mr.source_branch === source && mr.target_branch === target);
+      { state: "all", scope: "all", source_branch: source });
+    // An open MR to any target occupies the source branch. Retain closed history only for this target.
+    return items.filter(mr => mr.source_project_id === projectId && mr.source_branch === source &&
+      (mr.state === "opened" || (mr.target_project_id === projectId && mr.target_branch === target)));
   }
 
   async createDraft(projectId: number, source: string, target: string, issue: Issue,

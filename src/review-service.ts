@@ -1,27 +1,10 @@
 import type { Issue, Project } from "./core";
 import { GitLabError } from "./gitlab";
-import { readReview } from "./delivery";
 import { checkoutIdentity, type ChangedFile, type Checkout, type Review } from "./git";
-import { reviewDigest } from "./final-review";
 import { ApprovalInvalidatedError, PublicationUncertainError, publishDraft, queryDraft, type Publication } from "./publish";
 import type { RunStateStore } from "./run-state-store";
 import type { Session } from "./session-manager";
-import { specForApproval } from "./spec";
-import type { ReviewEvidence, RunRecord } from "./storage";
-
-export function verdict(record?: RunRecord): ReviewEvidence["reviewVerdict"] {
-  const evidence = record?.evidence;
-  if (!record?.review || !evidence || evidence.reviewSha !== record.review.sha) { return "UNKNOWN"; }
-  if (evidence.reviewVerdict === "FAIL") { return "FAIL"; }
-  if (evidence.reviewVerdict !== "PASS" || evidence.version !== 2 || evidence.originalVerdict !== "PASS" ||
-    evidence.finalReview?.verdict !== "PASS" || !Array.isArray(evidence.finalReview.findings) || evidence.finalReview.findings.length ||
-    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(evidence.treeSha ?? "") || evidence.baseSha !== record.review.baseSha ||
-    evidence.target !== record.review.target || evidence.finalDigest !== reviewDigest(evidence) ||
-    !/^[0-9a-f-]{36}$/.test(evidence.runId) ||
-    !/^[0-9a-f]{64}$/.test(evidence.reviewDigest) || !/^[0-9a-f]{64}$/.test(evidence.specDigest) ||
-    evidence.specDigest !== record.sdlc?.approvedSpec?.digest) { return "UNKNOWN"; }
-  return "PASS";
-}
+import type { RunRecord } from "./storage";
 
 export function publicationSummary(project: string, issue: Issue, userId: number, review: Review, files: ChangedFile[],
   opened: ReadonlySet<string>): string {
@@ -31,7 +14,6 @@ export function publicationSummary(project: string, issue: Issue, userId: number
     `分支　symphony/${userId}/${issue.iid} → ${review.target}`,
     `Commit　${review.sha}`,
     `共 ${files.length} 個檔案，已開啟 ${count} 個，未開啟 ${files.length - count} 個`,
-    "審核結論　PASS",
     "檢視完整清單後，請使用編輯器標題列或命令選擇區的「確認發布」。",
     "",
     ...files.map((file) => `${opened.has(file.path) ? "已開啟" : "未開啟"}  ${file.status}  ${JSON.stringify(file.path)}`),
@@ -54,7 +36,7 @@ export function reviewIdentity(session: Session, key: string, record?: RunRecord
   const review = record?.review;
   const { url, user, group, revision } = session.connection;
   return JSON.stringify([session.id, session.managing, url, user.id, group.id, revision, key, record?.revision,
-    record?.job.phase, review?.sha, review?.baseSha, review?.target, record?.evidence?.runId, record?.evidence?.finalDigest]);
+    record?.job.phase, review?.sha, review?.baseSha, review?.target, review?.checkout, review?.treeSha]);
 }
 
 export function checkPublishDelay(record: RunRecord): void {
@@ -72,7 +54,7 @@ export class ReviewService {
     if (session.lifetime.signal.aborted || !record.review || identity !== reviewIdentity(session, key, session.records[key])) {
       throw new Error("請重新開啟目前的 Symphony 審查。");
     }
-    if (!session.managing) { return new Set(); }
+    if (!session.managing || (record.publicationRetryAt ?? 0) > Date.now()) { return new Set(); }
     const viewed = this.viewed.get(session) ?? new Map();
     const previous = viewed.get(key);
     const files: Set<string> = previous?.identity === identity ? previous.files : new Set();
@@ -88,41 +70,34 @@ export class ReviewService {
     checkPublishDelay(record);
     const review = record.review;
     const visible = session.snapshot?.projects.get(issue.projectId);
-    if (!issue.ready || !session.snapshot?.issues.get(key)?.ready || verdict(record) !== "PASS" ||
+    if (!issue.ready || !session.snapshot?.issues.get(key)?.ready ||
         !session.managing || project.id !== issue.projectId || visible?.path !== project.path ||
         visible.defaultBranch !== review.target || project.defaultBranch !== review.target) {
-      throw new Error("發布目標或資格已變更，僅允許本輪審核 PASS 的 Issue。");
+      throw new Error("發布目標或資格已變更，請重新核對目前審查。");
     }
+    await this.verifyCommit(session, checkout, review);
     const files = await session.git.changes(checkout, review, session.lifetime.signal);
     const opened = this.opened(session, key, record);
     if (!files.some(file => opened.has(file.path))) { throw new DiffRequiredError(); }
     const identity = JSON.stringify([reviewIdentity(session, key, record), checkoutIdentity(checkout), session.connection.enabled,
-      project.id, project.path, review.target, record.evidence?.treeSha, issue.iid]);
+      project.id, project.path, review.target, review.treeSha, issue.iid]);
     const summary = publicationSummary(project.path, issue, session.connection.user.id, review, files, opened);
     return Object.freeze({ key, sha: review.sha, projectPath: project.path, identity, summary });
   }
 
-  async requestRework(session: Session, checkout: Checkout, issue: Issue, review: Review): Promise<void> {
-    const record = session.records[issue.key];
-    if (!record || record.job.phase !== "review" || record.review !== review || !issue.ready ||
-      record.publicationPending || record.mr || verdict(record) === "PASS") {
-      throw new Error("僅能重審未通過或缺少有效審核紀錄的待派送 Issue。");
-    }
+  private async verifyCommit(session: Session, checkout: Checkout, review: Review): Promise<void> {
     const signal = session.lifetime.signal;
-    const branch = `symphony/${session.connection.user.id}/${issue.iid}`;
-    if (await session.client.branch(issue.projectId, branch, signal) ||
-      (await session.client.mergeRequests(issue.projectId, branch, review.target, signal)).length) {
-      throw new Error("已有遠端分支或合併請求，請先到 GitLab 核對。");
+    if (this.state.failed) { throw new Error("請先完成復原。"); }
+    try {
+      if (!review.treeSha || review.checkout !== checkoutIdentity(checkout) ||
+          await session.git.commitTree(checkout, review, signal) !== review.treeSha) {
+        throw new ApprovalInvalidatedError();
+      }
+    } catch {
+      signal.throwIfAborted();
+      throw new ApprovalInvalidatedError();
     }
-    await session.git.archive(checkout, review, signal, record.evidence?.treeSha);
-    signal.throwIfAborted();
-    if (session.records[issue.key] !== record || !session.snapshot?.issues.get(issue.key)?.ready) {
-      throw new Error("目前審查已變更，請重新整理。");
-    }
-    const history = [...(record.history ?? []), { review, evidence: record.evidence }];
-    await this.state.move(session, issue.key, { type: "requestRework" },
-      { review: undefined, evidence: undefined, deliveryWarnings: undefined, history,
-        activeRework: { checkout: checkoutIdentity(checkout), sha: review.sha } });
+    if (this.state.failed) { throw new Error("請先完成復原。"); }
   }
 
   async reconcile(session: Session, key: string, approvedSha: string): Promise<Publication> {
@@ -148,25 +123,15 @@ export class ReviewService {
     if (!record || record.publicationPending || record.review !== review) { throw new Error("請核對目前的發布狀態。"); }
     checkPublishDelay(record);
     const signal = session.lifetime.signal;
-    const evidence = record.evidence;
-    const approval = record.sdlc?.approvedSpec;
     const checkApproval = async () => {
-      if (this.state.failed) { throw new Error("請先完成復原。"); }
-      try {
-        if (!approval || !evidence || verdict(record) !== "PASS" ||
-          await session.git.commitTree(checkout, review, signal) !== evidence.treeSha) { throw new ApprovalInvalidatedError(); }
-        const spec = await specForApproval(checkout.path, approval.featureId, approval);
-        const report = await readReview(checkout.path, approval.featureId);
-        if (spec.approval.digest !== evidence.specDigest || report.digest !== evidence.reviewDigest) {
-          throw new ApprovalInvalidatedError();
-        }
-      } catch {
-        signal.throwIfAborted();
+      const current = await session.git.existing(issue);
+      if (!current || current.path !== checkout.path || session.records[key]?.review !== review) {
         throw new ApprovalInvalidatedError();
       }
-      if (this.state.failed) { throw new Error("請先完成復原。"); }
+      await this.verifyCommit(session, current, review);
     };
-    if (!issue.ready || verdict(record) !== "PASS") { throw new Error("僅本輪審核 PASS 的待派送 Issue 才能發布。"); }
+    if (!issue.ready || !session.managing || record.job.phase !== "review" || record.mr ||
+        preview.key !== key || preview.sha !== review.sha) { throw new Error("請重新開啟目前審查。"); }
     const opened = this.opened(session, key, record);
     if (!opened.size || !(await session.git.changes(checkout, review, signal)).some((file) => opened.has(file.path))) {
       throw new DiffRequiredError();
@@ -183,11 +148,8 @@ export class ReviewService {
       const retryAt = error instanceof GitLabError && error.status === 429 ? Date.now() + (error.retryAfter ?? 30_000) : undefined;
       const detail = retryAt ? `GitLab 限流 (429)，請於 ${new Date(retryAt).toLocaleString()} 後重新檢視差異並確認發布。`
         : error instanceof Error ? error.message : "發布未完成。";
-      const invalid = error instanceof ApprovalInvalidatedError ||
-        (error instanceof PublicationUncertainError && error.cause instanceof ApprovalInvalidatedError);
       await this.state.move(session, key, { type: "publishFailed", message: detail }, {
         publicationPending: error instanceof PublicationUncertainError, publicationRetryAt: retryAt,
-        ...(invalid && evidence ? { evidence: { ...evidence, reviewVerdict: "UNKNOWN" as const } } : {}),
       });
       if (retryAt) { throw new Error(detail); }
       throw error;

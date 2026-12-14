@@ -19,7 +19,7 @@ export interface Issue {
   ready: boolean;
 }
 
-export type Phase = "queued" | "running" | "waitingForInput" | "retryWaiting" | "blocked" | "review" | "publishing" | "published" | "noChanges";
+export type Phase = "queued" | "running" | "retryWaiting" | "blocked" | "review" | "publishing" | "published" | "noChanges";
 
 export interface Job {
   phase: Phase;
@@ -29,7 +29,7 @@ export interface Job {
 }
 
 export type JobEvent =
-  | { type: "start" | "awaitInput" | "answerInput" | "pause" | "retry" | "rebuild" | "requestRework" | "recover" | "readyForReview" | "noChanges" | "publish" | "published" }
+  | { type: "start" | "pause" | "retry" | "rebuild" | "recover" | "readyForReview" | "noChanges" | "publish" | "published" }
   | { type: "runFailed"; message: string; transient: boolean; now: number }
   | { type: "publishFailed"; message: string };
 

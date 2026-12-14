@@ -45,9 +45,7 @@ async function main() {
     fileHashes[name] = createHash("sha256").update(await fs.readFile(target)).digest("hex");
   };
   try {
-    const { verifyRuntimePayload } = require(path.join(dist, "runtime.js"));
-    const payload = await verifyRuntimePayload(path.join(dist, "sdlc"));
-    for (const file of ["package.json", "README.md", "LICENSE", "NOTICE", ".vscodeignore",
+    for (const file of ["package.json", "README.md", "WORKFLOW.md", "LICENSE", "NOTICE", ".vscodeignore",
       "media/dashboard.css", "media/dashboard.js", "media/symphony.svg",
       "dist/wasm/symphony_core.js", "dist/wasm/symphony_core_bg.wasm"]) await copy(file);
     const sources = await fs.readdir(path.join(root, "src"), { withFileTypes: true });
@@ -55,8 +53,6 @@ async function main() {
       if (source.isDirectory() || source.isSymbolicLink()) throw new Error("Review the packaging rules for nested host sources.");
       if (source.isFile() && source.name.endsWith(".ts")) await copy(`dist/${source.name.slice(0, -3)}.js`);
     }
-    await copy("dist/sdlc/symphony-runtime-manifest.json");
-    for (const name of Object.keys(payload.manifest.files).sort()) await copy(`dist/sdlc/${name}`);
     const pkg = JSON.parse(await fs.readFile(path.join(root, "package.json"), "utf8"));
     const name = `symphony-gitlab-${pkg.version}-${Date.now()}-${randomUUID().slice(0, 8)}.vsix`;
     const output = path.join(root, name);
@@ -77,7 +73,7 @@ async function main() {
         throw new Error(`Package output changed while creating the VSIX: ${file}`);
       }
     }
-    const record = { generatedBy: "symphony-package-v1", schema: 2, file: name, sha256, runtimeDigest: payload.digest,
+    const record = { generatedBy: "symphony-package-v1", schema: 2, file: name, sha256,
       sourceDigest, files: files.sort(), fileHashes };
     const next = path.join(scratch, "latest.json");
     await fs.writeFile(next, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });

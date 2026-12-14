@@ -1,6 +1,6 @@
 import { transition, type JobEvent } from "./core";
 import type { Session } from "./session-manager";
-import type { RunRecord, SdlcState, Store } from "./storage";
+import type { RunRecord, Store } from "./storage";
 
 export type RecordPatch = Partial<Omit<RunRecord, "job" | "revision">>;
 
@@ -15,7 +15,7 @@ export class RunStateStore {
   private writes = Promise.resolve();
   // Only one publisher can exist. Preserve its known outcome while another issue fences writes.
   private deferredPublication?: { session: Session; key: string; previous: RunRecord; record: RunRecord };
-  failed?: { session: Session; key: string; record: RunRecord; answering?: boolean };
+  failed?: { session: Session; key: string; record: RunRecord };
 
   constructor(private readonly store: Store, private readonly changed: () => void) {}
 
@@ -39,13 +39,11 @@ export class RunStateStore {
   retry(): Promise<void> {
     return this.enqueue(async () => {
       if (!this.failed) { return; }
-      const { session, key, record, answering } = this.failed;
+      const { session, key, record } = this.failed;
       const current = session.records[key];
       if ((current?.revision ?? 0) + 1 === record.revision) {
         // A failed write before sending the request cannot be resumed as an in-flight publisher.
-        const recovered = answering && current?.job.phase === "waitingForInput"
-          ? { ...current, revision: record.revision }
-          : record.job.phase === "publishing"
+        const recovered = record.job.phase === "publishing"
           ? { ...record, job: transition(record.job, { type: "recover" }), publicationPending: Boolean(current?.publicationPending) }
           : record;
         await this.save(session, key, recovered);
@@ -76,28 +74,16 @@ export class RunStateStore {
       let job = old?.job;
       for (const step of Array.isArray(event) ? event : [event]) { job = transition(job, step); }
       if (!job) { throw new Error("An issue transition is required."); }
-      await this.save(session, key, { ...old, ...extra, job, revision: (old?.revision ?? 0) + 1,
-        ...(job.phase === "running" ? {} : { candidateRunId: undefined }) },
-        !Array.isArray(event) && event.type === "answerInput");
+      await this.save(session, key, { ...old, ...extra, job, revision: (old?.revision ?? 0) + 1 });
     });
   }
 
-  saveSdlc(session: Session, key: string, sdlc: SdlcState): Promise<void> {
-    return this.move(session, key, [], { sdlc });
-  }
-
-  private async save(session: Session, key: string, record: RunRecord, answering = false): Promise<void> {
+  private async save(session: Session, key: string, record: RunRecord): Promise<void> {
     try {
       await this.store.saveRecords(session.connection, { ...session.records, [key]: record });
       session.records[key] = record;
     } catch (error) {
-      this.failed = { session, key, record, answering };
-      // A global persistence failure disables answers. Never leave a paused timer holding recovery open.
-      if (session.waiting) {
-        const reason = new Error("狀態儲存失敗，請復原後重新回答。");
-        session.waiting.reject(reason);
-        if (session.active?.key === session.waiting.key) { session.active.stop.abort(reason); }
-      }
+      this.failed = { session, key, record };
       throw error;
     }
   }

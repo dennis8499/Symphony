@@ -12,8 +12,8 @@
   const labels = {
     connect: "連線 GitLab", disconnect: "中斷連線", start: "開始派送", stop: "停止派送", refresh: "重新整理",
     logs: "查看輸出", settings: "設定", markReady: "標記待派送", unmarkReady: "移除待派送標籤", retry: "重試任務",
-    requestRework: "修正並重新審核", reconcile: "核對發布結果",
-    rebuild: "重建審查", review: "審查變更", answerInput: "回覆問題", publish: "檢視發布摘要", openIssue: "在 GitLab 開啟 Issue",
+    reconcile: "核對發布結果",
+    rebuild: "重建審查", review: "審查變更", publish: "檢視發布摘要", openIssue: "在 GitLab 開啟 Issue",
     openWorkspace: "開啟工作目錄", openMr: "開啟合併請求",
     claimManagement: "在此視窗取得管理權", checkManagement: "查看交接進度", releaseManagement: "釋放管理權", confirmRecovery: "確認舊任務已停止",
   };
@@ -81,7 +81,7 @@
     card.append(top);
     if (issue.detail) { card.append(el("p", "issue-detail", issue.detail)); }
     const actions = el("div", "issue-actions");
-    const primary = ["answerInput", "review", "reconcile", "requestRework", "rebuild", "publish", "retry", issue.ready ? "unmarkReady" : "markReady"]
+    const primary = ["review", "reconcile", "rebuild", "publish", "retry", issue.ready ? "unmarkReady" : "markReady"]
       .filter((action) => issue.actions.includes(action)).slice(0, 3);
     for (const action of primary) { actions.append(button(action, issue.key, { issue: `#${issue.iid} ${issue.title}` })); }
     const other = issue.actions.filter((action) => !primary.includes(action));
@@ -191,7 +191,7 @@
       queued: state.issues.filter((issue) => issue.ready && (!issue.phase || issue.phase === "queued" || issue.phase === "retryWaiting")).length,
       running: state.issues.filter((issue) => issue.phase === "running").length,
       review: state.issues.filter((issue) => issue.phase === "review").length,
-      attention: state.issues.filter((issue) => issue.phase === "blocked" || issue.phase === "waitingForInput").length,
+      attention: state.issues.filter((issue) => issue.phase === "blocked").length,
     };
     const metrics = el("div", "metrics");
     metrics.setAttribute("role", "group");
@@ -205,7 +205,7 @@
     const active = state.issues.find((issue) => issue.key === state.activeIssue) || state.issues.find((issue) => issue.phase === "running");
     if (active) {
       const currentTask = el("div", "current-task");
-      currentTask.append(el("span", "current-indicator", active.phase === "waitingForInput" ? "等待回覆" : "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
+      currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
         el("span", "current-project", active.project));
       running.append(currentTask);
     } else { running.append(el("p", "empty-compact", "目前沒有執行中的任務。")); }

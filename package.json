@@ -2,7 +2,7 @@
   "name": "symphony-gitlab",
   "displayName": "Symphony for GitLab",
   "description": "讓 Codex 處理 GitLab Issue，審查變更後發布草稿合併請求。",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "symphony-local",
   "license": "Apache-2.0",
   "engines": {
@@ -32,20 +32,18 @@
   "scripts": {
     "build:wasm": "wasm-pack build core --target nodejs --out-dir ../dist/wasm --release --locked",
     "build:host": "tsc -p tsconfig.json",
-    "build:sdlc": "node scripts/stage-sdlc.cjs",
-    "build": "npm run build:wasm && npm run build:host && npm run build:sdlc",
-    "test": "npm run build && npm run test:host && npm run test:sdlc",
+    "build": "npm run build:wasm && npm run build:host",
+    "test": "npm run build && npm run test:host",
     "verify": "cargo fmt --manifest-path core/Cargo.toml --check && cargo test --locked --manifest-path core/Cargo.toml && npm test && npm run benchmark:sync",
     "benchmark:sync": "node scripts/benchmark-sync.cjs",
     "test:host": "node --test test/host.test.cjs test/management.test.cjs",
-    "test:sdlc": "node --test CodexSDLC/symphony/runtime.test.cjs",
-    "test:sdlc:live": "node --test --test-concurrency=1 test/runtime.live.test.cjs test/build-sandbox.live.test.cjs test/session.live.test.cjs test/model.live.test.cjs test/resume.live.test.cjs test/full-session.live.test.cjs test/mcp.live.test.cjs",
     "test:dashboard": "node scripts/test-dashboard.cjs",
     "test:extension": "node scripts/test-extension.cjs",
     "test:vsix": "node scripts/test-vsix.cjs",
     "test:gitlab:container": "node scripts/test-gitlab-container.cjs",
     "test:gitlab": "node --test test/gitlab.live.test.cjs",
-    "package": "node scripts/package.cjs"
+    "package": "node scripts/package.cjs",
+    "test:codex:live": "node --test test/codex.live.test.cjs"
   },
   "contributes": {
     "commands": [
@@ -103,34 +101,6 @@
         "title": "重試任務",
         "category": "Symphony",
         "icon": "$(debug-restart)"
-      },
-      {
-        "command": "symphony.answerInput",
-        "title": "回覆 SDLC 問題",
-        "category": "Symphony",
-        "icon": "$(comment-discussion)"
-      },
-      {
-        "command": "symphony.configureSdlcAgent",
-        "title": "設定 SDLC 代理模型與推理深度",
-        "category": "Symphony"
-      },
-      {
-        "command": "symphony.sdlcDiagnostics",
-        "title": "檢查 SDLC 執行環境",
-        "category": "Symphony"
-      },
-      {
-        "command": "symphony.storage",
-        "title": "預覽及清理本機文件版本",
-        "category": "Symphony",
-        "icon": "$(database)"
-      },
-      {
-        "command": "symphony.requestRework",
-        "title": "修正並重新審核",
-        "category": "Symphony",
-        "icon": "$(request-changes)"
       },
       {
         "command": "symphony.reconcile",
@@ -217,34 +187,6 @@
           "scope": "application",
           "default": "",
           "description": "GitLab 伺服器的 PEM CA 憑證檔案絕對路徑。留空時使用系統信任設定。"
-        },
-        "symphony.sdlc.pwshPath": {
-          "type": "string",
-          "scope": "application",
-          "default": "",
-          "description": "PowerShell 7 執行檔絕對路徑；留空時從 PATH 尋找。Windows 沙箱需要非 Microsoft Store 版。"
-        },
-        "symphony.sdlc.reviewMaxRounds": {
-          "type": "integer",
-          "scope": "application",
-          "minimum": 1,
-          "maximum": 5,
-          "default": 3,
-          "description": "SDLC 審核修正輪數預設值；專案 sdlc.config.json 可覆寫。"
-        },
-        "symphony.sdlc.agentModels": {
-          "type": "object",
-          "scope": "application",
-          "default": {},
-          "additionalProperties": { "type": "string" },
-          "description": "各 SDLC 代理的預設模型；鍵使用 sa-analyst、implementer、reviewer 或 orchestrator，inherit 代表沿用 Codex 設定。"
-        },
-        "symphony.sdlc.agentEfforts": {
-          "type": "object",
-          "scope": "application",
-          "default": {},
-          "additionalProperties": { "type": "string", "enum": ["inherit", "low", "medium", "high", "xhigh", "max", "ultra"] },
-          "description": "各 SDLC 代理的預設推理深度；專案明確設定優先。"
         }
       }
     },
@@ -377,11 +319,6 @@
           "command": "symphony.settings",
           "when": "view == symphony.issues",
           "group": "connection@4"
-        },
-        {
-          "command": "symphony.sdlcDiagnostics",
-          "when": "view == symphony.issues",
-          "group": "connection@6"
         }
       ],
       "view/item/context": [
@@ -404,16 +341,6 @@
           "command": "symphony.retry",
           "when": "view == symphony.issues && viewItem =~ /(^|:)retry(:|$)/",
           "group": "inline@2"
-        },
-        {
-          "command": "symphony.answerInput",
-          "when": "view == symphony.issues && viewItem =~ /(^|:)answerInput(:|$)/",
-          "group": "inline@1"
-        },
-        {
-          "command": "symphony.requestRework",
-          "when": "view == symphony.issues && viewItem =~ /(^|:)requestRework(:|$)/",
-          "group": "1_work@1"
         },
         {
           "command": "symphony.reconcile",

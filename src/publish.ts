@@ -5,7 +5,7 @@ import { GitLab, GitLabError, type MergeRequest } from "./gitlab";
 export interface Publication { iid: number; url: string; state: string; }
 
 export class ApprovalInvalidatedError extends Error {
-  constructor() { super("審核、規格或候選版本無法核對，請重新審核。若已推送分支，請先在 GitLab 核對並處理。"); }
+  constructor() { super("審查 commit、基底或工作目錄已變更，請核對後重新檢視差異。若已推送分支，請先在 GitLab 核對並處理。"); }
 }
 
 export class PublicationUncertainError extends Error {
@@ -93,8 +93,10 @@ export async function publishDraft(client: GitLab, git: Pick<Git, "push">, group
         checking = true;
         const latest = await verify();
         if (client.repoUrl(latest.project) !== remote) { throw new Error("The GitLab project URL changed before pushing."); }
+        if (await lookup()) { return false; }
         await options.checkApproval?.();
         checking = false;
+        return true;
       });
     } catch (error) {
       signal.throwIfAborted();

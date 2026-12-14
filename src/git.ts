@@ -9,11 +9,11 @@ import type { Issue, Project } from "./core";
 const reviewRef = "refs/symphony/review";
 const validSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
-export interface Checkout { path: string; baseSha: string; target: string; id?: string; }
+export interface Checkout { path: string; baseSha: string; target: string; id: string; }
 export function checkoutIdentity(checkout: Checkout): string {
-  return JSON.stringify([checkout.id ?? "legacy", checkout.baseSha, checkout.target]);
+  return JSON.stringify([checkout.id, checkout.baseSha, checkout.target]);
 }
-export interface Review { baseSha: string; sha: string; target: string; }
+export interface Review { baseSha: string; sha: string; target: string; treeSha: string; checkout: string; }
 export interface ChangedFile { status: string; path: string; }
 
 export function within(parent: string, file: string): boolean {
@@ -133,7 +133,7 @@ export class Git {
     const checkout = await realpath(path.join(managed, "repo"));
     if (!within(managed, checkout)) { throw new Error("The issue checkout is outside its working directory."); }
     const info = JSON.parse(await readFile(path.join(managed, "checkout.json"), "utf8")) as Omit<Checkout, "path">;
-    if (!validSha.test(info.baseSha) || !info.target) { throw new Error("The issue checkout metadata is invalid."); }
+    if (!info.id || !validSha.test(info.baseSha) || !info.target) { throw new Error("The issue checkout metadata is invalid."); }
     return { ...info, path: checkout };
   }
 
@@ -174,48 +174,20 @@ export class Git {
     }
   }
 
-  async trackedReports(checkout: Checkout, names: string[], signal: AbortSignal): Promise<Set<string>> {
-    const files = new Set<string>();
-    for (let i = 0; i < names.length; i += 16) {
-      const paths = names.slice(i, i + 16).map(name => `:(literal)${name}`);
-      for (const args of [["ls-tree", "-r", "--name-only", "-z", checkout.baseSha], ["ls-files", "--cached", "-z"]]) {
-        const result = await this.run(checkout.path, [...args, "--", ...paths], signal);
-        for (const name of result.toString().split("\0")) { if (name) { files.add(name); } }
-      }
-    }
-    return files;
-  }
-
-  async reviewTree(checkout: Checkout, signal: AbortSignal, localTools: string[] = [], testResults: string[] = []): Promise<string | null> {
+  async reviewTree(checkout: Checkout, signal: AbortSignal): Promise<string | null> {
     const parent = await realpath(this.root);
     const temporary = await mkdtemp(path.join(parent, ".snapshot-"));
     const indexFile = path.join(temporary, "index");
     try {
-      // A separate index preserves existing staging and keeps SDLC documents and known tooling local.
-      if (localTools.some((name) => !/^(?:\.codex|\.agents)\/(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\0]+$/.test(name))) {
-        throw new Error("Invalid local SDLC tool path.");
-      }
-      const resultPaths = testResults.map((name) => name.replace(/\\/g, "/"));
-      if (resultPaths.some((name) => !name || path.posix.isAbsolute(name) || /^[A-Za-z]:/.test(name) || name.includes("\0") ||
-        !/\.(?:trx|xml)$/i.test(name) || name.split("/").some((part) => !part || part === "." || part === ".."))) {
-        throw new Error("Invalid local SDLC test result path.");
-      }
+      // Stage the working tree in a private index without disturbing the user's staging.
       const unresolved = await this.run(checkout.path, ["ls-files", "--unmerged", "-z"], signal);
       if (unresolved.length) { throw new Error("Resolve the Git index conflicts before preparing a review."); }
       const staged = (await this.run(checkout.path, ["diff", "--cached", "--diff-filter=A", "--name-only", "--no-renames", "-z",
         checkout.baseSha, "--"], signal)).toString("utf8").split("\0").filter(Boolean);
       await this.run(checkout.path, ["read-tree", checkout.baseSha], signal, { indexFile });
-      if ((await this.trackedReports(checkout, resultPaths, signal)).size) {
-        throw new Error("An SDLC test result would hide a tracked project file from review.");
-      }
-      const paths = [".", ":(exclude)bdd-docs", ":(exclude)bdd-docs/**", ":(exclude)sdlc.config.json",
-        ...[...localTools, ...resultPaths].map((name) => `:(exclude,literal)${name}`)];
-      await this.run(checkout.path, ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], signal,
-        { indexFile, input: Buffer.from(paths.join("\0") + "\0") });
-      const excluded = new Set([...localTools, ...resultPaths, "sdlc.config.json"]);
+      await this.run(checkout.path, ["add", "-A", "--", "."], signal, { indexFile });
       const additions: string[] = [];
       for (const name of staged) {
-        if (name === "bdd-docs" || name.startsWith("bdd-docs/") || excluded.has(name)) { continue; }
         if (!name || path.posix.isAbsolute(name) || name.includes("\0") || name.split("/").some((part) => !part || part === "." || part === "..")) {
           throw new Error("Invalid staged project file path.");
         }
@@ -245,15 +217,13 @@ export class Git {
   }
 
   async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal,
-    localTools: string[] = [], testResults: string[] = [], checkedTree?: string | null,
     beforeRef?: (review: Review) => Promise<void>): Promise<Review | undefined> {
-    const tree = await this.reviewTree(checkout, signal, localTools, testResults);
-    if (checkedTree !== undefined && tree !== checkedTree) { throw new Error("交付檢查期間程式碼有變更，請重新審核。"); }
+    const tree = await this.reviewTree(checkout, signal);
     if (!tree) { return undefined; }
     const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,
       "-m", `Symphony: ${issue.title.replace(/[\r\n]+/g, " ").slice(0, 200)}`], signal, { identity: user })).toString().trim();
     if (!validSha.test(sha)) { throw new Error("Git returned an invalid review commit."); }
-    const review = { baseSha: checkout.baseSha, sha, target: checkout.target };
+    const review = { baseSha: checkout.baseSha, sha, target: checkout.target, treeSha: tree, checkout: checkoutIdentity(checkout) };
     await beforeRef?.(review);
     signal.throwIfAborted();
     await this.run(checkout.path, ["update-ref", "--no-deref", reviewRef, sha], signal);
@@ -274,6 +244,8 @@ export class Git {
   }
 
   async commitTree(checkout: Checkout, review: Review, signal: AbortSignal): Promise<string> {
+    const ref = (await this.run(checkout.path, ["for-each-ref", "--format=%(refname) %(objectname)%(symref)", reviewRef], signal)).toString().trim();
+    if (ref !== `${reviewRef} ${review.sha}`) { throw new Error("審查參照已變更，請先核對本機 commit。"); }
     return this.inspectCommit(checkout, review, reviewRef, signal);
   }
 
@@ -282,21 +254,19 @@ export class Git {
     const result = await this.run(checkout.path, ["show", "--no-patch", "--format=%H%n%T%n%P", ref, "--"], signal)
       .catch(() => { signal.throwIfAborted(); throw new Error(`請先還原本機審查 commit ${review.sha}，工作目錄已保留。`); });
     const [commit, tree, parent, extra] = result.toString().trim().split(/\r?\n/);
-    if (commit !== review.sha || !tree || !validSha.test(tree) || parent !== review.baseSha || extra !== undefined) {
-      throw new Error(`審查 commit ${review.sha} 或基底已變更，請重新審核。`);
+    if (commit !== review.sha || !tree || !validSha.test(tree) || tree !== review.treeSha || parent !== review.baseSha || extra !== undefined) {
+      throw new Error(`審查 commit ${review.sha} 或基底已變更，請重新審查。`);
     }
     return tree;
   }
 
-  async reviewPatch(checkout: Checkout, review: Review, signal: AbortSignal): Promise<string> {
-    this.verifyReview(checkout, review);
-    const bytes = await this.run(checkout.path, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
-      "--binary", "--full-index", review.baseSha, review.sha, "--"], signal);
-    const diff = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    if (!diff || /^GIT binary patch$/m.test(diff) || diff.includes("\0")) {
-      throw new Error("唯讀終審無法完整讀取差異。");
-    }
-    return diff;
+  /** A crash may have persisted the commit before updating its live ref. Never replace a different ref. */
+  async restoreReview(checkout: Checkout, review: Review, signal: AbortSignal): Promise<void> {
+    await this.archive(checkout, review, signal);
+    try {
+      await this.run(checkout.path, ["update-ref", "--no-deref", reviewRef, review.sha, "0".repeat(review.sha.length)], signal);
+    } catch { signal.throwIfAborted(); } // An existing ref is acceptable only if it matches exactly.
+    await this.commitTree(checkout, review, signal);
   }
 
   async changes(checkout: Checkout, review: Review, signal: AbortSignal): Promise<ChangedFile[]> {
@@ -320,13 +290,14 @@ export class Git {
   }
 
   private verifyReview(checkout: Checkout, review: Review): void {
-    if (!validSha.test(review.sha) || review.baseSha !== checkout.baseSha || review.target !== checkout.target) {
+    if (!validSha.test(review.sha) || !validSha.test(review.treeSha) || review.checkout !== checkoutIdentity(checkout) ||
+        review.baseSha !== checkout.baseSha || review.target !== checkout.target) {
       throw new Error("The review commit does not match the issue checkout.");
     }
   }
 
   async push(checkout: Checkout, review: Review, remote: string, branch: string, header: string, signal: AbortSignal,
-    beforePush?: () => Promise<void>): Promise<void> {
+    shouldPush?: () => Promise<boolean>): Promise<void> {
     this.verifyReview(checkout, review);
     if (!/^symphony\/[1-9]\d*\/[1-9]\d*$/.test(branch)) { throw new Error("Invalid Symphony branch name."); }
     const staged = await mkdtemp(path.join(this.root, ".push-"));
@@ -337,7 +308,7 @@ export class Git {
       const actual = (await this.run(staged, ["rev-parse", "FETCH_HEAD"], signal)).toString().trim();
       if (actual !== review.sha) { throw new Error("The reviewed commit changed before publishing."); }
       const ref = `refs/heads/${branch}`;
-      await beforePush?.();
+      if (shouldPush && !await shouldPush()) { return; }
       signal.throwIfAborted();
       try {
         await this.run(staged, ["push", `--force-with-lease=${ref}:`, "--", remote, `${review.sha}:${ref}`], signal, { header, remote });

@@ -12,7 +12,6 @@ const { GitLab } = require("../dist/gitlab");
 const { Git } = require("../dist/git");
 const codex = require("../dist/codex");
 const { Store, ProfileLock, accountKey, profilePipe, profileEndpoint } = require("../dist/storage");
-const { writeSdlcDocument, specForApproval } = require("../dist/spec");
 
 const origin = "https://gitlab.example.test/";
 const user = { id: 3, username: "dev", name: "Developer", email: "dev@example.test" };
@@ -25,11 +24,6 @@ function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
-}
-
-async function approveFixtureSpec(checkout, options) {
-  await writeSdlcDocument(checkout, "fixture-task/spec.md", "# Approved fixture\n");
-  await options.onSpecApproved((await specForApproval(checkout, "fixture-task")).approval);
 }
 
 async function until(predicate, timeout = 5000) {
@@ -46,11 +40,12 @@ async function fixture(t, connected = false) {
   const secrets = { get: async (key) => values.get(key), store: async (key, value) => values.set(key, value),
     delete: async (key) => values.delete(key) };
   const stores = [new Store(dir), new Store(dir)];
-  const create = (store) => new Controller(store, secrets, () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {}, "");
+  const create = (store) => new Controller(store, secrets, () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {});
   const [first, second] = stores.map(create);
   t.after(async () => { await Promise.allSettled([first.close(), second.close()]); await rm(dir, { recursive: true, force: true }); });
   if (connected) {
-    t.mock.method(Git.prototype, "reviewTree", async () => "e".repeat(40));
+    t.mock.method(GitLab.prototype, "branch", async () => undefined);
+    t.mock.method(GitLab.prototype, "mergeRequests", async () => []);
     t.mock.method(GitLab.prototype, "user", async () => user);
     t.mock.method(GitLab.prototype, "group", async () => group);
     t.mock.method(GitLab.prototype, "snapshot", async () => ({ group, projects: new Map([[8, project]]),
@@ -74,7 +69,7 @@ test("local HTTP connection and restoration do not require an unrelated TLS CA f
   assert.equal(first.view().connection.url, "http://127.0.0.1:8930/");
   assert.equal(first.view().hasSession, true);
   await first.close();
-  const reopened = new Controller(stores[0], secrets, settings, () => true, () => {}, () => {}, "");
+  const reopened = new Controller(stores[0], secrets, settings, () => true, () => {}, () => {});
   t.after(() => reopened.close());
   await reopened.init();
   assert.equal(reopened.view().connection.url, "http://127.0.0.1:8930/");
@@ -182,27 +177,6 @@ test("waiting keeps the running task alive, releases after completion and requir
   await until(() => !first.view().owner);
   assert.equal(second.view().owner, false);
   assert.equal((await second.claimManagement()).kind, "acquired");
-});
-
-test("an owner can answer the active question while waiting to hand over", async (t) => {
-  const { first, second } = await fixture(t, true);
-  const session = first.session;
-  const { transition } = require("../dist/core");
-  session.records[issue.key] = { job: transition(undefined, { type: "start" }), sdlc: { runtime: {} } };
-  const stop = new AbortController();
-  const question = [{ id: "answer", header: "確認", question: "Continue?", isSecret: false, options: [] }];
-  const pending = first.runner().askOperator(session, issue.key, "question", question, undefined, { save: async () => {} },
-    { path: "fixture", baseSha: "a".repeat(40) }, stop.signal);
-  const done = pending.finally(() => { if (first.session === session) { session.active = undefined; } });
-  session.active = { key: issue.key, stop, done };
-  await until(() => first.pendingInput(issue.key));
-  const claim = await second.claimManagement();
-  assert.equal((await second.claimManagement("wait", claim)).kind, "waiting");
-  assert.equal(first.view().draining, true);
-  assert.ok(require("../dist/ui").issueModel(first.view(), issue).actions.includes("answerInput"));
-  await first.answerInput(issue.key, first.pendingInput(issue.key).id, { answer: "yes" });
-  assert.deepEqual(await pending, { answer: "yes" });
-  await until(() => !first.view().owner);
 });
 
 test("a third window opened during handover can claim once the owner releases", async (t) => {
@@ -491,25 +465,6 @@ test("T23 failed ownership release keeps an enabled owner's lease durable", asyn
   assert.equal(await stores[0].dispatchLease(), true);
 });
 
-test("T31 handoff cannot acknowledge a guarded run just because a waiting record was retried", async t => {
-  const { first, second, stores } = await fixture(t, true);
-  const session = first.session;
-  const guard = {id:randomUUID(), account:accountKey(session.connection), issue:issue.key};
-  await stores[0].saveRunGuard(guard);
-  first.recovery = guard;
-  await first.state.move(session, issue.key, {type:"start"});
-  const fail = t.mock.method(stores[0], "saveRecords", async () => {throw Error("disk full");});
-  await assert.rejects(first.state.move(session, issue.key, {type:"awaitInput"},
-    {sdlc:{pending:{id:"durable",kind:"spec",groupId:group.id},threadId:"thread",stage:"analysis",runtime:{}}}));
-  fail.mock.restore();
-  await first.releaseManagement();
-  await second.claimManagement();
-  assert.equal(second.view().recovering,issue.key);
-  assert.equal(second.view().records[issue.key].sdlc.pending.id,"durable");
-  await second.confirmRecovery();
-  assert.equal(await stores[0].runGuard(),null);
-});
-
 test("T32 closing the outgoing window cannot clear the next window's lease", async t => {
   const {first, second, stores} = await fixture(t, true);
   for (const app of [first, second]) t.mock.method(app, "launch", () => {});
@@ -558,7 +513,8 @@ test("an interrupted task blocks dispatch until the user confirms recovery", asy
   await first.confirmRecovery();
   assert.equal(await stores[0].runGuard(), null);
   assert.equal(first.view().recovering, undefined);
-  assert.deepEqual(launched, [issue.key]);
+  assert.deepEqual(launched, []);
+  assert.equal(first.view().records[issue.key].job.phase, "blocked");
 });
 
 test("management cannot be claimed before the initial recovery state has loaded", async (t) => {
@@ -687,210 +643,6 @@ test("the run marker exists while Codex is working and is cleared after the resu
   assert.equal((await stores[0].records(first.view().connection))[issue.key].job.phase, "noChanges");
 });
 
-test("SDLC waits for an identified human answer and runs delivery checks before creating a review", async (t) => {
-  const { first, stores, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const sessionRunner = require("../dist/sdlc-session");
-  const delivery = require("../dist/delivery");
-  const checkoutPath = path.join(dir, "fixture-checkout", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture-sdlc";
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(runtime, "prepareSdlcRuntime", async () => ({ root: "fixture-runtime", configFile: "fixture-config",
-    pwsh: "fixture-pwsh", digest: "fixture", integrity: {}, configDigest: "fixture", config: { review: { maxRounds: 3 }, agents: {} } }));
-  t.mock.method(runtime, "verifyAppliedRuntime", async (value) => value);
-  const enteredDelivery = deferred();
-  const allowDelivery = deferred();
-  t.mock.method(sessionRunner, "runSdlcSession", async (_exe, _cwd, _prompt, _signal, _log, options) => {
-    await options.onThread("thread-1", "analysis");
-    const answer = await options.onQuestion({ threadId: "thread-1", turnId: "turn-1", questions: [
-      { id: "decision", header: "確認", question: "是否繼續？", isSecret: true, options: [] },
-    ] });
-    assert.equal(answer.decision, "sensitive-answer");
-    await approveFixtureSpec(checkoutPath, options);
-    return { status: "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] };
-  });
-  t.mock.method(delivery, "deliveryCheck", async () => { enteredDelivery.resolve(); await allowDelivery.promise; });
-  let snapshots = 0;
-  t.mock.method(Git.prototype, "snapshot", async () => { snapshots++; return undefined; });
-  const running = first.runIssue(first.session, issue, new AbortController().signal);
-  await until(() => first.pendingInput(issue.key));
-  const question = first.pendingInput(issue.key);
-  assert.equal(question.stale, false);
-  assert.equal(first.view().records[issue.key].job.phase, "waitingForInput");
-  await assert.rejects(first.answerInput(issue.key, "stale-id", { decision: "sensitive-answer" }), /question has changed/);
-  await first.answerInput(issue.key, question.id, { decision: "sensitive-answer" });
-  await enteredDelivery.promise;
-  assert.equal(snapshots, 0);
-  const saved = await stores[0].records(first.view().connection);
-  assert.equal(JSON.stringify(saved).includes("sensitive-answer"), false);
-  allowDelivery.resolve();
-  await running;
-  assert.equal(snapshots, 1);
-  assert.equal(first.view().records[issue.key].job.phase, "noChanges");
-});
-
-test("an interrupted SDLC question is reissued on the saved thread without reusing an approval", async (t) => {
-  const { first, stores, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const sessionRunner = require("../dist/sdlc-session");
-  const delivery = require("../dist/delivery");
-  const checkoutPath = path.join(dir, "restart-checkout", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture-sdlc";
-  const prepared = { root: "fixture-runtime", configFile: "fixture-config", pwsh: "fixture-pwsh", digest: "fixture",
-    integrity: {}, configDigest: "fixture", config: { review: { maxRounds: 3 }, agents: {} } };
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(Git.prototype, "snapshot", async () => undefined);
-  t.mock.method(runtime, "prepareSdlcRuntime", async () => prepared);
-  let failResumeValidation = true;
-  t.mock.method(runtime, "verifyAppliedRuntime", async () => {
-    if (failResumeValidation) { failResumeValidation = false; throw new Error("resume preflight failed"); }
-    return prepared;
-  });
-  t.mock.method(delivery, "deliveryCheck", async () => {});
-  let runs = 0;
-  t.mock.method(sessionRunner, "runSdlcSession", async (_exe, _cwd, _prompt, _signal, _log, options) => {
-    runs++;
-    if (runs === 2) {
-      assert.equal(options.threadId, "thread-1");
-      assert.match(options.resumeInput, /重新提出/);
-    }
-    await options.onThread("thread-1", "analysis");
-    await options.onQuestion({ threadId: "thread-1", turnId: `turn-${runs}`, questions: [
-      { id: "approve", header: "確認", question: "是否繼續？", isSecret: false, options: [] },
-    ] });
-    await approveFixtureSpec(checkoutPath, options);
-    return { status: "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] };
-  });
-  const stop = new AbortController();
-  const running = first.runIssue(first.session, issue, stop.signal);
-  await until(() => first.pendingInput(issue.key));
-  const original = first.pendingInput(issue.key);
-  const entered = deferred(), complete = deferred();
-  const save = stores[0].saveRecords.bind(stores[0]);
-  const stalled = t.mock.method(stores[0], "saveRecords", async (...args) => {
-    entered.resolve(); await complete.promise; return save(...args);
-  });
-  const answering = first.answerInput(issue.key, original.id, { approve: "yes" });
-  await entered.promise;
-  stop.abort(new Error("restart"));
-  await until(() => !first.session.waiting);
-  complete.resolve();
-  await assert.rejects(answering, /重新回答/);
-  await running;
-  stalled.mock.restore();
-  const interrupted = (await stores[0].records(first.session.connection))[issue.key];
-  assert.equal(interrupted.job.phase, "waitingForInput");
-  assert.equal(interrupted.sdlc.pending.groupId, group.id);
-  assert.equal(await stores[0].runGuard(), null);
-  assert.equal(first.pendingInput(issue.key).stale, true);
-  await first.setEnabled(true);
-  await first.answerInput(issue.key, original.id);
-  await until(() => !first.session.active);
-  assert.equal(first.pendingInput(issue.key).id, original.id);
-  assert.equal(first.pendingInput(issue.key).stale, true);
-  assert.equal(first.view().status, "resume preflight failed");
-  await first.answerInput(issue.key, original.id);
-  await until(() => first.pendingInput(issue.key)?.stale === false && first.pendingInput(issue.key).id !== original.id);
-  const renewed = first.pendingInput(issue.key);
-  await assert.rejects(first.answerInput(issue.key, original.id, { approve: "yes" }), /question has changed/);
-  await first.answerInput(issue.key, renewed.id, { approve: "yes" });
-  await until(() => !first.session.active);
-  assert.equal(first.view().records[issue.key].job.phase, "noChanges");
-  assert.equal(runs, 2);
-});
-
-test("an approved analysis question is cleared when implementation starts", async (t) => {
-  const { first, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const runner = require("../dist/sdlc-session");
-  const checkoutPath = path.join(dir, "approved-analysis", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture-sdlc";
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(runtime, "prepareSdlcRuntime", async () => ({ root: "fixture", digest: "fixture", integrity: {}, config: {} }));
-  t.mock.method(runtime, "verifyAppliedRuntime", async (value) => value);
-  t.mock.method(runner, "runSdlcSession", async (_exe, _cwd, _prompt, _signal, _log, options) => {
-    await options.onThread("analysis-thread", "analysis");
-    await writeSdlcDocument(checkoutPath, "fixture-task/spec.md", "# Approved fixture\n");
-    const candidate = await specForApproval(checkoutPath, "fixture-task");
-    assert.equal(await options.onSpecApproval(candidate.approval, candidate.details), true);
-    await options.onSpecApproved(candidate.approval);
-    await options.onThread("implementation-thread", "implementation");
-    throw new Error("implementation stopped");
-  });
-  const running = first.runIssue(first.session, issue, new AbortController().signal);
-  await until(() => first.pendingInput(issue.key)?.kind === "spec");
-  const pending = first.pendingInput(issue.key);
-  await first.answerInput(issue.key, pending.id, { spec: "批准本次" });
-  await running;
-  assert.equal(first.view().records[issue.key].job.phase, "blocked");
-  assert.equal(first.pendingInput(issue.key), undefined);
-  assert.equal(first.view().records[issue.key].sdlc.analysisThreadId, "analysis-thread");
-});
-
-test("a runner exit makes its outstanding question stale instead of accepting a lost answer", async (t) => {
-  const { first, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const runner = require("../dist/sdlc-session");
-  const checkoutPath = path.join(dir, "runner-exit", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture";
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(runtime, "prepareSdlcRuntime", async () => ({ root: "fixture", integrity: {}, config: {} }));
-  t.mock.method(runtime, "verifyAppliedRuntime", async (value) => value);
-  const fail = deferred();
-  t.mock.method(runner, "runSdlcSession", async (_exe, _cwd, _prompt, _signal, _log, options) => {
-    await options.onThread("thread-1", "analysis");
-    void options.onQuestion({ threadId: "thread-1", turnId: "turn-1", questions: [
-      { id: "q", header: "確認", question: "Continue?", isSecret: false, options: [] },
-    ] }).catch(() => {});
-    await fail.promise;
-    throw new Error("runner exited");
-  });
-  const running = first.runIssue(first.session, issue, new AbortController().signal);
-  await until(() => first.pendingInput(issue.key)?.stale === false);
-  fail.resolve();
-  await running;
-  assert.equal(first.pendingInput(issue.key).stale, true);
-  assert.equal(first.session.waiting, undefined);
-  assert.equal(first.view().records[issue.key].job.phase, "waitingForInput");
-});
-
-test("resuming a question retains its durable pending record until it is reissued", async (t) => {
-  const { first, stores } = await fixture(t, true);
-  const started = deferred();
-  const release = deferred();
-  const { transition } = require("../dist/core");
-  const waiting = transition(transition(undefined, { type: "start" }), { type: "awaitInput" });
-  first.session.records[issue.key] = { job: waiting, sdlc: { runtime: {}, threadId: "old-thread",
-    pending: { id: "old-question", kind: "question" } } };
-  await stores[0].saveRecords(first.session.connection, first.session.records);
-  t.mock.method(codex, "findCodex", async () => { started.resolve(); await release.promise; throw new Error("preflight stopped"); });
-  const running = first.runIssue(first.session, issue, new AbortController().signal, true);
-  await started.promise;
-  const saved = (await stores[0].records(first.session.connection))[issue.key];
-  assert.equal(saved.job.phase, "waitingForInput");
-  assert.equal(saved.sdlc.pending.id, "old-question");
-  assert.equal(saved.sdlc.threadId, "old-thread");
-  release.resolve();
-  await running;
-  assert.equal(first.pendingInput(issue.key).id, "old-question");
-});
-
 test("confirming recovery replays a failed state write and releases the dispatch fence", async (t) => {
   const { first, stores } = await fixture(t, true);
   const original = stores[0].saveRecords.bind(stores[0]);
@@ -905,182 +657,7 @@ test("confirming recovery replays a failed state write and releases the dispatch
   await first.confirmRecovery();
   assert.equal(first.failedWrite, undefined);
   assert.equal(first.recovery, null);
-  assert.equal(first.view().records[issue.key].job.phase, "queued");
-});
-
-test("recovery reissues an answer that may not have reached Codex before the crash", async (t) => {
-  const { first, stores } = await fixture(t, true);
-  const { transition } = require("../dist/core");
-  const job = transition(undefined, { type: "start" });
-  const record = { job, sdlc: { runtime: {}, threadId: "thread-1", stage: "analysis",
-    pending: { id: "unconfirmed-answer", kind: "spec" } } };
-  first.session.records[issue.key] = record;
-  await stores[0].saveRecords(first.session.connection, first.session.records);
-  const guard = { id: randomUUID(), account: accountKey(first.session.connection), issue: issue.key };
-  await stores[0].saveRunGuard(guard);
-  first.recovery = guard;
-  await first.confirmRecovery();
-  assert.equal(first.view().records[issue.key].job.phase, "waitingForInput");
-  assert.equal(first.pendingInput(issue.key).id, "unconfirmed-answer");
-  assert.equal(first.pendingInput(issue.key).stale, true);
-});
-
-test("an old waiting workflow can be restarted without losing its thread identity", async (t) => {
-  const { first, stores } = await fixture(t, true);
-  const { transition } = require("../dist/core");
-  const job = transition(transition(undefined, { type: "start" }), { type: "awaitInput" });
-  first.session.records[issue.key] = { job, sdlc: { runtime: {}, threadId: "legacy-thread", pending: { id: "old", kind: "mcp" } } };
-  await stores[0].saveRecords(first.session.connection, first.session.records);
-  await first.setEnabled(true);
-  let launch;
-  t.mock.method(first, "runIssue", async (_session, selected, _signal, resume) => { launch = { selected, resume }; });
-  assert.equal(first.pendingInput(issue.key).restartRequired, true);
-  await first.answerInput(issue.key, "old");
-  await until(() => launch);
-  assert.equal(launch.selected.key, issue.key);
-  assert.equal(launch.resume, false);
-  assert.equal(first.session.records[issue.key].job.phase, "waitingForInput", "the mock runner has not started a guarded turn");
-  assert.equal(first.session.records[issue.key].sdlc.legacyThreadId, "legacy-thread");
-});
-
-test("a resumed task that never reissues its question offers a safe restart", async (t) => {
-  const { first, stores, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const runner = require("../dist/sdlc-session");
-  const { transition } = require("../dist/core");
-  const checkoutPath = path.join(dir, "missing-question", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture";
-  first.session.records[issue.key] = { job: transition(transition(undefined, { type: "start" }), { type: "awaitInput" }),
-    sdlc: { runtime: { integrity: {}, digest: "fixture" }, threadId: "thread-1", stage: "analysis", pending: { id: "old", kind: "native" } } };
-  await stores[0].saveRecords(first.session.connection, first.session.records);
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(runtime, "verifyAppliedRuntime", async (value) => value);
-  t.mock.method(runner, "runSdlcSession", async () => ({ status: "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] }));
-  await first.runIssue(first.session, issue, new AbortController().signal, true);
-  assert.equal(first.pendingInput(issue.key).id, "old");
-  assert.equal(first.pendingInput(issue.key).restartRequired, true);
-  assert.equal(first.view().records[issue.key].job.phase, "waitingForInput");
-});
-
-test("a failed SDLC delivery check never creates a review snapshot", async (t) => {
-  const { first, dir } = await fixture(t, true);
-  const runtime = require("../dist/runtime");
-  const sessionRunner = require("../dist/sdlc-session");
-  const delivery = require("../dist/delivery");
-  const checkoutPath = path.join(dir, "failed-delivery", "repo");
-  await fsPromises.mkdir(checkoutPath, { recursive: true });
-  first.sdlcPayload = "fixture-sdlc";
-  t.mock.method(codex, "findCodex", async () => "fixture-codex");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({ path: checkoutPath, target: "main", baseSha: "a".repeat(40) }));
-  t.mock.method(runtime, "prepareSdlcRuntime", async () => ({ root: "fixture-runtime", configFile: "fixture-config",
-    pwsh: "fixture-pwsh", digest: "fixture", integrity: {}, configDigest: "fixture", config: { review: { maxRounds: 3 }, agents: {} } }));
-  t.mock.method(sessionRunner, "runSdlcSession", async (_exe, _cwd, _prompt, _signal, _log, options) => {
-    await approveFixtureSpec(checkoutPath, options);
-    return { status: "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] };
-  });
-  t.mock.method(delivery, "deliveryCheck", async () => { throw new Error("delivery failed"); });
-  let snapshots = 0;
-  t.mock.method(Git.prototype, "snapshot", async () => { snapshots++; });
-  await first.runIssue(first.session, issue, new AbortController().signal);
-  assert.equal(snapshots, 0);
   assert.equal(first.view().records[issue.key].job.phase, "blocked");
-});
-
-function pendingRecord(groupId = 1) {
-  return { job: { phase: "waitingForInput", attempts: 1, retryAt: null, message: null },
-    sdlc: { runtime: {}, threadId: "legacy", pending: { id: "old", kind: "mcp", groupId } } };
-}
-
-for (const stop of [false, true]) {
-  test(stop ? "T02 stopping during restart cancels the preparation" : "T01 restart reserves the issue before a concurrent sync", async (t) => {
-    const { first, stores } = await fixture(t, true);
-    first.session.records[issue.key] = pendingRecord();
-    await first.setEnabled(true);
-    const started = deferred(), release = deferred(), finish = deferred();
-    const save = stores[0].saveRecords.bind(stores[0]);
-    t.mock.method(stores[0], "saveRecords", async (...args) => { started.resolve(); await release.promise; return save(...args); });
-    let runs = 0;
-    t.mock.method(first, "runIssue", async () => { runs++; await finish.promise; });
-    const restart = first.answerInput(issue.key, "old", undefined, true);
-    await started.promise;
-    try {
-      if (stop) { await first.setEnabled(false); } else { await first.refresh(); }
-      assert.equal(runs, 0);
-      assert.equal(first.view().activeIssue, issue.key);
-    } finally {
-      release.resolve();
-      finish.resolve();
-      await restart;
-      await first.session.active?.done;
-    }
-    assert.equal(runs, stop ? 0 : 1);
-    if (stop) {
-      const saved = (await stores[0].records(first.session.connection))[issue.key];
-      assert.equal(saved.job.phase, "waitingForInput");
-      assert.deepEqual(saved.sdlc.pending, pendingRecord().sdlc.pending);
-      await first.setEnabled(true);
-      assert.equal(runs, 0);
-    }
-  });
-}
-
-for (const overlap of [false, true]) {
-  test(overlap ? "T07 overlap never adopts another group's pending issue" : "T06 foreign pending does not block this group", async (t) => {
-    const { first } = await fixture(t, true);
-    first.session.records["99:2"] = pendingRecord(2);
-    const foreign = { ...issue, key: "99:2", projectId: 99, iid: 2 };
-    if (overlap) {
-      t.mock.method(first.session.client, "snapshot", async () => ({ group, projects: new Map([[8, project]]),
-        issues: new Map([[foreign.key, foreign], [issue.key, issue]]) }));
-    }
-    const inspect = t.mock.method(first.session.client, "inspectAssignedIssue", async () => undefined);
-    const starts = [];
-    t.mock.method(first, "launch", (_, selected) => starts.push(selected.key));
-    await first.setEnabled(true);
-    assert.deepEqual(starts, [issue.key]);
-    assert.equal(inspect.mock.callCount(), 0);
-    assert.equal(first.pendingInput(foreign.key), undefined);
-    await assert.rejects(first.answerInput(foreign.key, "old"));
-    assert.equal(first.session.records[foreign.key].sdlc.pending.groupId, 2);
-    assert.equal(first.view().snapshot.issues.has(foreign.key), overlap);
-  });
-}
-
-test("a missing same-group issue still blocks dispatch after verification", async (t) => {
-  const { first } = await fixture(t, true);
-  first.session.records["99:2"] = pendingRecord();
-  t.mock.method(first.session.client, "inspectAssignedIssue", async () => ({
-    project: { ...project, id: 99, path: "group/other" }, issue: { ...issue, key: "99:2", projectId: 99, iid: 2 },
-  }));
-  const launch = t.mock.method(first, "launch", () => {});
-  await first.setEnabled(true);
-  assert.equal(launch.mock.callCount(), 0);
-  assert.ok(first.view().snapshot.issues.has("99:2"));
-});
-
-test("an ineligible waiting issue is stopped and no longer blocks the queue", async (t) => {
-  const { first } = await fixture(t, true);
-  const session = first.session;
-  const waitingKey = "99:2";
-  session.records[waitingKey] = { job: { phase: "waitingForInput", attempts: 1, retryAt: null, message: null },
-    sdlc: { runtime: {}, pending: { id: "old", kind: "question", groupId: 1 } } };
-  t.mock.method(GitLab.prototype, "inspectAssignedIssue", async () => undefined);
-  const stop = new AbortController();
-  const done = new Promise((resolve) => stop.signal.addEventListener("abort", () => { session.active = undefined; resolve(); }, { once: true }));
-  session.active = { key: waitingKey, stop, done };
-  let launched = 0;
-  t.mock.method(first, "launch", () => { launched++; });
-  await first.setEnabled(true);
-  assert.equal(stop.signal.aborted, true);
-  assert.equal(session.records[waitingKey].job.phase, "blocked");
-  assert.equal(session.records[waitingKey].sdlc.pending, undefined);
-  assert.equal(launched, 1);
 });
 
 test("an unauthenticated control request cannot release another window's ownership", async (t) => {
@@ -1175,14 +752,12 @@ test("an abrupt owner exit leaves the running-task marker for manual recovery", 
   assert.equal((await second.call("status")).recovering, undefined);
 });
 
-async function reviewFixture(t, initial = "PASS", final) {
+async function reviewFixture(t, skipRun = false) {
   const { first, second, stores, dir } = await fixture(t, true);
   t.mock.method(GitLab.prototype, "verifyReconciliationProject", async () => project);
-  const delivery = require("../dist/delivery");
-  const checkout = { path: path.join(dir, "work", "repo"), target: "main", baseSha: "a".repeat(40) };
+  const checkout = { id: randomUUID(), path: path.join(dir, "work", "repo"), target: "main", baseSha: "a".repeat(40) };
   await fsPromises.mkdir(checkout.path, { recursive: true });
-  const state = { verdict: initial, final, posts: 0, pushes: 0, archives: [], branch: undefined, drafts: [], timeout: false };
-  first.sdlcPayload = "fixture-sdlc";
+  const state = { runs: 0, posts: 0, pushes: 0, branch: undefined, drafts: [], timeout: false };
   t.mock.method(codex, "findCodex", async () => "fixture-codex");
   t.mock.method(codex, "workflowBody", async () => "");
   t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
@@ -1200,119 +775,43 @@ async function reviewFixture(t, initial = "PASS", final) {
   t.mock.method(Git.prototype, "checkout", async () => checkout);
   t.mock.method(Git.prototype, "existing", async () => checkout);
   t.mock.method(Git.prototype, "changes", async () => [{ path: "a.ts", status: "M" }, { path: "b.ts", status: "D" }]);
-  t.mock.method(Git.prototype, "archive", async (_, review) => { state.archives.push(review.sha); });
   t.mock.method(Git.prototype, "commitTree", async () => state.tree ?? "e".repeat(40));
-  t.mock.method(Git.prototype, "reviewPatch", async () => state.patch ?? "fixed patch");
-  t.mock.method(require("../dist/final-review"), "runFinalReview", async (_, input) => {
-    state.input = input;
-    if (state.final instanceof Error) throw state.final;
-    return state.final ?? {verdict:"PASS",findings:[]};
+  t.mock.method(Git.prototype, "restoreReview", async (current, review) => {
+    if (state.invalid || current !== checkout || review.treeSha !== "e".repeat(40)) throw Error("invalid review");
+    state.restored = review.sha;
   });
-  t.mock.method(Git.prototype, "snapshot", async (...args) => {
-    const review = { target: checkout.target, baseSha: checkout.baseSha, sha: (state.verdict === "FAIL" ? "b" : "c").repeat(40) };
-    if (state.beforeCheckpoint) await state.beforeCheckpoint();
-    await args[7]?.(review);
+  t.mock.method(Git.prototype, "snapshot", async (_, item, author, signal, beforeRef) => {
+    const review = { target: checkout.target, baseSha: checkout.baseSha, sha: "c".repeat(40), treeSha: "e".repeat(40),
+      checkout: require("../dist/git").checkoutIdentity(checkout) };
+    await beforeRef(review);
     if (state.beforeRef) await state.beforeRef();
     return review;
   });
   t.mock.method(Git.prototype, "push", async (_, review) => { state.pushes++; state.branch = review.sha; });
-  t.mock.method(require("../dist/runtime"), "prepareSdlcRuntime", async () => ({ integrity: {}, digest: "fixture" }));
-  t.mock.method(require("../dist/sdlc-session"), "runSdlcSession", async (_exe, cwd, _prompt, _signal, _log, options) => {
-    state.runs = (state.runs ?? 0) + 1;
-    state.prompt = _prompt;
-    await approveFixtureSpec(cwd, options);
-    await writeSdlcDocument(cwd, "fixture-task/review.md", "VERDICT: " + state.verdict + "\nSymphony-Run: " + options.runId + "\n");
-    return { status: "completed", featureId: "fixture-task", testResults: [], summary: "ok", blockers: [] };
-  });
-  t.mock.method(delivery, "deliveryCheck", async (cwd, _, outcome, _signal, id) => {
-    const review = await delivery.readReview(cwd, outcome.featureId);
-    return delivery.deliveryReceipt({ passed: true, feature_id: outcome.featureId,
-      review: { path: "bdd-docs/fixture-task/review.md", verdict: state.verdict } }, outcome.featureId, id, review.digest, review);
+  t.mock.method(codex, "runCodex", async (_exe, cwd, prompt) => {
+    state.runs++;
+    state.prompt = prompt;
   });
   const run = () => first.runIssue(first.session, issue, new AbortController().signal);
   const record = () => first.view().records[issue.key];
   const open = () => first.reviews.opened(first.session, issue.key, record(), "a.ts");
   const publish = async () => first.publish(issue.key, await first.previewPublication(issue.key));
-  await run();
-  assert.equal(record().job.phase, "review");
+  if (!skipRun) {
+    await run();
+    assert.equal(record().job.phase, "review");
+  }
   return { first, second, stores, state, record, open, publish, checkout, run };
 }
 
-test("T33 T34 uncertain final shutdown preserves UNKNOWN and cannot schedule a second implementation", async t => {
-  const { first, second, stores, state, record, run } = await reviewFixture(t, "FAIL");
-  await first.requestRework(issue.key);
-  state.verdict = "PASS";
-  state.final = new codex.CodexShutdownUncertainError("uncertain shutdown");
-  const { LocalArtifacts } = require("../dist/artifacts");
-  const save = LocalArtifacts.prototype.save, saving = deferred(), finish = deferred();
-  const slow = t.mock.method(LocalArtifacts.prototype, "save", async function (...args) {
-    if (record().job.phase === "review") {
-      saving.resolve();
-      await finish.promise;
-    }
-    return save.apply(this, args);
-  });
-  const failed = assert.rejects(run(), /uncertain shutdown/);
-  try {
-    await Promise.race([saving.promise, failed.then(() => assert.fail("expected pending artifact save"))]);
-    assert.equal(first.view().recovering, issue.key);
-    assert.equal(record().evidence.reviewVerdict, "UNKNOWN");
-    const actions = require("../dist/ui").issueModel(first.view(), issue).actions;
-    assert.ok(actions.includes("review") && !actions.includes("requestRework") && !actions.includes("publish"));
-    await assert.rejects(first.requestRework(issue.key));
-  } finally { finish.resolve(); await failed; slow.mock.restore(); }
-  assert.ok(first.view().recovering);
-  assert.equal(record().review?.sha, "c".repeat(40));
-  assert.equal(record().evidence.reviewVerdict, "UNKNOWN");
-  assert.equal(record().job.phase, "review");
-  await assert.rejects(first.requestRework(issue.key));
-  await assert.rejects(first.rebuildReview(issue.key), /復原/);
-  await first.releaseManagement();
-  await second.claimManagement();
-  assert.ok((await stores[1].runGuard()).finalReviewCheckpoint);
-  await second.confirmRecovery();
-  await second.setEnabled(true);
-  await second.refresh();
-  assert.equal(second.session.records[issue.key].job.phase, "review");
-  assert.equal(state.runs, 2);
-  assert.equal(second.session.active, undefined);
-  await second.setEnabled(false);
-  await second.requestRework(issue.key);
-  assert.equal(second.session.records[issue.key].job.phase, "queued");
-  assert.equal(state.runs, 2);
-});
-
-for (const step of ["beforeCheckpoint", "beforeRef"]) {
-  test((step === "beforeRef" ? "T51" : "T50") + " interruption " + step + " never queues writable work", async t => {
-    const { first, stores, state, record, run } = await reviewFixture(t, "FAIL");
-    await first.requestRework(issue.key);
-    state.verdict = "PASS";
-    state[step] = () => { throw Error("crash"); };
-    await assert.rejects(run(), /crash/);
-    const checkpoint = (await stores[0].runGuard()).finalReviewCheckpoint;
-    assert.equal(checkpoint.stage, step === "beforeRef" ? "saved" : "preparing");
-    await first.confirmRecovery();
-    assert.equal(record().job.phase, step === "beforeRef" ? "review" : "blocked");
-    if (step === "beforeRef") {
-      assert.equal(record().review.sha, checkpoint.review.sha);
-      assert.equal(record().evidence.reviewVerdict, "UNKNOWN");
-    }
-    assert.equal(state.input, undefined);
-    assert.equal(state.runs, 2);
-  });
-}
-
 test("T35 failed candidate and recovery writes retain the manual fence", async t => {
-  const { first, stores, state, record, run } = await reviewFixture(t, "FAIL");
-  await first.requestRework(issue.key);
-  state.verdict = "PASS";
+  const { first, stores, state, record, run } = await reviewFixture(t, true);
   const store = stores[0], save = store.saveRunGuard.bind(store);
   t.mock.method(store, "saveRunGuard", async guard => {
-    if (guard?.finalReviewCheckpoint?.stage === "saved") throw Error("disk full");
+    if (guard?.snapshot?.review) throw Error("disk full");
     return save(guard);
   });
   await assert.rejects(run(), /disk full/);
-  assert.equal(state.input, undefined);
+  assert.equal(state.runs, 1);
   const failure = t.mock.method(store, "saveRecordsForAccount", async () => { throw Error("disk full"); });
   await assert.rejects(first.confirmRecovery(), /disk full/);
   assert.ok(await store.runGuard());
@@ -1323,24 +822,23 @@ test("T35 failed candidate and recovery writes retain the manual fence", async t
 });
 
 test("T35 stopping during the first failed checkpoint survives a fresh manager without replaying implementation", async t => {
-  const { first, second, stores, state } = await reviewFixture(t, "FAIL");
-  await first.requestRework(issue.key);
+  const { first, second, stores, state } = await reviewFixture(t, true);
   const stop = new AbortController();
   const store = stores[0], save = store.saveRunGuard.bind(store);
   t.mock.method(store, "saveRunGuard", async guard => {
-    if (guard?.finalReviewCheckpoint?.stage === "preparing") {
+    if (guard?.snapshot && !guard.snapshot.review) {
       stop.abort(new Error("stop"));
       throw Error("disk full");
     }
     return save(guard);
   });
   await assert.rejects(first.runIssue(first.session, issue, stop.signal), /disk full/);
-  assert.equal((await store.runGuard()).finalReviewCheckpoint, undefined);
+  assert.equal((await store.runGuard()).snapshot, undefined);
   await first.releaseManagement();
   await second.claimManagement();
   await second.confirmRecovery();
   assert.equal(second.session.records[issue.key].job.phase, "blocked");
-  assert.equal(state.runs, 2);
+  assert.equal(state.runs, 1);
 });
 
 test("T36 T37 POST 429 persists the cooldown across handoff without automatic retries", async t => {
@@ -1352,7 +850,6 @@ test("T36 T37 POST 429 persists the cooldown across handoff without automatic re
   await assert.rejects(publish(), /429/);
   assert.equal(record().publicationPending, false);
   assert.ok(record().publicationRetryAt >= now + 60000);
-  assert.equal(record().evidence.reviewVerdict, "PASS");
   open();
   await assert.rejects(publish(), /限流|429/);
   reject.mock.restore();
@@ -1386,81 +883,12 @@ test("T37 preflight throttling waits 30 seconds without a Retry-After value, the
   await assert.rejects(first.previewPublication(issue.key), /限流/);
   assert.equal(fail.mock.callCount(), 1);
   fail.mock.restore();
+  assert.equal(open().size, 0, "viewing a diff during the cooldown does not satisfy the next confirmation");
   const until = record().publicationRetryAt;
   t.mock.method(Date, "now", () => until + 1);
   await assert.rejects(first.publish(issue.key, preview));
   await assert.rejects(first.previewPublication(issue.key), /差異檔/);
   assert.deepEqual([state.pushes, state.posts], [0, 0]);
-});
-
-test("T43 T54 live document writes block recovery, a journaled orphan is preserved outside the checkout", async t => {
-  const { first, stores, checkout } = await reviewFixture(t);
-  const guard = { id: randomUUID(), account: accountKey(first.session.connection), issue: issue.key };
-  await stores[0].saveRunGuard(guard);
-  first.recovery = guard;
-  const directory = path.join(checkout.path, "bdd-docs", "fixture-task");
-  const target = path.join(directory, "spec.md");
-  const original = await fsPromises.readFile(target);
-  const wait = deferred(), saving = deferred();
-  const move = fsPromises.rename, remove = fsPromises.unlink;
-  const rename = t.mock.method(fsPromises, "rename", async (source, dest) => {
-    if (dest !== target) return move(source, dest);
-    saving.resolve(source);
-    await wait.promise;
-    throw new Error("interrupted");
-  });
-  const unlink = t.mock.method(fsPromises, "unlink", async file => {
-    if (path.dirname(file) === directory) throw new Error("interrupted");
-    return remove(file);
-  });
-  const tracked = t.mock.method(Git.prototype, "trackedReports", async () => new Set());
-  const writing = writeSdlcDocument(checkout.path, "fixture-task/spec.md", "interrupted draft", undefined,
-    { runId: guard.id, checkout: require("../dist/git").checkoutIdentity(checkout) });
-  const temp = await saving.promise;
-  try { await assert.rejects(first.confirmRecovery(async () => true), /寫入/); }
-  finally { wait.resolve(); await assert.rejects(writing); rename.mock.restore(); unlink.mock.restore(); }
-  assert.equal((await stores[0].runGuard()).id, guard.id);
-  await first.confirmRecovery();
-  assert.equal(await stores[0].runGuard(), null);
-  assert.ok(tracked.mock.callCount());
-  await assert.rejects(access(temp), { code: "ENOENT" });
-  assert.deepEqual(await fsPromises.readFile(target), original);
-  const root = path.join(path.dirname(checkout.path), "sdlc-quarantine");
-  const files = await fsPromises.readdir(root, {recursive:true});
-  const retained = files.find(file => file.endsWith("document.tmp"));
-  assert.equal(await fsPromises.readFile(path.join(root, retained), "utf8"), "interrupted draft");
-  const manifest = JSON.parse(await fsPromises.readFile(path.join(root, path.dirname(retained), "manifest.json"), "utf8"));
-  assert.equal(manifest.runId, guard.id);
-  assert.equal(manifest.digest, require("node:crypto").createHash("sha256").update("interrupted draft").digest("hex"));
-});
-
-test("T44 T55 legacy documents require explicit consent, revalidation and an untracked regular file", async t => {
-  const { first, stores, checkout, state } = await reviewFixture(t, "FAIL");
-  const directory = path.join(checkout.path, "bdd-docs", "fixture-task");
-  const original = await fsPromises.readFile(path.join(directory, "review.md"));
-  const file = path.join(directory, ".symphony-" + randomUUID() + ".tmp");
-  await fsPromises.writeFile(file, "previous attempt");
-  await first.requestRework(issue.key);
-  await assert.rejects(first.runIssue(first.session, issue, new AbortController().signal), /寫入/);
-  assert.equal(state.runs, 1);
-  assert.deepEqual(await fsPromises.readFile(path.join(directory, "review.md")), original);
-  const guard = await stores[0].runGuard();
-  assert.ok(guard);
-  let tracked = true;
-  t.mock.method(Git.prototype, "trackedReports", async (_, names) => new Set(tracked ? names : []));
-  await assert.rejects(first.confirmRecovery(async () => true), /追蹤/);
-  tracked = false;
-  await assert.rejects(first.confirmRecovery(), /確認/);
-  await assert.rejects(first.confirmRecovery(async paths => { assert.ok(paths[0].includes(path.basename(file))); return false; }));
-  await assert.rejects(first.confirmRecovery(async () => { await fsPromises.writeFile(file, "other"); return true; }), /變更/);
-  assert.equal((await stores[0].runGuard()).id, guard.id);
-  assert.equal(await fsPromises.readFile(file, "utf8"), "other");
-  await first.confirmRecovery(async () => true);
-  await assert.rejects(access(file), { code: "ENOENT" });
-  assert.equal(await stores[0].runGuard(), null);
-  const { LocalArtifacts } = require("../dist/artifacts");
-  await new LocalArtifacts(path.join(stores[0].account(first.session.connection), "projects", "8", "sdlc"))
-    .save(checkout.path, checkout.baseSha);
 });
 
 test("T45 inspection is read only, includes every path and ends on close or replacement", async t => {
@@ -1515,109 +943,16 @@ test("T48 T49 T57 a read-only picker survives JSON reloads without granting publ
   await assert.rejects(second.previewPublication(issue.key), /差異/);
 });
 
-test("T08 FAIL stays reviewable and cannot publish from any entry point", async (t) => {
-  const { first, record, open, state, publish } = await reviewFixture(t, "FAIL");
-  const model = require("../dist/ui").issueModel(first.view(), issue);
-  assert.equal(record().evidence.reviewVerdict, "FAIL");
-  assert.ok(model.actions.includes("review") && model.actions.includes("requestRework"));
-  assert.ok(!model.actions.includes("publish"));
-  open();
-  await assert.rejects(publish(), /PASS/);
-  assert.deepEqual([state.pushes, state.posts], [0, 0]);
-});
-
-test("T09 rework archives FAIL and requires opening the new PASS before publishing", async (t) => {
-  const { first, state, run, record, open, publish } = await reviewFixture(t, "FAIL");
-  open();
-  const prior = record();
-  await first.requestRework(issue.key);
-  assert.equal(record().job.phase, "queued");
-  assert.deepEqual(state.archives, [prior.review.sha]);
-  state.verdict = "PASS";
-  await run();
-  assert.equal(record().history[0].evidence.reviewVerdict, "FAIL");
-  assert.notEqual(record().evidence.runId, prior.evidence.runId);
-  assert.equal(record().evidence.reviewVerdict, "PASS");
-  await assert.rejects(publish(), /差異檔/);
-  open();
-  assert.equal((await publish()).iid, 7);
-  assert.deepEqual([state.pushes, state.posts, record().job.phase], [1, 1, "published"]);
-});
-
-test("T10 stale or changed review evidence cannot authorize publication", async (t) => {
-  const { record, checkout, open, publish, state } = await reviewFixture(t);
-  const { deliveryReceipt, readReview } = require("../dist/delivery");
-  const file = await readReview(checkout.path, "fixture-task");
-  const old = { passed: true, feature_id: "fixture-task", review: { path: "bdd-docs/fixture-task/review.md", verdict: "PASS" } };
-  assert.equal(deliveryReceipt(old, "fixture-task", randomUUID(), file.digest, file).reviewVerdict, "UNKNOWN");
-  open();
-  await writeSdlcDocument(checkout.path, "fixture-task/review.md", "VERDICT: PASS\n");
-  await assert.rejects(publish(), /重新審核/);
-  assert.equal(record().evidence.reviewVerdict, "UNKNOWN");
-  assert.equal(state.pushes, 0);
-});
-
-test("T16 an original PASS has no publication authority without the reviewed tree", async t => {
-  const { record, open, publish, state } = await reviewFixture(t);
-  assert.equal(record().evidence.treeSha, "e".repeat(40));
-  open();
-  record().evidence.treeSha = "d".repeat(40);
-  await assert.rejects(publish());
-  assert.equal(require("../dist/review-service").verdict(record()), "UNKNOWN");
-  assert.equal(state.pushes, 0);
-});
-
-test("T16 a change between original PASS and capture is reviewed before it can be published", async t => {
-  const { first, state, run, record, open, publish, checkout } = await reviewFixture(t,"FAIL");
-  assert.equal(state.input, undefined);
-  await first.requestRework(issue.key);
-  state.verdict = "PASS";
-  t.mock.method(first.session.git, "reviewTree", async () => {
-    assert.match((await fsPromises.readFile(path.join(checkout.path,"bdd-docs/fixture-task/review.md"),"utf8")),/VERDICT: PASS/);
-    state.patch = "+changed-after-original";
-    state.tree = "d".repeat(40);
-    return state.tree;
-  });
-  t.mock.method(require("../dist/final-review"), "runFinalReview", async (_, input) => {
-    state.input = input;
-    return input.diff.includes("changed-after-original") ? {verdict:"FAIL", findings:["unexpected edit"]} : {verdict:"PASS", findings:[]};
-  });
-  await run();
-  assert.equal(state.input.treeSha,"d".repeat(40));
-  assert.equal(record().evidence.reviewVerdict,"FAIL");
-  open();
-  await assert.rejects(publish(), /PASS/);
-  assert.equal(state.pushes,0);
-});
-
-test("T16 readonly findings survive rework, and a failed final audit never unlocks a draft", async t => {
-  const {first, record, state, run, open, publish} = await reviewFixture(t, "PASS", {verdict:"FAIL", findings:["repair missing check"]});
-  assert.equal(state.input.treeSha,record().evidence.treeSha);
-  assert.equal(state.input.review.sha,record().review.sha);
-  assert.equal(state.input.diff,"fixed patch");
-  assert.equal(record().evidence.reviewVerdict,"FAIL");
-  open();
-  await assert.rejects(publish(), /PASS/);
-  await first.requestRework(issue.key);
-  state.final = new Error("timeout");
-  await run();
-  assert.match(state.prompt,/repair missing check/);
-  assert.equal(record().evidence.reviewVerdict,"UNKNOWN");
-  assert.ok(record().review);
-  assert.equal(state.pushes,0);
-});
-
 test("T19 approval invalidation after POST preserves the query-only state", async t => {
   const { first, record, checkout, state, open, publish } = await reviewFixture(t);
   const client = first.session.client, create = client.createDraft.bind(client);
   t.mock.method(client, "createDraft", async (...args) => {
     const result = await create(...args);
-    await writeSdlcDocument(checkout.path, "fixture-task/spec.md", "unapproved");
+    state.tree = "f".repeat(40);
     return result;
   });
   open();
   await assert.rejects(publish(), /核對發布結果/);
-  assert.equal(record().evidence.reviewVerdict,"UNKNOWN");
   assert.equal(record().publicationPending,true);
   await assert.rejects(publish());
   assert.equal((await first.reconcile(issue.key)).iid,7);
@@ -1625,9 +960,9 @@ test("T19 approval invalidation after POST preserves the query-only state", asyn
 });
 
 for (const moment of ["lookup", "push", "marker"]) {
-  test("T19 invalidate changed evidence during " + moment + " without posting", async t => {
+  test("T19 invalidate a changed tree during " + moment + " without posting", async t => {
     const { first, record, checkout, state, open, publish, stores } = await reviewFixture(t);
-    const change = () => writeSdlcDocument(checkout.path, "fixture-task/review.md", "stale");
+    const change = () => { state.tree = "f".repeat(40); };
     if (moment === "lookup") t.mock.method(first.session.client, "mergeRequests", async () => { await change(); return []; });
     if (moment === "push") t.mock.method(first.session.git, "push", async () => { state.branch = record().review.sha; await change(); });
     if (moment === "marker") {
@@ -1638,48 +973,12 @@ for (const moment of ["lookup", "push", "marker"]) {
       });
     }
     open();
-    await assert.rejects(publish(), /審核/);
+    await assert.rejects(publish(), /審查/);
     assert.equal(state.posts, 0);
-    assert.equal(record().evidence.reviewVerdict, "UNKNOWN");
     assert.ok(!record().publicationPending);
     assert.equal(first.reviews.opened(first.session, issue.key, record()).size, 0);
-    if (moment !== "lookup") await assert.rejects(first.requestRework(issue.key), /GitLab/);
   });
 }
-
-test("T20 answer persistence failure releases live waiter and reissues the question", async t => {
-  const { first, dir, stores } = await fixture(t, true);
-  const cwd = path.join(dir, "question", "repo");
-  await fsPromises.mkdir(cwd, {recursive:true});
-  first.sdlcPayload = "fixture";
-  t.mock.method(codex, "findCodex", async () => "fixture");
-  t.mock.method(codex, "workflowBody", async () => "");
-  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project, issue }));
-  t.mock.method(Git.prototype, "checkout", async () => ({path:cwd, target:"main", baseSha:"a".repeat(40)}));
-  t.mock.method(require("../dist/runtime"), "prepareSdlcRuntime", async () => ({integrity:{}}));
-  let delivered = false;
-  t.mock.method(require("../dist/sdlc-session"), "runSdlcSession", async (_exe,_cwd,_prompt,_signal,_log,options) => {
-    await options.onThread("thread", "analysis");
-    await options.onSpecApproval({}, "approve?");
-    delivered = true;
-  });
-  await first.setEnabled(true);
-  await until(() => first.pendingInput(issue.key)?.kind === "spec");
-  const id = first.pendingInput(issue.key).id;
-  const save = stores[0].saveRecords.bind(stores[0]);
-  let fail = true;
-  t.mock.method(stores[0], "saveRecords", async (...args) => {
-    if (fail) { fail = false; throw Error("disk full"); }
-    await save(...args);
-  });
-  await assert.rejects(first.answerInput(issue.key, id, {spec:"批准本次"}), /disk full/);
-  await until(() => !first.session.active);
-  await first.confirmRecovery();
-  assert.equal(delivered, false);
-  assert.equal(first.pendingInput(issue.key).id, id);
-  assert.equal(first.pendingInput(issue.key).stale, true);
-  assert.equal(first.session.records[issue.key].sdlc.pending.groupId, 1);
-});
 
 test("T21 T31 orphaned publication remains recoverable after another write fails twice", async t => {
   const { first, record, state, open, publish, stores } = await reviewFixture(t);
@@ -1744,21 +1043,18 @@ for (const handoff of [false, true]) {
   });
 }
 
-test("T25 a branch rebuild retains archives without prompting for superseded work", async t => {
-  const { first, state, record, run, checkout } = await reviewFixture(t, "FAIL");
+test("T07 a branch rebuild retains the previous review and starts from the new default branch", async t => {
+  const { first, state, record, run, checkout } = await reviewFixture(t);
   const old = record().review.sha;
-  await first.requestRework(issue.key);
-  state.verdict = "PASS";
-  await run();
-  assert.ok(state.prompt?.includes(old));
   const updated = {...project, defaultBranch:"next"};
   t.mock.method(first.session.client, "verifyIssue", async () => ({ project:updated, issue }));
   await first.rebuildReview(issue.key);
   checkout.target = "next";
+  checkout.id = "new-checkout";
   await run();
-  assert.equal(record().history[0].review.sha, old);
+  assert.equal(record().history[0].sha, old);
   assert.ok(!state.prompt.includes(old));
-  assert.equal(record().activeRework, undefined);
+  assert.equal(record().review.target, "next");
 });
 
 test("T28 T29 query-only recovery can outlive assignment and checkout, never project access", async t => {
@@ -1817,23 +1113,6 @@ test("T14 action revisions fence old records, profiles and reconnects", async (t
   const revision = actionRevision(first.view(), issue.key);
   first.session.records[issue.key] = { job: { phase: "queued" }, revision: 1 };
   assert.equal(currentAction(first.view(), "unmarkReady", issue.key, revision), false);
-});
-
-test("T15 legacy reviews are read-only until rework, interrupted publishing only reconciles", async (t) => {
-  const { first, second, stores } = await fixture(t, true);
-  const { issueModel } = require("../dist/ui");
-  const legacy = { job: { phase: "review", attempts: 1 }, review: { sha: "a".repeat(40), baseSha: "b".repeat(40), target: "main" } };
-  first.session.records[issue.key] = legacy;
-  const model = issueModel(first.view(), issue);
-  assert.ok(model.actions.includes("review") && model.actions.includes("requestRework"));
-  assert.ok(!model.actions.includes("publish"));
-  legacy.job.phase = "publishing";
-  await stores[0].saveRecords(first.session.connection, first.session.records);
-  await first.releaseManagement();
-  await second.claimManagement();
-  await second.refresh();
-  const recovered = issueModel(second.view(), issue);
-  assert.ok(recovered.actions.includes("reconcile") && !recovered.actions.includes("publish"));
 });
 
 test("overlapping recovery requests cannot overwrite a newly reserved run", async (t) => {
@@ -1896,4 +1175,117 @@ test("T30 an authorization error during post-create confirmation keeps publicati
   deny = false;
   assert.equal((await first.reconcile(issue.key)).iid, 7);
   assert.deepEqual([state.pushes, state.posts], [1, 1]);
+});
+
+for (const invalid of [false, true]) {
+  test("T08 a saved candidate is verified after interruption before ref update, valid=" + !invalid, async t => {
+    const { first, state, record, run, stores } = await reviewFixture(t, true);
+    state.beforeRef = () => { throw Error("interrupted"); };
+    await assert.rejects(run(), /interrupted/);
+    const saved = (await stores[0].runGuard()).snapshot.review;
+    assert.ok(saved.sha);
+    state.invalid = invalid;
+    await first.confirmRecovery();
+    assert.equal(record().job.phase, invalid ? "blocked" : "review");
+    assert.equal(record().review?.sha, invalid ? undefined : saved.sha);
+    assert.equal(state.restored, invalid ? undefined : saved.sha);
+    assert.equal(await stores[0].runGuard(), null);
+    assert.equal(state.runs, 1);
+  });
+}
+
+test("T08 a completed review survives failure to clear its guard without another turn", async t => {
+  const { first, state, record, run, stores } = await reviewFixture(t, true);
+  const save = stores[0].saveRunGuard.bind(stores[0]);
+  const fail = t.mock.method(stores[0], "saveRunGuard", async guard => {
+    if (!guard) throw Error("disk full");
+    await save(guard);
+  });
+  await assert.rejects(run(), /disk full/);
+  fail.mock.restore();
+  const revision = record().revision;
+  await first.confirmRecovery();
+  assert.equal(record().job.phase, "review");
+  assert.equal(record().revision, revision);
+  assert.equal(state.runs, 1);
+});
+
+test("T05 a Codex operator request blocks the issue until manual retry", async t => {
+  const { first, record, state, run } = await reviewFixture(t, true);
+  const stop = t.mock.method(codex, "runCodex", async () => { throw Error("Codex requested operator input or approval."); });
+  await run();
+  assert.equal(record().job.phase, "blocked");
+  assert.ok(!record().review);
+  stop.mock.restore();
+  await first.retry(issue.key);
+  assert.equal(record().job.phase, "queued");
+  await run();
+  assert.equal(record().job.phase, "review");
+  assert.equal(state.runs, 1);
+});
+
+test("T08 uncertain Codex shutdown survives a management transfer without replay", async t => {
+  const { first, second, run, stores } = await reviewFixture(t, true);
+  const runner = t.mock.method(codex, "runCodex", async () => { throw new codex.CodexShutdownUncertainError("uncertain"); });
+  await assert.rejects(run(), /uncertain/);
+  assert.ok(await stores[0].runGuard());
+  await first.releaseManagement();
+  await second.claimManagement();
+  assert.equal(second.view().recovering, issue.key);
+  await second.confirmRecovery();
+  assert.equal(second.view().records[issue.key].job.phase, "blocked");
+  assert.equal(runner.mock.callCount(), 1);
+});
+
+for (const conflict of ["branch", "opened", "merged", "closed"]) {
+  test("T11 existing remote " + conflict + " blocks dispatch before checkout and on manual retry", async t => {
+    const { first, state, run, record } = await reviewFixture(t, true);
+    const checkout = t.mock.method(first.session.git, "checkout", async () => { throw Error("unexpected checkout"); });
+    if (conflict === "branch") state.branch = "d".repeat(40);
+    else state.drafts.push({ source_project_id: project.id, source_branch: "symphony/3/1", state: conflict });
+    await run();
+    assert.equal(record().job.phase, "blocked");
+    assert.match(record().job.message, /symphony\/3\/1/);
+    await first.retry(issue.key);
+    await run();
+    assert.equal(record().job.phase, "blocked");
+    assert.equal(checkout.mock.callCount(), 0);
+    assert.equal(state.runs, 0);
+  });
+}
+
+test("T06 T07 manual publication requires a diff and rejects a changed checkout or tree", async t => {
+  const { first, checkout, open, state, record } = await reviewFixture(t);
+  const ui = require("../dist/ui").issueModel(first.view(), issue);
+  assert.equal(ui.status, "待審查");
+  assert.ok(ui.actions.includes("publish"));
+  await assert.rejects(first.previewPublication(issue.key), /差異檔/);
+  open();
+  const preview = await first.previewPublication(issue.key);
+  assert.ok(preview.summary.includes(record().review.sha));
+  const previous = checkout.id;
+  checkout.id = "changed";
+  await assert.rejects(first.publish(issue.key, preview), /審查/);
+  checkout.id = previous;
+  open();
+  const second = await first.previewPublication(issue.key);
+  state.tree = "f".repeat(40);
+  await assert.rejects(first.publish(issue.key, second), /審查/);
+  assert.deepEqual([state.posts, state.pushes], [0, 0]);
+});
+
+test("T07 publication re-reads checkout metadata immediately before the remote write", async t => {
+  const { first, open, publish, checkout, state } = await reviewFixture(t);
+  const git = first.session.git;
+  let replaced = false;
+  t.mock.method(git, "existing", async () => replaced ? { ...checkout, id: randomUUID() } : checkout);
+  t.mock.method(git, "push", async (_checkout, _review, _remote, _branch, _header, _signal, beforePush) => {
+    replaced = true;
+    await beforePush();
+    state.pushes++;
+  });
+  open();
+  await assert.rejects(publish(), /審查/);
+  assert.equal(replaced, true);
+  assert.deepEqual([state.pushes, state.posts], [0, 0]);
 });

@@ -66,7 +66,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
     const person = await admin("users", "POST", { username, name: `Symphony ${role}`, email: `${username}@example.test`,
       password: `Fixture-${randomUUID()}-1a!`, skip_confirmation: true });
     const { token } = await admin(`users/${person.id}/personal_access_tokens`, "POST", { name: "Symphony E2E", scopes: ["api"], expires_at: expiry });
-    return { person, client: new GitLab(base.href, token, ca), api: fixtureApi(base, ca, token) };
+    return { person, token, client: new GitLab(base.href, token, ca), api: fixtureApi(base, ca, token) };
   }
 
   const [developer, reporter] = await Promise.all([actor("dev"), actor("reporter")]);
@@ -169,4 +169,54 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   await admin(`projects/${child.id}`, "PUT", { issues_access_level: "enabled" });
   await admin(`projects/${child.id}/archive`, "POST");
   await assertReadOnly();
+
+  await t.test("T13 dispatch, fixed diff, manual confirmation and one Draft MR through the controller", async t => {
+    const { Controller } = require("../dist/controller");
+    const { Store } = require("../dist/storage");
+    const codex = require("../dist/codex");
+    const key = direct.id + ":" + unmarked.iid;
+    const branch = "symphony/" + devUser.id + "/" + unmarked.iid;
+    const values = new Map();
+    const secrets = { get: async k => values.get(k), store: async (k,v) => values.set(k,v), delete: async k => values.delete(k) };
+    const app = new Controller(new Store(path.join(scratch, "dispatch")), secrets, () => ({ codex: "", caFile }),
+      () => true, () => {}, () => {});
+    let turns = 0;
+    t.mock.method(codex, "findCodex", async () => "fixture");
+    t.mock.method(codex, "runCodex", async (_, cwd, prompt) => {
+      turns++;
+      assert.ok(prompt.includes(unmarked.title) && prompt.includes("GitLab Issue 工作指引"));
+      await writeFile(path.join(cwd, "review.txt"), "review me\n");
+    });
+    try {
+      await app.init();
+      await app.claimManagement();
+      await app.connect(base.href, group.full_path, developer.token);
+      await app.refresh();
+      await app.setReady(key, true);
+      await app.setEnabled(true);
+      const deadline = Date.now() + 45000;
+      while (Date.now() < deadline && (!app.view().records[key] || app.view().activeIssue)) await delay(150);
+      const record = app.view().records[key];
+      assert.equal(record?.job.phase, "review", record?.job.message);
+      assert.equal(turns, 1);
+      assert.equal(await developer.client.branch(direct.id, branch, signal), undefined);
+      assert.deepEqual(await developer.client.mergeRequests(direct.id, branch, record.review.target, signal), []);
+      await assert.rejects(app.previewPublication(key), /差異檔/);
+      const { session, checkout, review } = await app.visibleIssue(key);
+      assert.match(await session.git.content(checkout, review.sha, "review.txt", signal), /^review me/);
+      app.reviews.opened(session, key, record, "review.txt");
+      const preview = await app.previewPublication(key);
+      assert.ok(preview.summary.includes(review.sha));
+      assert.equal(await developer.client.branch(direct.id, branch, signal), undefined);
+      const result = await app.publish(key, preview);
+      assert.equal(app.view().records[key].job.phase, "published");
+      await assert.rejects(app.publish(key, preview));
+      assert.equal(await developer.client.branch(direct.id, branch, signal), review.sha);
+      const items = await developer.client.mergeRequests(direct.id, branch, review.target, signal);
+      assert.equal(items.length, 1);
+      assert.equal(items[0].iid, result.iid);
+      assert.equal(items[0].draft, true);
+      assert.equal(turns, 1);
+    } finally { await app.close(); }
+  });
 });

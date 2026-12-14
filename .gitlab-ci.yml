@@ -11,8 +11,6 @@ default:
 
 verify:
   stage: verify
-  variables:
-    SYMPHONY_TEST_POWERSHELL_TIMEOUT_MS: "90000"
   script:
     - npm.cmd run verify
 
@@ -44,10 +42,8 @@ codex:
   needs:
     - job: package
       artifacts: true
-  variables:
-    SYMPHONY_TEST_REAL_SDLC: "1"
   script:
-    - npm.cmd run test:sdlc:live
+    - npm.cmd run test:codex:live
   when: manual
 
 gitlab:

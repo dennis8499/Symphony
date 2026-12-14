@@ -38,31 +38,50 @@ export async function findCodex(explicit: string): Promise<string> {
 }
 
 export async function workflowBody(cwd: string): Promise<string> {
+  const project = await readWorkflow(cwd);
+  if (project !== undefined) { return project; }
+  const bundled = await readWorkflow(path.resolve(__dirname, ".."));
+  if (!bundled) { throw new Error("找不到內建 WORKFLOW.md，請重新安裝 Symphony。"); }
+  return bundled;
+}
+
+async function readWorkflow(cwd: string): Promise<string | undefined> {
   const file = path.join(cwd, "WORKFLOW.md");
   let info;
   try { info = await lstat(file); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") { return ""; }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") { return undefined; }
     throw error;
   }
   if (!info.isFile() || info.isSymbolicLink() || !within(await realpath(cwd), await realpath(file))) {
     throw new Error("WORKFLOW.md must be a regular file inside the checkout.");
   }
   if (info.size > 128 * 1024) { throw new Error("WORKFLOW.md exceeds 128 KiB."); }
-  return (await readFile(file, "utf8")).replace(/^\uFEFF/, "").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+  const bytes = await readFile(file);
+  if (bytes.length > 128 * 1024) { throw new Error("WORKFLOW.md exceeds 128 KiB."); }
+  const markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const header = /^---\r?\n/.exec(markdown);
+  if (header) {
+    const rest = markdown.slice(header[0].length);
+    const closing = /^---\r?$/m.exec(rest);
+    if (closing) { return rest.slice(closing.index + closing[0].length).trim(); }
+  }
+  return markdown.trim();
 }
 
 interface RpcMessage { id?: number | string; method?: string; result?: unknown; error?: unknown; params?: unknown; }
-interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; pause: () => void; resume: () => void; }
+interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; }
 interface Turn { id: string; status: string; error?: { codexErrorInfo?: unknown } | null; }
 export class CodexShutdownUncertainError extends Error {}
 
 export interface RpcOptions {
   args?: string[];
   env?: NodeJS.ProcessEnv;
-  onRequest?: (method: string, params: unknown) => Promise<unknown>;
-  onNotification?: (method: string, params: unknown) => void;
 }
+
+const disabledFeatures = {
+  hooks: false, apps: false, plugins: false, multi_agent: false, multi_agent_v2: false, request_permissions_tool: false,
+};
 
 export class Rpc {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -72,14 +91,16 @@ export class Rpc {
   private nextId = 0;
   private failure?: Error;
   private pendingTurnFailure?: (error: Error) => void;
-  private operatorRequests = 0;
   private readonly terminated: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   constructor(executable: string, cwd: string, log: (message: string) => void, options: RpcOptions = {}) {
     this.child = spawn(executable, options.args ?? [
       "-c", 'sandbox_mode="workspace-write"',
       "-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
-      "-c", 'web_search="disabled"',
+      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+      "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
+      ...Object.keys(disabledFeatures).flatMap(name => ["-c", `features.${name}=false`]),
+      ...(process.platform === "win32" ? ["-c", 'windows.sandbox="elevated"'] : []),
       "app-server", "--listen", "stdio://",
     ], { cwd, env: options.env ?? childEnvironment(), windowsHide: true, stdio: "pipe" });
     this.child.stderr.resume();
@@ -102,27 +123,10 @@ export class Rpc {
       catch { this.fail(new Error("Codex app-server returned invalid JSON.")); return; }
       if (message.method && message.id !== undefined) {
         if (/^[\w/]+$/.test(message.method)) { log(`Codex requested operator action (${message.method}).`); }
-        const id = message.id;
-        const request = options.onRequest;
-        if (!request) {
-          this.child.stdin.write(JSON.stringify({ id, error: { code: -32001, message: "Operator input is required" } }) + "\n");
-          this.fail(new Error("Codex requested operator input or approval. Review the checkout and retry when ready."));
-        } else {
-          if (this.operatorRequests++ === 0) { for (const entry of this.pending.values()) { entry.pause(); } }
-          void Promise.resolve().then(() => request(message.method!, message.params)).then((result) => {
-            if (this.child.stdin.writable && !this.failure) { this.child.stdin.write(JSON.stringify({ id, result }) + "\n"); }
-          }, (error: unknown) => {
-            if (this.child.stdin.writable) {
-              this.child.stdin.write(JSON.stringify({ id, error: { code: -32001, message: "Operator action was not completed" } }) + "\n");
-            }
-            this.fail(error instanceof Error ? error : new Error("Codex operator action failed."));
-            // An unsupported or cancelled request must not let a non-blocking
-            // turn continue while the host unwinds.
-            this.child.kill();
-          }).finally(() => {
-            if (--this.operatorRequests === 0) { for (const entry of this.pending.values()) { entry.resume(); } }
-          });
+        if (this.child.stdin.writable) {
+          this.child.stdin.write(JSON.stringify({ id: message.id, error: { code: -32001, message: "Operator input is required" } }) + "\n");
         }
+        this.fail(new Error("Codex requested operator input or approval. Review the checkout and retry when ready."));
       } else if (typeof message.id === "number") {
         const entry = this.pending.get(message.id);
         this.pending.delete(message.id);
@@ -136,10 +140,6 @@ export class Rpc {
         else { this.completed.set(turn.id, turn); }
       } else if (message.method === "turn/started") {
         log("Codex turn started.");
-      }
-      if (message.method && message.id === undefined) {
-        try { options.onNotification?.(message.method, message.params); }
-        catch (error) { this.fail(error instanceof Error ? error : new Error("Invalid Codex notification.")); }
       }
     });
   }
@@ -156,34 +156,17 @@ export class Rpc {
     if (this.failure) { throw this.failure; }
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
-      let timer: NodeJS.Timeout | undefined;
-      let started = 0;
-      let remaining = timeout;
-      let disposed = false;
       const dispose = () => {
-        disposed = true;
-        if (timer) { clearTimeout(timer); timer = undefined; }
+        clearTimeout(timer);
         signal.removeEventListener("abort", cancel);
         this.pending.delete(id);
       };
       const cancel = () => { dispose(); reject(signal.reason); };
-      const pause = () => {
-        if (!timer) { return; }
-        clearTimeout(timer);
-        timer = undefined;
-        remaining = Math.max(0, remaining - (Date.now() - started));
-      };
-      const resume = () => {
-        if (disposed || timer) { return; }
-        started = Date.now();
-        timer = setTimeout(() => { dispose(); reject(new TransientError(`Codex timed out during ${method}.`)); }, remaining);
-      };
+      const timer = setTimeout(() => { dispose(); reject(new TransientError(`Codex timed out during ${method}.`)); }, timeout);
       this.pending.set(id, {
         resolve: (value) => { dispose(); resolve(value as T); },
         reject: (error) => { dispose(); reject(error); },
-        pause, resume,
       });
-      if (!this.operatorRequests) { resume(); }
       signal.addEventListener("abort", cancel, { once: true });
       this.child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
@@ -239,37 +222,42 @@ export class Rpc {
   }
 }
 
-interface Sandbox { type?: string; networkAccess?: boolean; }
+interface Thread {
+  thread: { id: string };
+  cwd: string;
+  sandbox: { type: string; networkAccess?: boolean; writableRoots?: string[]; excludeTmpdirEnvVar?: boolean; excludeSlashTmp?: boolean };
+  approvalPolicy: string;
+}
 
-export interface AvailableModel { id: string; model: string; displayName: string; isDefault: boolean; efforts: string[]; }
-export async function availableModels(executable: string, cwd: string, signal: AbortSignal): Promise<AvailableModel[]> {
-  const rpc = new Rpc(executable, cwd, () => {}, { args: ["-c", "features.hooks=false", "-c", "features.apps=false",
-    "-c", "features.plugins=false", "app-server", "--listen", "stdio://"] });
-  try {
-    await rpc.call("initialize", signal, { clientInfo: { name: "symphony_gitlab", version: "0.1.3" } });
-    rpc.notify("initialized");
-    const models: AvailableModel[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      const page = await rpc.call<{ data: { id: string; model: string; displayName: string; isDefault: boolean;
-        supportedReasoningEfforts: { reasoningEffort: string }[] }[]; nextCursor?: string | null }>("model/list", signal,
-        { cursor, limit: 100, includeHidden: false });
-      if (!Array.isArray(page.data)) { throw new Error("Cannot read the Codex model list."); }
-      for (const model of page.data) {
-        if (typeof model.id !== "string" || typeof model.model !== "string" || typeof model.displayName !== "string" ||
-          !Array.isArray(model.supportedReasoningEfforts) || model.model.length > 128 || model.displayName.length > 256) {
-          throw new Error("Cannot read the Codex model list.");
-        }
-        models.push({ id: model.id, model: model.model, displayName: model.displayName, isDefault: model.isDefault === true,
-          efforts: model.supportedReasoningEfforts.map((entry) => entry.reasoningEffort).filter((effort) => typeof effort === "string") });
-      }
-      cursor = page.nextCursor ?? undefined;
-      if (cursor && (seen.has(cursor) || seen.size >= 100)) { throw new Error("Codex model pagination did not advance."); }
-      if (cursor) { seen.add(cursor); }
-    } while (cursor);
-    return models;
-  } finally { await rpc.close(); }
+async function startIsolatedThread(rpc: Rpc, cwd: string, signal: AbortSignal): Promise<string> {
+  const { config } = await rpc.call<{ config: { mcp_servers?: object; plugins?: object } }>(
+    "config/read", signal, { cwd, includeLayers: false });
+  const disabled = (entries: object = {}, mcp = false) => Object.fromEntries(Object.keys(entries).map(name =>
+    [name, mcp ? { enabled: false, command: "__disabled__" } : { enabled: false }]));
+  const result = await rpc.call<Thread>("thread/start", signal, {
+    cwd, sandbox: "workspace-write", approvalPolicy: "never", ephemeral: true, dynamicTools: [],
+    config: { features: disabledFeatures, web_search: "disabled",
+      mcp_servers: disabled(config.mcp_servers, true), plugins: disabled(config.plugins) },
+  }, 30_000);
+  const threadId = result.thread?.id;
+  const sandbox = result.sandbox;
+  if (!threadId || !result.cwd || path.relative(cwd, result.cwd) || result.approvalPolicy !== "never" ||
+      sandbox?.type !== "workspaceWrite" || (sandbox.networkAccess !== undefined && sandbox.networkAccess !== false) ||
+      sandbox.excludeTmpdirEnvVar !== true || sandbox.excludeSlashTmp !== true ||
+      sandbox.writableRoots?.some(root => !path.isAbsolute(root) || path.relative(cwd, root) !== "")) {
+    throw new Error("Codex did not apply the required workspace sandbox and approval policy.");
+  }
+  const servers = await rpc.call<{ data: { runtimeStatus?: string; tools: object; resources: unknown[]; resourceTemplates: unknown[] }[];
+    nextCursor?: string }>("mcpServerStatus/list", signal, { threadId });
+  if (servers.nextCursor || servers.data.some(server => server.runtimeStatus !== "disabled" ||
+      Object.keys(server.tools).length || server.resources.length || server.resourceTemplates.length)) {
+    throw new Error("Disable external tools for the Codex session before dispatching.");
+  }
+  const hooks = await rpc.call<{ data: { hooks: { enabled: boolean }[]; errors: unknown[] }[] }>("hooks/list", signal, { threadId });
+  if (hooks.data.some(entry => entry.errors.length || entry.hooks.some(hook => hook.enabled !== false))) {
+    throw new Error("Codex 仍有啟用的 hooks 或無法確認其狀態，已停止本次任務。");
+  }
+  return threadId;
 }
 
 export async function runCodex(executable: string, cwd: string, prompt: string, signal: AbortSignal,
@@ -281,7 +269,7 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
   let threadId: string | undefined;
   let turnId: string | undefined;
   try {
-    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.3" } });
+    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.4" }, capabilities: { experimentalApi: true } });
     rpc.notify("initialized");
     if (process.platform === "win32") {
       const windows = await rpc.call<{ status: string }>("windowsSandbox/readiness", runSignal);
@@ -289,20 +277,15 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
     }
     const account = await rpc.call<{ account: unknown; requiresOpenaiAuth: boolean }>("account/read", runSignal, { refreshToken: false });
     if (account.requiresOpenaiAuth && !account.account) { throw new Error("Sign in to Codex CLI before starting the issue."); }
-    const thread = await rpc.call<{ thread: { id: string }; sandbox: Sandbox; approvalPolicy: string }>("thread/start", runSignal, {
-      cwd, sandbox: "workspace-write", ephemeral: true,
-    }, 30_000);
-    threadId = thread.thread.id;
-    if (thread.sandbox?.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
-      throw new Error("Codex did not apply the required workspace sandbox and approval policy.");
-    }
+    threadId = await startIsolatedThread(rpc, cwd, runSignal);
     const started = await rpc.call<{ turn: Turn }>("turn/start", runSignal, {
-      threadId, cwd,
+      threadId, cwd, approvalPolicy: "never",
       sandboxPolicy: { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true },
       input: [{ type: "text", text: prompt, text_elements: [] }],
     });
     turnId = started.turn.id;
+    if (!turnId) { throw new Error("Codex 未回傳回合識別碼。"); }
     const finished = await rpc.waitForTurn(turnId, runSignal);
     if (finished.status !== "completed") {
       const errorInfo = JSON.stringify(finished.error?.codexErrorInfo ?? "");

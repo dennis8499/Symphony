@@ -1,9 +1,8 @@
-import { verdict } from "./review-service";
 import type { Issue, Job } from "./core";
 import type { View } from "./controller";
 
 export const phaseText: Record<Job["phase"], string> = {
-  queued: "待派送", running: "執行中", waitingForInput: "等待回覆", retryWaiting: "等待重試", blocked: "需要處理",
+  queued: "待派送", running: "執行中", retryWaiting: "等待重試", blocked: "需要處理",
   review: "待審查", publishing: "發布中", published: "已建立草稿 MR", noChanges: "沒有變更",
 };
 
@@ -25,7 +24,6 @@ const diagnostics: Record<string, string> = {
   "The issue no longer meets the dispatch conditions.": "此 Issue 已不符合派送條件。",
   "The label change could not be confirmed. Refresh to check GitLab before trying again.": "無法確認標籤是否已變更。請重新整理並確認 GitLab 狀態後再試。",
   "Rebuild is available when a ready issue has a review against the previous default branch.": "當待派送 Issue 的審查基於舊的預設分支時，才能重建審查。",
-  "An earlier review already has a remote branch. Resolve it in GitLab before rebuilding.": "先前的審查已有遠端分支，請先在 GitLab 處理後再重建。",
   "The current review changed. Open it again before rebuilding.": "目前的審查已變更，請重新開啟後再重建。",
   "GitLab no longer authorizes the session.": "GitLab 已不再授權此工作階段。",
   "This issue does not have a local checkout yet.": "此 Issue 尚無本機工作目錄。",
@@ -40,14 +38,6 @@ const diagnostics: Record<string, string> = {
   "Codex turn completed.": "Codex 回合已完成。",
   "Set Symphony: Codex Executable to the absolute path of the native Codex executable.": "請將 Symphony：Codex 執行檔設為原生 Codex 執行檔的絕對路徑。",
   "Codex CLI was not found. Install it or set Symphony: Codex Executable.": "找不到 Codex CLI。請安裝它或設定 Symphony：Codex 執行檔。",
-  "Codex CLI 0.177.3 or newer is required for the SDLC workflow.": "SDLC 工作流程需要 Codex CLI 0.177.3 以上版本。",
-  "PowerShell 7 could not be started. Install it or set Symphony: SDLC PowerShell Path.": "無法啟動 PowerShell 7。請安裝它或設定 Symphony 的 SDLC PowerShell 路徑。",
-  "Cannot overwrite existing hook trust belonging to another Codex session.": "此 hook 識別鍵已有其他 Codex 工作階段的信任設定，無法安全覆寫。",
-  "The saved SDLC runtime was modified.": "本機 SDLC runtime 已變更；為保護原任務，無法直接恢復。",
-  "The saved SDLC configuration was modified.": "本機 SDLC 任務設定已變更；為保護原任務，無法直接恢復。",
-  "The selected MCP tools changed since this task started.": "所選 MCP 工具已與任務開始時不同，請先恢復原本設定。",
-  "The SDLC question has changed. Open the current question again.": "SDLC 問題已變更，請重新開啟目前的問題。",
-  "Resume dispatch and confirm the previous task stopped before continuing this issue.": "請先啟用派送，並確認先前任務已停止，再繼續此 Issue。",
   "WORKFLOW.md must be a regular file inside the checkout.": "WORKFLOW.md 必須是工作目錄內的一般檔案。",
   "WORKFLOW.md exceeds 128 KiB.": "WORKFLOW.md 超過 128 KiB。",
   "Codex app-server stopped accepting input.": "Codex app-server 已停止接受輸入。",
@@ -63,11 +53,6 @@ const diagnostics: Record<string, string> = {
   "Codex could not complete the turn because its connection was interrupted.": "Codex 連線中斷，無法完成此回合。",
   "Codex did not complete the turn. Review the checkout before retrying.": "Codex 未完成此回合。請先檢查工作目錄再重試。",
   "The Codex turn exceeded 30 minutes.": "Codex 回合已超過 30 分鐘。",
-  "The Codex turn exceeded 30 minutes of active execution.": "Codex 的實際執行時間已超過 30 分鐘。",
-  "SDLC hooks were not approved.": "尚未核准 SDLC hooks，任務已停止。",
-  "Codex did not confirm trust for all SDLC hooks.": "Codex 未確認所有 SDLC hooks 的信任狀態，任務已停止。",
-  "The project already defines an SDLC hook; resolve the duplicate before dispatching.": "專案已設定重複的 SDLC hook；請先處理後再派送。",
-  "The project's SDLC version conflicts with Symphony's SDLC 5.3.1 runtime.": "專案的 SDLC 版本與 Symphony 內附的 5.3.1 不一致，請先處理版本衝突。",
   "Enter the GitLab HTTPS base URL.": "請輸入 GitLab HTTPS 基底網址。",
   "Enter a GitLab HTTPS base URL without credentials or query parameters.": "請輸入不含認證資訊或查詢參數的 GitLab HTTPS 基底網址。",
   "Enter a GitLab HTTPS URL or a loopback HTTP URL.": "請輸入 GitLab HTTPS 網址，或使用 127.0.0.1 的本機 HTTP 網址。",
@@ -136,10 +121,6 @@ export function translateDiagnostic(value: string): string {
   if (operator?.[1]) { return `Codex 需要人工操作（${operator[1]}）。`; }
   const timeout = /^Codex timed out during (.+)\.$/.exec(value);
   if (timeout?.[1]) { return `Codex 在 ${timeout[1]} 逾時。`; }
-  const delivery = /^SDLC delivery check did not pass(?: \(([^)]+)\))?; inspect the local documents before retrying\.$/.exec(value);
-  if (delivery) { return `SDLC 交付檢查未通過${delivery[1] ? `（${delivery[1]}）` : ""}；請檢查本機文件後重試。`; }
-  const mcpUnavailable = /^Selected MCP server (is unavailable|has no available tools): ([\w.-]+)\.$/.exec(value);
-  if (mcpUnavailable) { return `所選 MCP 伺服器 ${mcpUnavailable[2]} 無法使用或沒有可用工具。`; }
   const missing = /^Cannot find (.+)\.$/.exec(value);
   if (missing?.[1]) { return `找不到 ${missing[1]}。`; }
   const input = /^Invalid input at line (\d+), column (\d+)$/.exec(value);
@@ -166,8 +147,8 @@ export interface DashboardState {
 export const dashboardCommands: Record<string, string> = {
   connect: "symphony.connect", disconnect: "symphony.disconnect", start: "symphony.start", stop: "symphony.stop",
   refresh: "symphony.refresh", logs: "symphony.logs", settings: "symphony.settings", markReady: "symphony.markReady",
-  unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review", answerInput: "symphony.answerInput",
-  requestRework: "symphony.requestRework", reconcile: "symphony.reconcile",
+  unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review",
+  reconcile: "symphony.reconcile",
   publish: "symphony.publish", openIssue: "symphony.openIssue", openWorkspace: "symphony.openWorkspace", openMr: "symphony.openMr",
   claimManagement: "symphony.claimManagement", checkManagement: "symphony.checkManagement",
   releaseManagement: "symphony.releaseManagement", confirmRecovery: "symphony.confirmRecovery",
@@ -212,41 +193,32 @@ export function issueModel(view: View, issue: Issue, redact: (value: string) => 
     const limited = Boolean(record?.publicationRetryAt && record.publicationRetryAt > Date.now());
     const job = record?.job;
     const busy = view.busyIssues.includes(issue.key);
-    const origin = record?.sdlc?.pending?.groupId;
-    const foreign = job?.phase === "waitingForInput" && origin !== undefined && origin !== view.connection?.group.id;
-    const writable = !foreign && !view.recovering && view.owner && view.hasSession && !view.connecting && !view.draining && !busy;
+    const writable = !view.recovering && view.owner && view.hasSession && !view.connecting && !view.draining && !busy;
     const actions = ["openIssue"];
     if (writable) { actions.push(issue.ready ? "unmarkReady" : "markReady"); }
     if (record?.review) { actions.push("review"); }
-    const canAnswer = !foreign && !view.recovering && view.owner && view.hasSession && !view.connecting && !busy && view.trusted &&
-      (view.activeIssue === issue.key || (!view.activeIssue && view.connection?.enabled && !view.draining));
-    if (canAnswer && issue.ready && job?.phase === "waitingForInput" && record?.sdlc?.pending) { actions.push("answerInput"); }
     if (writable && view.trusted && issue.ready && (job?.phase === "blocked" || job?.phase === "retryWaiting")) { actions.push("retry"); }
     if (writable && view.trusted && !view.publishing && view.activeIssue !== issue.key && job?.phase === "review" && record?.review) {
       const branch = view.snapshot?.projects.get(issue.projectId)?.defaultBranch;
       if (record.publicationPending) { actions.push("reconcile"); }
       else if (issue.ready && branch && !record.mr) {
         if (branch !== record.review.target) { actions.push("rebuild"); }
-        else if (verdict(record) !== "PASS") { actions.push("requestRework"); }
         else if (!limited) { actions.push("publish"); }
       }
     }
-    if (!foreign && job && ["review", "published", "blocked", "retryWaiting", "waitingForInput"].includes(job.phase)) { actions.push("openWorkspace"); }
+    if (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase)) { actions.push("openWorkspace"); }
     if (record?.mr) { actions.push("openMr"); }
     let status = job ? phaseText[job.phase] : issue.ready ? "待派送" : "尚未標記待派送";
     if (job?.phase === "queued" && !issue.ready) { status = "尚未標記待派送"; }
     if (record?.mr?.state === "closed") { status = "草稿 MR 已關閉"; }
-    if (foreign) { status = "其他群組待答，請切回原群組"; }
     if (job?.phase === "review") {
-      status = record?.publicationPending ? "發布結果待核對" : limited ? "GitLab 限流 · 等待重試" : `待審查 · ${verdict(record)}`;
+      status = record?.publicationPending ? "發布結果待核對" : limited ? "GitLab 限流 · 等待重試" : "待審查";
     }
     return { key: issue.key, revision: actionRevision(view, issue.key), project: redact(view.snapshot?.projects.get(issue.projectId)?.path ?? String(issue.projectId)),
       iid: issue.iid, title: redact(issue.title), status,
-      detail: [job?.phase === "review" && !record?.publicationPending && verdict(record) !== "PASS"
-        ? "可檢視差異，修正並重新審核通過後才能發布。" : "", limited
+      detail: limited
         ? `請於 ${new Date(record!.publicationRetryAt!).toLocaleString()} 後重新檢視差異並確認發布。`
-        : job?.message && !record?.publicationRetryAt ? translateDiagnostic(redact(job.message)) : "", ...(record?.deliveryWarnings ?? []).map(redact)]
-        .filter(Boolean).join(" ") || undefined,
+        : job?.message && !record?.publicationRetryAt ? translateDiagnostic(redact(job.message)) : undefined,
       ready: issue.ready, phase: job?.phase, busy, actions };
 }
 

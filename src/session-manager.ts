@@ -3,9 +3,8 @@ import path from "node:path";
 import { interruptedPublication } from "./run-state-store";
 import { Git } from "./git";
 import type { GitLab, Snapshot } from "./gitlab";
-import type { InputQuestion } from "./interaction";
 import type { Publication } from "./publish";
-import { accountKey, type Connection, type Records, type RunGuard, type SdlcPending, type Store } from "./storage";
+import { accountKey, type Connection, type Records, type RunGuard, type Store } from "./storage";
 
 export interface Session {
   readonly managing: boolean;
@@ -17,8 +16,6 @@ export interface Session {
   lifetime: AbortController;
   snapshot?: Snapshot;
   active?: { id: string; key: string; stop: AbortController; done: Promise<void> };
-  waiting?: { key: string; id: string; kind: SdlcPending["kind"]; questions: InputQuestion[]; details?: string;
-    resolve: (answers: Record<string, string>) => void; reject: (error: Error) => void; answering: boolean };
   publishing?: Promise<Publication>;
   busyIssues: Set<string>;
   labelUpdates: Map<string, Promise<void>>;
@@ -28,13 +25,6 @@ export interface Session {
   lastSync?: number;
   failures: number;
   nextPoll: number;
-}
-
-
-export function foreignPending(session: Session, key: string): boolean {
-  const record = session.records[key];
-  const groupId = record?.sdlc?.pending?.groupId;
-  return record?.job.phase === "waitingForInput" && groupId !== undefined && groupId !== session.connection.group.id;
 }
 
 export class SessionManager {

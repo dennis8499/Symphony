@@ -9,7 +9,7 @@ async function main() {
   const chrome = process.env.SYMPHONY_CHROME_EXE || (process.platform === "win32"
     ? path.join(process.env.ProgramFiles, "Google", "Chrome", "Application", "chrome.exe") : "chromium");
   const page = pathToFileURL(path.resolve(__dirname, "../test/dashboard.fixture.html"));
-  for (const [width, theme, extra] of [[1024, "light", ""], [320, "dark", "&waiting"], [240, "contrast", "&waiting&highContrast"], [640, "zoom", "&zoom"]]) {
+  for (const [width, theme, extra] of [[1024, "light", ""], [320, "dark", "&retry"], [240, "contrast", "&retry&highContrast"], [640, "zoom", "&zoom"]]) {
     const dir = await mkdtemp(path.join(tmpdir(), "symphony-dashboard-"));
     try {
       const args = ["--headless", "--disable-background-networking", "--disable-sync", "--no-first-run", "--no-default-browser-check",
@@ -22,9 +22,9 @@ async function main() {
       assert.match(body, /data-probed="true"/);
       assert.match(body, /data-overflow="false"/);
       assert.match(body, /data-xss="clean"/);
-      if (extra.includes("waiting")) {
-        assert.ok(html.includes('class="current-indicator">等待回覆<'));
-        assert.ok(html.includes('data-action="requestRework"'));
+      if (extra.includes("retry")) {
+        assert.ok(html.includes('class="current-indicator">執行中<'));
+        assert.ok(html.includes('data-action="retry"'));
       }
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 4 }); }
   }

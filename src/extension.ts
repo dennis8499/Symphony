@@ -1,14 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
 import * as vscode from "vscode";
-import { availableModels, findCodex } from "./codex";
 import { Controller, type View } from "./controller";
 import type { Issue, Project } from "./core";
 import type { ChangedFile } from "./git";
 import { Store } from "./storage";
 import { Dashboard } from "./dashboard";
-import { command } from "./process";
-import { findPwsh, supportsSdlcVersion, verifyRuntimePayload } from "./runtime";
 import { DiffRequiredError, reviewIdentity, type PublicationPreview } from "./review-service";
 import { actionRevision, currentAction, issueModel, pendingPublications, translateDiagnostic, type DashboardEvent } from "./ui";
 
@@ -84,10 +80,10 @@ class IssueTree implements vscode.TreeDataProvider<Item> {
     const readyHint = issue.ready ? "移除待派送標籤會停止此 Issue 的執行，並使其失去後續發布資格。"
       : "標記待派送後，若派送已啟用，任務可能立即開始。";
     item.tooltip = [model.title, model.status, model.detail, readyHint].filter(Boolean).join("\n");
-    item.iconPath = new vscode.ThemeIcon(job?.phase === "running" ? "sync" : job?.phase === "waitingForInput" ? "comment-discussion" : job?.phase === "review" ? "diff"
+    item.iconPath = new vscode.ThemeIcon(job?.phase === "running" ? "sync" : job?.phase === "review" ? "diff"
       : job?.phase === "blocked" ? "warning" : job?.phase === "published" ? "git-pull-request" : "issues");
     item.contextValue = ["symphony", ...model.actions].join(":");
-    item.command = { command: model.actions.includes("answerInput") ? "symphony.answerInput" : record?.review ? "symphony.review" : "symphony.openIssue", title: "開啟 Issue", arguments: [entry] };
+    item.command = { command: record?.review ? "symphony.review" : "symphony.openIssue", title: "開啟 Issue", arguments: [entry] };
     return item;
   }
 }
@@ -100,10 +96,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const output = vscode.window.createOutputChannel("Symphony");
   const storage = new Store(context.globalStorageUri.fsPath);
   const documents = new Map<string, ReviewDocument>();
-  const approvalDocuments = new Map<string, string>();
   const publicationPreviews = new Map<string, PublicationPreview>();
   const confirming = new Set<PublicationPreview>();
-  const notifiedQuestions = new Set<string>();
   const events: DashboardEvent[] = [];
   let reviewAccount = "";
   let tree: IssueTree;
@@ -111,39 +105,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const app = new Controller(storage, context.secrets, () => {
     const config = vscode.workspace.getConfiguration("symphony", null);
     return { codex: config.inspect<string>("codexExecutable")?.globalValue ?? "",
-      caFile: config.inspect<string>("gitlabCaFile")?.globalValue ?? "",
-      sdlc: { pwshPath: config.inspect<string>("sdlc.pwshPath")?.globalValue ?? "",
-        reviewMaxRounds: config.inspect<number>("sdlc.reviewMaxRounds")?.globalValue ?? 3,
-        agentModels: config.inspect<Record<string, string>>("sdlc.agentModels")?.globalValue ?? {},
-        agentEfforts: config.inspect<Record<string, string>>("sdlc.agentEfforts")?.globalValue ?? {} } };
+      caFile: config.inspect<string>("gitlabCaFile")?.globalValue ?? "" };
   }, () => vscode.workspace.isTrusted, () => {
     const view = app.view();
     const account = view.sessionId ?? "";
     if (reviewAccount !== account) {
       documents.clear();
-      approvalDocuments.clear();
       for (const preview of publicationPreviews.values()) { app.discardPreview(preview); }
       publicationPreviews.clear();
-      notifiedQuestions.clear();
       events.length = 0;
       reviewAccount = account;
     }
     tree.refresh();
     dashboard?.update();
-    if (view.owner && !view.recovering) {
-      for (const [key, record] of Object.entries(view.records)) {
-        const pending = record.job.phase === "waitingForInput" ? record.sdlc?.pending : undefined;
-        const issue = view.snapshot?.issues.get(key);
-        if (!pending || !issue || !issueModel(view, issue).actions.includes("answerInput") || notifiedQuestions.has(pending.id)) { continue; }
-        notifiedQuestions.add(pending.id);
-        void vscode.window.showInformationMessage(`Issue #${issue.iid} 的 SDLC 流程正在等待回覆。`, "回覆")
-          .then((choice) => {
-            if (choice === "回覆" && app.pendingInput(key)?.id === pending.id) {
-              void vscode.commands.executeCommand("symphony.answerInput", { kind: "issue", issue, revision: actionRevision(view, key) });
-            }
-          });
-      }
-    }
     void vscode.commands.executeCommand("setContext", "symphony.connected", Boolean(view.connection));
     void vscode.commands.executeCommand("setContext", "symphony.owner", view.owner);
     void vscode.commands.executeCommand("setContext", "symphony.management", view.management);
@@ -153,7 +127,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void vscode.commands.executeCommand("setContext", "symphony.session", view.hasSession);
     void vscode.commands.executeCommand("setContext", "symphony.trusted", view.trusted);
     void vscode.commands.executeCommand("setContext", "symphony.connecting", view.connecting);
-  }, (line) => record(line), vscode.Uri.joinPath(context.extensionUri, "dist", "sdlc").fsPath);
+  }, record);
   controller = app;
   function record(line: string): void {
     const translated = translateDiagnostic(app.redact(line));
@@ -207,13 +181,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return picked?.key;
   }
 
-  async function showLocalDetails(content: string, name: string): Promise<void> {
-    const id = randomUUID();
-    approvalDocuments.set(id, content);
-    const uri = vscode.Uri.from({ scheme, authority: id, path: `/${name}` });
-    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: true });
-  }
-
   function diffUri(key: string, identity: string, file: ChangedFile, field: ReviewDocument["field"]): vscode.Uri {
     const id = randomUUID();
     documents.set(id, { key, identity, field, file: file.path,
@@ -239,7 +206,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(scheme, {
     async provideTextDocumentContent(uri, token) {
-      const approval = approvalDocuments.get(uri.authority);
+      const approval = publicationPreviews.get(uri.authority)?.summary;
       if (approval !== undefined) { return approval; }
       const doc = documents.get(uri.authority);
       if (!doc || token.isCancellationRequested) { return ""; }
@@ -257,7 +224,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const preview = publicationPreviews.get(id);
     if (preview) { app.discardPreview(preview); publicationPreviews.delete(id); }
     documents.delete(id);
-    approvalDocuments.delete(id);
   }), vscode.workspace.onDidGrantWorkspaceTrust(() => {
     tree.refresh();
     dashboard.update();
@@ -301,16 +267,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (!issue) { return; }
     const choice = await vscode.window.showWarningMessage(`請確認先前的 Codex 任務 ${issue} 已停止。`,
       { modal: true, detail: app.view().recoveringCandidate
-        ? "確認後將保留工作目錄與已儲存的候選版本。請先檢查內容，再手動決定是否重新執行這張 Issue。"
-        : app.view().connection?.enabled ? "確認後將依原本的自動派送設定繼續，該 Issue 可能再次執行。"
-        : "確認後仍會保持停止，需手動啟用派送。" }, "確認已停止");
+        ? "確認後將核對候選版本。可驗證的版本會回到人工審查，其餘保留工作目錄供檢查。"
+        : "將保留工作目錄。請檢查內容後再手動重試這張 Issue。" }, "確認已停止");
     if (choice === "確認已停止" && issue === app.view().recovering) {
       ensureCurrent("confirmRecovery", undefined, revision);
-      await app.confirmRecovery(async files => {
-        const choice = await vscode.window.showWarningMessage("是否將下列來源未確認的暫存檔移至工作目錄外保存？",
-          { modal: true, detail: ["完整文件會保留原狀。取消會保留檔案並維持暫停。", ...files].join("\n\n") }, "確認隔離");
-        return choice === "確認隔離" && app.view().recovering === issue;
-      });
+      await app.confirmRecovery();
     }
   });
 
@@ -331,50 +292,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   handle("dashboard", () => dashboard.open());
   handle("settings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:symphony-local.symphony-gitlab"));
-  handle("configureSdlcAgent", async () => {
-    const agent = await vscode.window.showQuickPick(["orchestrator", "sa-analyst", "implementer", "reviewer"],
-      { title: "選擇 SDLC 代理", ignoreFocusOut: true });
-    if (!agent) { return; }
-    await mkdir(storage.root, { recursive: true });
-    const config = vscode.workspace.getConfiguration("symphony", null);
-    const executable = await findCodex(config.inspect<string>("codexExecutable")?.globalValue ?? "");
-    const models = await availableModels(executable, storage.root, AbortSignal.timeout(30_000));
-    const selected = await vscode.window.showQuickPick([{ label: "沿用 Codex 設定", description: "inherit", value: "inherit" },
-      ...models.filter((model) => /^\S{1,128}$/.test(model.model))
-        .map((model) => ({ label: model.displayName, description: model.model, value: model.model }))],
-    { title: `${agent} 的模型`, placeHolder: "模型清單來自目前的 Codex", ignoreFocusOut: true });
-    if (!selected) { return; }
-    const model = models.find((entry) => entry.model === selected.value) ?? models.find((entry) => entry.isDefault);
-    const allowedEfforts = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
-    const choices = selected.value === "inherit" ? [...allowedEfforts] : (model?.efforts ?? []).filter((value) => allowedEfforts.has(value));
-    const effort = await vscode.window.showQuickPick(["inherit", ...new Set(choices)],
-      { title: `${agent} 的推理深度`, placeHolder: "inherit 會沿用主對話；實際相容性會在啟動時檢查", ignoreFocusOut: true });
-    if (!effort) { return; }
-    const modelSettings = { ...(config.inspect<Record<string, string>>("sdlc.agentModels")?.globalValue ?? {}), [agent]: selected.value };
-    const effortSettings = { ...(config.inspect<Record<string, string>>("sdlc.agentEfforts")?.globalValue ?? {}), [agent]: effort };
-    await config.update("sdlc.agentModels", modelSettings, vscode.ConfigurationTarget.Global);
-    await config.update("sdlc.agentEfforts", effortSettings, vscode.ConfigurationTarget.Global);
-  });
-  handle("sdlcDiagnostics", async () => {
-    await mkdir(storage.root, { recursive: true });
-    const config = vscode.workspace.getConfiguration("symphony", null);
-    const lines = ["Symphony SDLC 環境檢查", ""];
-    try {
-      const payload = await verifyRuntimePayload(vscode.Uri.joinPath(context.extensionUri, "dist", "sdlc").fsPath);
-      lines.push(`工作流：${payload.manifest.workflowVersion}（${Object.keys(payload.manifest.files).length} 個檔案已核對）`);
-    } catch (error) { lines.push(`工作流：${error instanceof Error ? error.message : "無法讀取"}`); }
-    try {
-      const executable = await findCodex(config.inspect<string>("codexExecutable")?.globalValue ?? "");
-      const version = (await command(executable, ["--version"], { cwd: storage.root, signal: AbortSignal.timeout(10_000) })).toString("utf8").trim();
-      lines.push(`Codex：${version}（${supportsSdlcVersion(version) ? "版本符合" : "需要 0.177.3 以上"}）`, `位置：${executable}`);
-    } catch (error) { lines.push(`Codex：${error instanceof Error ? error.message : "無法啟動"}`); }
-    try {
-      const executable = await findPwsh(config.inspect<string>("sdlc.pwshPath")?.globalValue ?? "", storage.root, AbortSignal.timeout(20_000));
-      lines.push(`PowerShell 7：${executable}`);
-    } catch (error) { lines.push(`PowerShell 7：${error instanceof Error ? error.message : "無法啟動"}`); }
-    lines.push("Hook 信任與沙箱狀態會在每次 Issue 啟動時實際檢查。");
-    await showLocalDetails(lines.join("\n"), "sdlc-diagnostics.txt");
-  });
   handle("disconnect", () => app.disconnect());
   handle("start", () => app.setEnabled(true));
   handle("stop", () => app.setEnabled(false));
@@ -383,53 +300,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   handle("markReady", async (entry?: Item) => { const key = await keyFor("markReady", entry); if (key) { await app.setReady(key, true); } });
   handle("unmarkReady", async (entry?: Item) => { const key = await keyFor("unmarkReady", entry); if (key) { await app.setReady(key, false); } });
   handle("retry", async (entry?: Item) => { const key = await keyFor("retry", entry); if (key) { await app.retry(key); } });
-  handle("answerInput", async (entry?: Item) => {
-    const key = await keyFor("answerInput", entry);
-    if (!key) { return; }
-    const revision = actionRevision(app.view(), key);
-    const answer = (id: string, values?: Record<string, string>, restart?: boolean) => {
-      ensureCurrent("answerInput", key, revision);
-      return app.answerInput(key, id, values, restart);
-    };
-    const prompt = app.pendingInput(key);
-    if (!prompt) { throw new Error("目前沒有等待回覆的 SDLC 問題。"); }
-    if (prompt.stale) {
-      if (prompt.restartRequired) {
-        const choice = await vscode.window.showInformationMessage("先前任務無法安全續接。重新啟動會保留本機工作目錄及舊工作階段紀錄，並重新進行必要的確認。",
-          { modal: true }, "重新啟動");
-        if (choice === "重新啟動") { await answer(prompt.id); }
-        return;
-      }
-      const choice = await vscode.window.showInformationMessage("先前任務已中斷。恢復後會重新提出未完成的問題；舊的工具批准不會沿用。",
-        { modal: true }, "恢復任務", "重新啟動");
-      if (choice === "恢復任務") { await answer(prompt.id); }
-      if (choice === "重新啟動") { await answer(prompt.id, undefined, true); }
-      return;
-    }
-    if (prompt.details) {
-      await showLocalDetails(prompt.details, prompt.kind === "hooks" ? "hook-trust.txt" : "codex-request.json");
-    }
-    const answers: Record<string, string> = Object.create(null) as Record<string, string>;
-    for (const question of prompt.questions) {
-      let value: string | undefined;
-      if (question.options.length && !question.isSecret) {
-        const options = question.options.map((option) => ({ label: option.label, description: option.description,
-          custom: /自行輸入|自訂輸入/.test(option.label) }));
-        if (!options.some((option) => option.custom)) { options.push({ label: "自行輸入…", description: "輸入其他答案", custom: true }); }
-        const selected = await vscode.window.showQuickPick(options, { title: question.header || "SDLC 問題",
-          placeHolder: question.question, ignoreFocusOut: true });
-        if (!selected) { return; }
-        if (!selected.custom) { value = selected.label; }
-      }
-      if (value === undefined) {
-        value = await vscode.window.showInputBox({ title: question.header || "SDLC 問題", prompt: question.question,
-          password: question.isSecret, ignoreFocusOut: true });
-      }
-      if (!value?.trim()) { return; }
-      answers[question.id] = value;
-    }
-    await answer(prompt.id, answers);
-  });
   handle("rebuild", async (entry?: Item) => { const key = await keyFor("rebuild", entry); if (key) { await app.rebuildReview(key); } });
   handle("review", async (entry?: Item) => { const key = await keyFor("review", entry); if (key) { await review(key); } });
   handle("openIssue", async (entry?: Item) => {
@@ -445,36 +315,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (key) {
       const item = await app.visibleIssue(key);
       await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(item.checkout.path), { forceNewWindow: true });
-    }
-  });
-  handle("storage", async () => {
-    const preview = await app.storagePreview();
-    const bytes = preview.candidates.reduce((sum, item) => sum + item.bytes, 0);
-    const overview = `此帳號有 ${preview.versions} 個文件版本，共 ${preview.bytes.toLocaleString()} 位元組。可清理 ${preview.candidates.length} 個版本，共 ${bytes.toLocaleString()} 位元組。`;
-    if (!preview.candidates.length) { void vscode.window.showInformationMessage(overview); return; }
-    await showLocalDetails([overview, "", ...preview.candidates.map((item) =>
-      `專案 ${item.project}　${item.id}　${item.bytes.toLocaleString()} 位元組`)].join("\n"), "storage-preview.txt");
-    if (app.view().connection?.enabled || app.view().activeIssue || !app.view().trusted) {
-      void vscode.window.showInformationMessage("請在信任的工作區停止派送後重新預覽，才能清理。");
-      return;
-    }
-    const choice = await vscode.window.showWarningMessage("將預覽清單中的舊文件版本移至資源回收筒？",
-      { modal: true, detail: overview + " 僅處理無引用且內容未變更的版本，保留工作目錄與備份。" }, "移至資源回收筒");
-    if (choice === "移至資源回收筒") {
-      await app.cleanStorage(preview, (file) => vscode.workspace.fs.delete(vscode.Uri.file(file), { recursive: true, useTrash: true }));
-      void vscode.window.showInformationMessage(`已清理 ${preview.candidates.length} 個文件版本。`);
-    }
-  });
-  handle("requestRework", async (entry?: Item) => {
-    const key = await keyFor("requestRework", entry);
-    if (!key) { return; }
-    const revision = actionRevision(app.view(), key);
-    const current = await app.visibleIssue(key);
-    const choice = await vscode.window.showWarningMessage(`修正並重新審核 ${current.project.path} #${current.issue.iid}？`,
-      { modal: true, detail: "將保留原審查 commit 和工作目錄，重新排隊。若派送已啟用，可能立即執行。" }, "重新排隊");
-    if (choice === "重新排隊") {
-      ensureCurrent("requestRework", key, revision);
-      await app.requestRework(key);
     }
   });
   handle("reconcile", async (entry?: Item) => {
@@ -500,12 +340,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
       ensureCurrent("publish", key, revision);
       publicationPreviews.set(id, preview);
-      approvalDocuments.set(id, preview.summary);
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });
     } catch (error) {
       app.discardPreview(preview);
       publicationPreviews.delete(id);
-      approvalDocuments.delete(id);
       throw error;
     }
   });

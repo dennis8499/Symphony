@@ -4,10 +4,7 @@ const path = require("node:path");
 
 const inputs = [
   "src", "core", ".cargo", "rust-toolchain", "rust-toolchain.toml", "tsconfig.json", "package.json", "package-lock.json",
-  "README.md", "LICENSE", "NOTICE", ".vscodeignore", "media", "scripts/package.cjs", "scripts/package-inputs.cjs", "scripts/stage-sdlc.cjs",
-  "CodexSDLC/AGENTS.md", "CodexSDLC/.codex/config.toml", "CodexSDLC/.codex/hooks.json", "CodexSDLC/.codex/agents",
-  "CodexSDLC/.codex/bdd-workflow", "CodexSDLC/.codex/scripts", "CodexSDLC/.agents/skills",
-  "CodexSDLC/symphony/runtime.cjs", "CodexSDLC/symphony/build-forward.ps1", "CodexSDLC/symphony/build-sandbox.ps1",
+  "README.md", "LICENSE", "NOTICE", ".vscodeignore", "media", "scripts/package.cjs", "scripts/package-inputs.cjs", "WORKFLOW.md",
 ];
 
 async function fingerprint(root, selected = inputs) {

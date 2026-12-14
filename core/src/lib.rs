@@ -180,7 +180,6 @@ fn issues(user_id: u64, project_id: u64, json: &str) -> Result<String, String> {
 enum Phase {
     Queued,
     Running,
-    WaitingForInput,
     RetryWaiting,
     Blocked,
     Review,
@@ -217,12 +216,9 @@ impl Default for Job {
 )]
 enum Event {
     Start,
-    AwaitInput,
-    AnswerInput,
     Pause,
     Retry,
     Rebuild,
-    RequestRework,
     Recover,
     RunFailed {
         message: String,
@@ -244,9 +240,6 @@ fn step(mut job: Job, event: Event) -> Result<Job, String> {
             job.attempts = job.attempts.saturating_add(1);
             (Phase::Running, None, None)
         }
-        Event::AwaitInput if job.phase == Phase::Running => (Phase::WaitingForInput, None, None),
-        Event::AnswerInput if job.phase == Phase::WaitingForInput => (Phase::Running, None, None),
-        Event::Pause if job.phase == Phase::WaitingForInput => return Ok(job),
         Event::Pause | Event::Recover if job.phase == Phase::Running => return Ok(Job::default()),
         Event::Recover if job.phase == Phase::Publishing => (
             Phase::Review,
@@ -258,9 +251,7 @@ fn step(mut job: Job, event: Event) -> Result<Job, String> {
         Event::Retry if matches!(job.phase, Phase::Blocked | Phase::RetryWaiting) => {
             return Ok(Job::default())
         }
-        Event::Rebuild | Event::RequestRework if job.phase == Phase::Review => {
-            return Ok(Job::default())
-        }
+        Event::Rebuild if job.phase == Phase::Review => return Ok(Job::default()),
         Event::RunFailed {
             message,
             transient,
@@ -324,17 +315,6 @@ fn decide(tick: Tick) -> Decision {
         let eligible = tick.candidates.iter().any(|c| c.key == running && c.ready);
         return Decision {
             stop: !tick.enabled || !eligible,
-            next: None,
-        };
-    }
-    if tick.candidates.iter().any(|c| {
-        c.ready
-            && c.job
-                .as_ref()
-                .is_some_and(|job| job.phase == Phase::WaitingForInput)
-    }) {
-        return Decision {
-            stop: false,
             next: None,
         };
     }
@@ -481,27 +461,13 @@ mod tests {
     }
 
     #[test]
-    fn awaiting_user_input_preserves_the_task_and_blocks_other_issues() {
-        let running = step(Job::default(), Event::Start).unwrap();
-        let waiting = step(running, Event::AwaitInput).unwrap();
-        assert_eq!(waiting.phase, Phase::WaitingForInput);
+    fn blocked_work_does_not_hold_the_queue() {
         let tick = json!({"enabled": true, "now": 500, "running": null, "candidates": [
-            {"key": "2:1", "createdAt": "2025-01-01", "ready": true, "job": waiting},
+            {"key": "2:1", "createdAt": "2025-01-01", "ready": true, "job": {"phase":"blocked","attempts":1}},
             {"key": "2:2", "createdAt": "2025-01-02", "ready": true, "job": null}
         ]});
         let answer: Value = serde_json::from_str(&plan_tick(&tick.to_string()).unwrap()).unwrap();
-        assert_eq!(answer, json!({"stop": false, "next": null}));
-        let cancelled = json!({"enabled": true, "now": 500, "running": null, "candidates": [
-            {"key": "2:1", "createdAt": "2025-01-01", "ready": false, "job": waiting},
-            {"key": "2:2", "createdAt": "2025-01-02", "ready": true, "job": null}
-        ]});
-        let next: Value =
-            serde_json::from_str(&plan_tick(&cancelled.to_string()).unwrap()).unwrap();
-        assert_eq!(next, json!({"stop": false, "next": "2:2"}));
-        assert_eq!(
-            step(waiting, Event::AnswerInput).unwrap().phase,
-            Phase::Running
-        );
+        assert_eq!(answer, json!({"stop": false, "next": "2:2"}));
     }
 
     #[test]
@@ -544,11 +510,6 @@ mod tests {
             Event::ReadyForReview,
         )
         .unwrap();
-        assert!(step(Job::default(), Event::RequestRework).is_err());
-        assert_eq!(
-            step(review.clone(), Event::RequestRework).unwrap().phase,
-            Phase::Queued
-        );
         let queued = step(review.clone(), Event::Rebuild).unwrap();
         assert_eq!(queued.phase, Phase::Queued);
         assert_eq!(queued.attempts, 0);

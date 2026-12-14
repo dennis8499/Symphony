@@ -13,21 +13,19 @@ async function inspectPublication(extension) {
   };
   const { Controller } = fromExtension("controller");
   const { actionRevision } = fromExtension("ui");
-  const { reviewDigest } = fromExtension("final-review");
+  const { checkoutIdentity } = fromExtension("git");
   const issue = { key: "8:1", projectId: 8, iid: 1, title: "Preview", ready: true };
   const project = { id: 8, path: "group/repo", defaultBranch: "main" };
-  const review = { target: "main", sha: "a".repeat(40), baseSha: "b".repeat(40) };
-  const evidence = { version: 2, reviewSha: review.sha, baseSha: review.baseSha, target: review.target,
-    treeSha: "c".repeat(40), runId: require("node:crypto").randomUUID(), specDigest: "d".repeat(64), reviewDigest: "e".repeat(64),
-    originalVerdict: "PASS", reviewVerdict: "PASS", finalReview: {verdict:"PASS", findings:[]} };
-  evidence.finalDigest = reviewDigest(evidence);
-  const record = { review, evidence, revision: 4, job: {phase:"review"}, sdlc: { approvedSpec: {digest:evidence.specDigest} } };
+  const review = { id: "fixture", target: "main", sha: "a".repeat(40), baseSha: "b".repeat(40) };
+  review.treeSha = "c".repeat(40);
+  review.checkout = checkoutIdentity(review);
+  const record = { review, revision: 4, job: {phase:"review"} };
   const group = { id: 1, full_path: "group" };
   const connection = { user: {id: 3, username: "dev"}, group, url: "https://gitlab.example.test/" };
   const snapshot = { group, projects: new Map([[8, project]]), issues: new Map([[issue.key, issue]]) };
   const files = Array.from({length: 126}, (_, n) => ({path: "src/" + n + ".ts", status: "M"}));
   const session = { id: "fixture", managing: true, connection, records: { [issue.key]: record }, snapshot,
-    lifetime: new AbortController(), git: { changes: async () => files } };
+    lifetime: new AbortController(), git: { changes: async () => files, commitTree: async () => review.treeSha } };
   const view = { sessionId: session.id, connection, owner: true, hasSession: true, trusted: true,
     busyIssues: [], records: session.records, snapshot };
   // Use the actual editor, provider, commands and summary. No network or publication is possible in this fixture.
@@ -90,9 +88,7 @@ exports.run = async () => {
     assert.match(action.when, /resourceFilename == publish-summary.txt/);
   }
   assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false, "no confirmation outside a live summary");
-  assert.ok(commands.includes("symphony.requestRework"));
   assert.ok(commands.includes("symphony.reconcile"));
-  assert.ok(commands.includes("symphony.storage"));
   assert.ok(commands.includes("symphony.dashboard"));
   assert.ok(commands.includes("symphony.markReady"));
   assert.ok(commands.includes("symphony.unmarkReady"));
@@ -100,14 +96,11 @@ exports.run = async () => {
   assert.ok(commands.includes("symphony.checkManagement"));
   assert.ok(commands.includes("symphony.releaseManagement"));
   assert.ok(commands.includes("symphony.confirmRecovery"));
-  assert.ok(commands.includes("symphony.answerInput"));
-  assert.equal(commands.includes("symphony.configureMcp"), false);
-  assert.ok(commands.includes("symphony.configureSdlcAgent"));
-  assert.ok(commands.includes("symphony.sdlcDiagnostics"));
+  for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "requestRework", "storage", "configureMcp"]) {
+    assert.equal(commands.includes("symphony." + name), false, name);
+  }
   const settings = extension.packageJSON.contributes.configuration.properties;
-  assert.equal(settings["symphony.sdlc.pwshPath"].scope, "application");
-  assert.equal(settings["symphony.sdlc.agentModels"].scope, "application");
-  assert.equal(settings["symphony.sdlc.mcpServers"], undefined);
+  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile"]);
   const { ProfileLock } = require("../dist/storage");
   const storage = path.join(process.env.SYMPHONY_EXTENSION_TEST_PROFILE, "User", "globalStorage", "symphony-local.symphony-gitlab");
   const freeAtStartup = await ProfileLock.acquire(storage);

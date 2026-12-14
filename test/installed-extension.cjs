@@ -11,16 +11,26 @@ exports.run = async () => {
   assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative), "The installed VSIX is used instead of the development checkout");
   await extension.activate();
   const commands = await vscode.commands.getCommands();
-  for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "review", "publish", "confirmPublish", "reconcile"]) {
+  for (const name of ["start", "stop", "retry", "review", "publish", "confirmPublish", "reconcile"]) {
     assert.ok(commands.includes(`symphony.${name}`), `${name} is registered`);
   }
-  const runtime = require(path.join(extension.extensionUri.fsPath, "dist", "runtime.js"));
-  const payload = await runtime.verifyRuntimePayload(path.join(extension.extensionUri.fsPath, "dist", "sdlc"));
-  assert.equal(payload.manifest.workflowVersion, "5.3.1");
-  assert.ok(payload.manifest.files["AGENTS.md"]);
-  assert.ok(payload.manifest.files[".codex/hooks.json"]);
+  for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "requestRework", "storage", "configureMcp"]) {
+    assert.equal(commands.includes("symphony." + name), false, name);
+  }
+  const settings = extension.packageJSON.contributes.configuration.properties;
+  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile"]);
+  const root = extension.extensionUri.fsPath;
+  assert.equal(extension.packageJSON.version, "0.1.4");
+  const files = await fs.readdir(path.join(root, "dist"));
+  assert.equal(files.some(name => /sdlc|final-review|runtime\.js|build-broker|delivery\.js|artifacts\.js/i.test(name)), false);
+  const { workflowBody } = require(path.join(root, "dist", "codex.js"));
+  const cwd = path.dirname(process.env.SYMPHONY_TEST_INSTALLED_RESULT);
+  const bundled = await fs.readFile(path.join(root, "WORKFLOW.md"), "utf8");
+  assert.match(bundled, /GitLab Issue 工作指引/);
+  assert.equal(await workflowBody(cwd), bundled.trim());
+  await assert.rejects(fs.access(path.join(cwd, "WORKFLOW.md")), {code: "ENOENT"});
   const core = require(path.join(extension.extensionUri.fsPath, "dist", "core.js"));
   assert.equal(core.transition(undefined, { type: "start" }).phase, "running");
   await fs.writeFile(process.env.SYMPHONY_TEST_INSTALLED_RESULT, "passed");
-  console.log("PASS: installed VSIX activated, registered SDLC commands and verified its runtime and Wasm core.");
+  console.log("PASS: installed VSIX activated, verified its bundled workflow and Wasm core.");
 };

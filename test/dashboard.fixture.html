@@ -56,9 +56,8 @@
     fixture.issues.forEach((issue) => { issue.revision = "fixture/" + issue.key; });
     fixture.pending = [{ key:"8:59", iid:59, project:"team/repository", title:"草稿 MR", status:"發布結果待核對",
       detail:"symphony/3/59 → main · " + "a".repeat(40), revision:"fixture/pending", actions:["reconcile"] }];
-    if (params.has("waiting")) {
-      Object.assign(fixture.issues[0], { phase: "waitingForInput", status: "等待回覆", actions: ["answerInput", "openIssue"] });
-      Object.assign(fixture.issues[1], { status: "待審查 · FAIL", actions: ["review", "requestRework", "openIssue"] });
+    if (params.has("retry")) {
+      Object.assign(fixture.issues[2], { phase: "blocked", status: "需要處理", actions: ["retry", "openIssue"] });
     }
     if (params.has("zoom")) { document.documentElement.style.zoom = "200%"; }
     if (params.has("probe")) {
