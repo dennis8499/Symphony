@@ -6,6 +6,7 @@ import { issueIndex } from "./issue-index";
 import type { ChangedFile } from "./git";
 import { Store } from "./storage";
 import { Dashboard } from "./dashboard";
+import { ExecutionRoots } from "./execution-root";
 import { DiffRequiredError, reviewIdentity, type PublicationPreview } from "./review-service";
 import { actionRevision, currentAction, issueModel, pendingPublications, translateDiagnostic, type DashboardEvent } from "./ui";
 
@@ -90,7 +91,7 @@ export class IssueTree implements vscode.TreeDataProvider<Item> {
     item.description = model.status;
     const readyHint = issue.ready ? "移除待派送標籤會停止此 Issue 的執行，並使其失去後續發布資格。"
       : "標記待派送後，若派送已啟用，任務可能立即開始。";
-    item.tooltip = [model.title, model.status, model.detail, readyHint].filter(Boolean).join("\n");
+    item.tooltip = [model.title, model.status, model.detail, record?.checkout && this.redact(record.checkout.path), readyHint].filter(Boolean).join("\n");
     item.iconPath = new vscode.ThemeIcon(job?.phase === "running" ? "sync" : job?.phase === "review" ? "diff"
       : job?.phase === "blocked" ? "warning" : job?.phase === "published" ? "git-pull-request" : "issues");
     item.contextValue = ["symphony", ...model.actions].join(":");
@@ -106,6 +107,7 @@ let controller: Controller | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const output = vscode.window.createOutputChannel("Symphony");
   const storage = new Store(context.globalStorageUri.fsPath);
+  const roots = new ExecutionRoots(context.workspaceState, vscode.workspace);
   const documents = new Map<string, ReviewDocument>();
   const publicationPreviews = new Map<string, PublicationPreview>();
   const confirming = new Set<PublicationPreview>();
@@ -139,7 +141,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void vscode.commands.executeCommand("setContext", "symphony.session", view.hasSession);
     void vscode.commands.executeCommand("setContext", "symphony.trusted", view.trusted);
     void vscode.commands.executeCommand("setContext", "symphony.connecting", view.connecting);
-  }, record);
+  }, record, () => roots.current());
   controller = app;
   function record(line: string): void {
     const translated = translateDiagnostic(app.redact(line));
@@ -152,9 +154,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   tree = new IssueTree(() => app.view(), (value) => app.redact(value));
   dashboard = new Dashboard(context, () => app.view(), () => events, (value) => app.redact(value));
   const issueView = vscode.window.createTreeView("symphony.issues", { treeDataProvider: tree });
+  function refreshRoot(): void {
+    tree.refresh();
+    dashboard.update();
+    void vscode.commands.executeCommand("setContext", "symphony.customRoot", roots.current().source === "custom");
+  }
   context.subscriptions.push(output, tree, dashboard, issueView,
+    vscode.workspace.onDidChangeWorkspaceFolders(refreshRoot),
     issueView.onDidExpandElement(event => tree.setExpanded(event.element, true)),
     issueView.onDidCollapseElement(event => tree.setExpanded(event.element, false)));
+  refreshRoot();
 
   function handle<T extends unknown[]>(command: string, callback: (...args: T) => unknown | Promise<unknown>): void {
     context.subscriptions.push(vscode.commands.registerCommand(`symphony.${command}`, async (...args: T) => {
@@ -339,6 +348,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       () => app.connect(url, groupId, token));
   });
   handle("dashboard", () => dashboard.open());
+  handle("selectExecutionRoot", async () => {
+    const current = roots.current();
+    const selected = await vscode.window.showOpenDialog({
+      title: "選擇此工作區的新任務執行目錄", openLabel: "選擇目錄",
+      defaultUri: current.path ? vscode.Uri.file(current.path) : undefined,
+      canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+    });
+    if (!selected?.[0]) { return; }
+    await roots.select(selected[0]);
+    refreshRoot();
+  });
+  handle("resetExecutionRoot", async () => {
+    await roots.reset();
+    refreshRoot();
+  });
   handle("settings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:symphony-local.symphony-gitlab"));
   handle("disconnect", () => app.disconnect());
   handle("start", () => app.setEnabled(true));

@@ -1,15 +1,19 @@
 import { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { childEnvironment, command, CommandError } from "./process";
 import { isLoopbackHttp, type GitLabUser } from "./gitlab";
 import type { Issue, Project } from "./core";
+import { writableRoot } from "./execution-root";
 
 const reviewRef = "refs/symphony/review";
 const validSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
-export interface Checkout { path: string; baseSha: string; target: string; id: string; }
+interface ExternalLocation { root: string; projectPath: string; }
+export interface Checkout { path: string; baseSha: string; target: string; id: string; external?: ExternalLocation; }
+interface CheckoutOptions { root?: string; previous?: Checkout; }
+type IssueId = Pick<Issue, "projectId" | "iid">;
 export function checkoutIdentity(checkout: Checkout): string {
   return JSON.stringify([checkout.id, checkout.baseSha, checkout.target]);
 }
@@ -23,12 +27,10 @@ export function within(parent: string, file: string): boolean {
 
 async function checkedDirectory(parent: string, name: string): Promise<string> {
   const dir = path.join(parent, name);
-  await mkdir(dir, { recursive: true });
-  const info = await lstat(dir);
-  const target = await realpath(dir);
-  if (!info.isDirectory() || info.isSymbolicLink() || !within(await realpath(parent), target)) {
-    throw new Error("The Symphony working directory is outside its storage location.");
-  }
+  try { await mkdir(dir); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") { throw error; } }
+  const target = await existingDirectory(parent, name);
+  if (!target) { throw new Error("找不到剛建立的任務目錄。"); }
   return target;
 }
 
@@ -45,6 +47,51 @@ async function existingDirectory(parent: string, name: string): Promise<string |
     throw new Error("The Symphony working directory is outside its storage location.");
   }
   return target;
+}
+
+// GitLab paths use slash-separated namespaces. Do not treat them as native relative paths.
+function projectSegments(projectPath: string): string[] {
+  const parts = projectPath.split("/");
+  if (parts.length < 2 || parts.some(part => !part || part === "." || part === ".." || /[\\\0]/.test(part) || /^\.git$/i.test(part))) {
+    throw new Error("GitLab 專案路徑無效，無法建立任務目錄。");
+  }
+  return parts.map(part => {
+    if (Buffer.byteLength(part) > 200) { return "~long-" + createHash("sha256").update(part).digest("hex"); }
+    if (/[<>:"|?*~\x00-\x1f]|[. ]$/.test(part) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part)) {
+      return "~" + createHash("sha256").update(part).digest("hex");
+    }
+    return part;
+  });
+}
+
+async function externalParent(location: ExternalLocation, create: boolean): Promise<string> {
+  const parts = projectSegments(location.projectPath);
+  const root = await realpath(location.root).catch(() => { throw new Error("無法存取原本的任務執行目錄，請確認路徑和權限。"); });
+  if (!path.isAbsolute(location.root) || path.relative(location.root, root)) {
+    throw new Error("任務執行目錄已變更，請核對原本的資料夾。");
+  }
+  let parent = root;
+  for (const part of parts) {
+    const next = await (create ? checkedDirectory : existingDirectory)(parent, part);
+    if (!next) { throw new Error("找不到原本的 Issue 工作目錄，請還原後重試。"); }
+    parent = next;
+  }
+  return parent;
+}
+
+async function readMetadata(file: string): Promise<string> {
+  const info = await lstat(file);
+  if (!info.isFile() || info.size > 16384) { throw new Error("The issue checkout metadata is invalid."); }
+  return readFile(file, "utf8");
+}
+
+async function assertVacant(destination: string): Promise<void> {
+  try { await lstat(destination); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") { return; }
+    throw error;
+  }
+  throw new Error("Issue 目錄已存在，無法確認是此任務的副本。請選擇其他執行目錄後重試。");
 }
 
 export class Git {
@@ -123,35 +170,48 @@ export class Git {
     });
   }
 
-  private async issueParent(issue: Pick<Issue, "projectId" | "iid">): Promise<string> {
+  async existing(issue: IssueId, previous?: Checkout): Promise<Checkout | undefined> {
     if (![issue.projectId, issue.iid].every((id) => Number.isSafeInteger(id) && id > 0)) { throw new Error("Invalid issue identifiers."); }
-    return checkedDirectory(this.root, String(issue.projectId));
+    const external = previous?.external;
+    const parent = external ? await externalParent(external, false) : await existingDirectory(this.root, String(issue.projectId));
+    const managed = parent && await existingDirectory(parent, external ? `Issue-${issue.iid}` : String(issue.iid));
+    if (!managed) {
+      if (previous) { throw new Error("找不到原本的 Issue 工作目錄，請還原後重試。"); }
+      return undefined;
+    }
+    const repo = await existingDirectory(managed, "repo");
+    if (!repo || !await existingDirectory(repo, ".git")) { throw new Error("找不到 Issue 的 Git 副本，請還原原本的工作目錄。"); }
+    const { id, baseSha, target } = JSON.parse(await readMetadata(path.join(managed, "checkout.json"))) as Checkout;
+    if (!id || !validSha.test(baseSha) || !target) { throw new Error("The issue checkout metadata is invalid."); }
+    // The user may have replaced just repo/ while leaving the surrounding Issue directory intact.
+    if (external && await readMetadata(path.join(repo, ".git", "symphony-checkout")).catch(() => undefined) !== id) {
+      throw new Error("此 Git 副本與任務不符，請還原原本的 Issue 工作目錄。");
+    }
+    const current: Checkout = { id, baseSha, target, path: repo, external };
+    if (previous && (path.relative(previous.path, repo) || checkoutIdentity(previous) !== checkoutIdentity(current))) {
+      throw new Error("工作目錄與原本的 Issue 副本不符，請核對路徑與副本資料。");
+    }
+    return current;
   }
 
-  async existing(issue: Pick<Issue, "projectId" | "iid">): Promise<Checkout | undefined> {
-    if (![issue.projectId, issue.iid].every((id) => Number.isSafeInteger(id) && id > 0)) { throw new Error("Invalid issue identifiers."); }
-    const parent = await existingDirectory(this.root, String(issue.projectId));
-    if (!parent) { return undefined; }
-    const managed = await existingDirectory(parent, String(issue.iid));
-    if (!managed) { return undefined; }
-    const checkout = await realpath(path.join(managed, "repo"));
-    if (!within(managed, checkout)) { throw new Error("The issue checkout is outside its working directory."); }
-    const info = JSON.parse(await readFile(path.join(managed, "checkout.json"), "utf8")) as Omit<Checkout, "path">;
-    if (!info.id || !validSha.test(info.baseSha) || !info.target) { throw new Error("The issue checkout metadata is invalid."); }
-    return { ...info, path: checkout };
-  }
-
-  async checkout(issue: Issue, project: Project, remote: string, header: string, signal: AbortSignal): Promise<Checkout> {
+  async checkout(issue: Issue, project: Project, remote: string, header: string, signal: AbortSignal,
+    options: CheckoutOptions = {}): Promise<Checkout> {
     if (!project.defaultBranch) { throw new Error("The project needs a default branch before it can be dispatched."); }
-    const old = await this.existing(issue);
+    // Records from older releases have no binding. Check private storage before using this window's choice.
+    const old = await this.existing(issue, options.previous);
     if (old?.target === project.defaultBranch) { return old; }
-    const parent = await this.issueParent(issue);
-    const destination = path.join(parent, String(issue.iid));
+    let external = old?.external;
+    if (!old && options.root !== undefined) { external = { root: await writableRoot(options.root), projectPath: project.path }; }
+    const parent = external ? await externalParent(external, true) : await checkedDirectory(this.root, String(issue.projectId));
+    const name = external ? `Issue-${issue.iid}` : String(issue.iid);
+    const destination = path.join(parent, name);
+    if (!old) { await assertVacant(destination); }
     const staged = await mkdtemp(path.join(parent, ".clone-"));
     try {
+      if (external) { await writeFile(path.join(staged, ".gitignore"), "*\n", { flag: "wx" }); }
       const repo = path.join(staged, "repo");
       try {
-        await this.run(staged, ["clone", "--no-recurse-submodules", "--no-tags", "--single-branch",
+        await this.run(this.root, ["clone", "--no-recurse-submodules", "--no-tags", "--single-branch",
           `--branch=${project.defaultBranch}`, "--", remote, repo], signal, { header, remote });
       } catch (error) {
         signal.throwIfAborted();
@@ -163,16 +223,20 @@ export class Git {
       const baseSha = (await this.run(repo, ["rev-parse", "HEAD"], signal)).toString().trim();
       if (!validSha.test(baseSha)) { throw new Error("Git returned an invalid base commit."); }
       const info = { id: randomUUID(), baseSha, target: project.defaultBranch };
+      if (external) { await writeFile(path.join(repo, ".git", "symphony-checkout"), info.id, { flag: "wx" }); }
       await writeFile(path.join(staged, "checkout.json"), JSON.stringify(info), { flag: "wx" });
       signal.throwIfAborted();
-      const previous = old ? path.join(parent, `${issue.iid}-previous-${randomUUID()}`) : undefined;
-      if (previous) { await rename(destination, previous); }
+      const previous = old ? path.join(parent, `${name}-previous-${randomUUID()}`) : undefined;
+      if (previous) {
+        await this.existing(issue, old);
+        await rename(destination, previous);
+      } else { await assertVacant(destination); }
       try { await rename(staged, destination); }
       catch (error) {
         if (previous) { await rename(previous, destination); }
         throw error;
       }
-      return { ...info, path: path.join(destination, "repo") };
+      return { ...info, path: path.join(destination, "repo"), external };
     } finally {
       if (within(parent, staged)) { await rm(staged, { recursive: true, force: true }).catch(() => {}); }
     }
@@ -222,6 +286,7 @@ export class Git {
 
   async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal,
     beforeRef?: (review: Review) => Promise<void>): Promise<Review | undefined> {
+    if (checkout.external) { await this.existing(issue, checkout); }
     const tree = await this.reviewTree(checkout, signal);
     if (!tree) { return undefined; }
     const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,

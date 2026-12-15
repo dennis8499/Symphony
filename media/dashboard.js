@@ -18,6 +18,7 @@
     reconcile: "核對發布結果",
     rebuild: "重建審查", review: "審查變更", publish: "檢視發布摘要", openIssue: "在 GitLab 開啟 Issue",
     openWorkspace: "開啟工作目錄", openMr: "開啟合併請求",
+    selectExecutionRoot: "選擇目錄", resetExecutionRoot: "恢復預設",
     claimManagement: "在此視窗取得管理權", checkManagement: "查看交接進度", releaseManagement: "釋放管理權", confirmRecovery: "確認舊任務已停止",
   };
 
@@ -34,7 +35,7 @@
     item.dataset.action = action;
     item.dataset.revision = key ? revisions.get(key) ?? "" : current.revision ?? "";
     if (key) { item.dataset.key = key; }
-    item.dataset.focusKey = `${action}:${key || ""}`;
+    item.dataset.focusKey = options.focusKey || `${action}:${key || ""}`;
     item.disabled = Boolean(options.disabled);
     if ([...pending.values()].some((entry) => entry === item.dataset.focusKey)) { item.setAttribute("aria-disabled", "true"); }
     const hints = {
@@ -72,6 +73,21 @@
     if (description) { heading.append(el("p", "section-description", description)); }
     header.append(heading);
     block.append(header);
+    return block;
+  }
+
+  function executionRoot(root) {
+    const block = el("section", "execution-root");
+    const info = el("div", "root-info");
+    const label = { workspace: "目前工作區", custom: "自訂", internal: "預設" };
+    info.append(el("h2", "section-title", "任務執行目錄"),
+      el("span", "root-source", label[root.source]),
+      el("code", "directory-path", root.path || "Symphony 內部儲存區"),
+      el("p", "section-description", "每張 Issue 建立獨立副本。更改位置只影響新副本。"));
+    const actions = el("div", "root-actions");
+    actions.append(button("selectExecutionRoot", undefined, { reason: "選擇此工作區存放新副本的資料夾" }),
+      button("resetExecutionRoot", undefined, { disabled: root.source !== "custom", reason: "恢復此工作區的預設位置" }));
+    block.append(info, actions);
     return block;
   }
 
@@ -285,7 +301,7 @@
       more.append(menu);
       controls.append(more);
     }
-    content.append(controls);
+    content.append(controls, executionRoot(state.executionRoot));
 
     const counts = state.counts;
     const metrics = el("div", "metrics");
@@ -302,6 +318,12 @@
       const currentTask = el("div", "current-task");
       currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
         el("span", "current-project", active.project));
+      if (active.checkoutPath) {
+        const location = el("div", "task-directory");
+        location.append(el("code", "directory-path", active.checkoutPath),
+          button("openWorkspace", active.key, { issue: `#${active.iid} ${active.title}`, focusKey: "active-copy:" + active.key }));
+        currentTask.append(location);
+      } else { currentTask.append(el("span", "section-description", "正在準備工作目錄…")); }
       running.append(currentTask);
     } else { running.append(el("p", "empty-compact", "目前沒有執行中的任務。")); }
     content.append(running);
@@ -334,7 +356,7 @@
     for (const item of app.querySelectorAll("details[data-issue-key]")) { if (expanded.includes(item.dataset.issueKey)) { item.open = true; } }
     if (focused) {
       const alternatives = { start: "stop", stop: "start", markReady: "unmarkReady", unmarkReady: "markReady",
-        claimManagement: "checkManagement", checkManagement: "claimManagement" };
+        claimManagement: "checkManagement", checkManagement: "claimManagement", resetExecutionRoot: "selectExecutionRoot" };
       const [action, ...identity] = focused.split(":");
       const alternate = alternatives[action] ? `${alternatives[action]}:${identity.join(":")}` : "";
       const candidates = [...app.querySelectorAll("[data-focus-key]")];
@@ -369,10 +391,13 @@
       }
       if (!composing && draftQuery === current.query) { draftQuery = undefined; }
       revisions = new Map([...current.issues, ...(current.pending ?? [])].map((issue) => [issue.key, issue.revision]));
+      if (current.activeTask) { revisions.set(current.activeTask.key, current.activeTask.revision); }
       announceEvent();
       if (!composing) { render(current); }
       if (previous && announcer) {
-        if (previous.page !== current.page || previous.query !== current.query) {
+        if (previous.executionRoot?.path !== current.executionRoot.path || previous.executionRoot?.source !== current.executionRoot.source) {
+          announcer.textContent = `任務執行目錄已更新為 ${current.executionRoot.path || "Symphony 內部儲存區"}`;
+        } else if (previous.page !== current.page || previous.query !== current.query) {
           announcer.textContent = `共 ${current.total} 筆 Issue，第 ${current.page} 頁`;
         } else if (previous.pendingPage !== current.pendingPage) {
           announcer.textContent = `待核對的發布，第 ${current.pendingPage} 頁`;

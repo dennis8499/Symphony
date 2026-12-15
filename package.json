@@ -2,7 +2,7 @@
   "name": "symphony-gitlab",
   "displayName": "Symphony for GitLab",
   "description": "讓 Codex 處理 GitLab Issue，審查變更後發布草稿合併請求。",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "symphony-local",
   "license": "Apache-2.0",
   "engines": {
@@ -162,6 +162,18 @@
         "category": "Symphony"
       },
       {
+        "command": "symphony.selectExecutionRoot",
+        "title": "選擇任務執行目錄",
+        "category": "Symphony",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "symphony.resetExecutionRoot",
+        "title": "恢復預設任務執行目錄",
+        "category": "Symphony",
+        "icon": "$(discard)"
+      },
+      {
         "command": "symphony.markReady",
         "title": "標記待派送",
         "category": "Symphony",
@@ -266,6 +278,16 @@
         }
       ],
       "view/title": [
+        {
+          "command": "symphony.selectExecutionRoot",
+          "when": "view == symphony.issues",
+          "group": "directory@1"
+        },
+        {
+          "command": "symphony.resetExecutionRoot",
+          "when": "view == symphony.issues && symphony.customRoot",
+          "group": "directory@2"
+        },
         {
           "command": "symphony.claimManagement",
           "when": "view == symphony.issues && !symphony.owner && symphony.management != initializing && symphony.management != waiting",

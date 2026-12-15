@@ -21,6 +21,7 @@ async function main() {
       console.log(width, theme, body);
       assert.match(body, /data-probed="true"/);
       assert.match(body, /data-paging="true"/);
+      assert.match(body, /data-root="true"/);
       assert.match(body, /data-overflow="false"/);
       assert.match(body, /data-xss="clean"/);
       if (extra.includes("retry")) {

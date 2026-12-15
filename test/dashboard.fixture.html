@@ -40,11 +40,13 @@
   <script>
     // Local fixture only: no GitLab connection or credentials are used.
     const fixture = {
+      executionRoot: { source: "custom", path: "D:\\Projects\\測試 專案\\long-directory-name" },
       connection: { url: "https://gitlab.example.test/", group: "example/team", user: "developer", enabled: true },
       owner: true, trusted: true, hasSession: true, hasSnapshot: true, connecting: false, refreshing: false,
       lastSync: Date.now(), activeIssue: "8:12", issues: [
         { key: "8:12", project: "example/team/service", iid: 12, title: "新增搜尋功能", status: "執行中", ready: true,
-          phase: "running", busy: false, actions: ["openIssue", "unmarkReady"] },
+          phase: "running", busy: false, actions: ["openIssue", "unmarkReady", "openWorkspace"],
+          checkoutPath: "D:\\Projects\\測試 專案\\long-directory-name\\example\\team\\service\\Issue-12\\repo" },
         { key: "8:13", project: "example/team/service", iid: 13, title: "修正使用者設定", status: "待審查", ready: true,
           phase: "review", busy: false, actions: ["openIssue", "unmarkReady", "review", "publish", "openWorkspace"] },
         { key: "9:4", project: "example/team/web", iid: 4, title: "改善錯誤訊息", status: "尚未標記待派送", ready: false,
@@ -124,6 +126,22 @@
       await wait(80);
       document.body.dataset.paging = String(Boolean(offPage && retained && done && fixture.pendingPage === 2 &&
         fixture.page === 1 && fixture.query === "工作"));
+      const active = document.querySelector('.current-task [data-action="openWorkspace"]');
+      active.click();
+      const select = document.querySelector('[data-action="selectExecutionRoot"]');
+      const reset = document.querySelector('[data-action="resetExecutionRoot"]');
+      select.click();
+      reset.focus();
+      reset.click();
+      await wait(80);
+      const actions = window.fixtureMessages.filter(message => message.type === "action").slice(-3);
+      document.body.dataset.root = String(actions[0].action === "openWorkspace" && actions[0].key === "8:12" &&
+        actions[0].revision === "fixture/8:12" && actions[1].action === "selectExecutionRoot" && !actions[1].key &&
+        actions[2].action === "resetExecutionRoot" && !actions[2].key && actions.every(action => !("path" in action)) &&
+        document.querySelector('.current-task code').textContent === fixture.activeTask.checkoutPath &&
+        document.querySelector('.execution-root code').textContent === "Symphony 內部儲存區" &&
+        document.querySelector('[data-action="resetExecutionRoot"]').disabled &&
+        document.activeElement.dataset.action === "selectExecutionRoot");
     }
     window.acquireVsCodeApi = () => ({ postMessage(message) {
       window.fixtureMessages.push(message);
@@ -147,6 +165,10 @@
         if (message.action === "review") {
           fixture.events.push({ at: new Date().toISOString(), text: "已開啟審查。" });
           setTimeout(() => window.postMessage({ type: "state", state: fixture }, "*"), 0);
+        }
+        if (message.action === "resetExecutionRoot") {
+          fixture.executionRoot = { source: "internal" };
+          window.postMessage({ type: "state", state: fixture }, "*");
         }
         setTimeout(() => window.postMessage({ type: "result", requestId: message.requestId, ok: true }, "*"), 0);
       }

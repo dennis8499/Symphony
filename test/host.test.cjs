@@ -1,10 +1,11 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
-const { mkdtemp, mkdir, readFile, rm, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { Controller } = require("../dist/controller");
+const { ExecutionRoots } = require("../dist/execution-root");
 const { Git } = require("../dist/git");
 const { GitLab, GitLabError, TransientError } = require("../dist/gitlab");
 const { publishDraft } = require("../dist/publish");
@@ -268,6 +269,155 @@ async function gitHttpFixture(t, secure = false) {
   const base = `${secure ? "https" : "http"}://localhost:${server.address().port}/gitlab/`;
   return { root, remote, runGit, server, requests, base, caFile };
 }
+
+test("execution root follows a single local folder, remembers a workspace override and handles reset", async t => {
+  const folder = await temp(t);
+  const selected = await mkdtemp(path.join(folder, "測試 目錄-"));
+  const state = new Map();
+  const memento = { get: key => state.get(key), update: async (key, value) => state.set(key, value) };
+  const workspace = {};
+  const roots = new ExecutionRoots(memento, workspace);
+  assert.deepEqual(roots.current(), { source: "internal" });
+  const local = { scheme: "file", fsPath: folder };
+  workspace.workspaceFolders = [{ uri: local }];
+  assert.deepEqual(roots.current(), { source: "workspace", path: folder });
+  workspace.workspaceFolders.push({ uri: { scheme: "file", fsPath: selected } });
+  assert.deepEqual(roots.current(), { source: "internal" });
+  await roots.select({ scheme: "file", fsPath: selected });
+  const reopened = new ExecutionRoots(memento, workspace);
+  assert.deepEqual(reopened.current(), { source: "custom", path: await realpath(selected) });
+  await assert.rejects(reopened.select({ scheme: "vscode-remote", fsPath: selected }), /本機/);
+  await assert.rejects(reopened.select({ scheme: "file", fsPath: path.join(folder, "missing") }), /無法寫入/);
+  assert.equal(reopened.current().source, "custom");
+  await reopened.reset();
+  assert.equal(reopened.current().source, "internal");
+  workspace.workspaceFolders.pop();
+  assert.equal(reopened.current().source, "workspace");
+  workspace.workspaceFolders = [{ uri: { scheme: "vscode-remote", fsPath: folder } }];
+  assert.equal(reopened.current().source, "internal");
+});
+
+test("external copies are isolated by namespace and issue, ignored by outer Git, and bound to their original identities", async t => {
+  const { root, runGit, base, remote } = await gitHttpFixture(t);
+  const parent = await realpath(await mkdtemp(path.join(root, "工作 區-")));
+  const other = await mkdtemp(path.join(root, "other-"));
+  const git = new Git(path.join(root, "private"));
+  await git.init();
+  const signal = new AbortController().signal;
+  const url = base + "group/repo.git";
+  const header = "Authorization: Basic Zml4dHVyZTpmaXh0dXJl";
+  const clone = (item, options, target = project) => git.checkout(item, target, url, header, signal, options);
+  runGit(parent, "init", "-b", "main");
+  await writeFile(path.join(parent, "notes.txt"), "keep me");
+  const before = runGit(parent, "status", "--porcelain", "--untracked-files=all");
+  const first = await clone(issue, { root: parent });
+  assert.equal(first.path, path.join(parent, "group", "nested", "repo", "Issue-1", "repo"));
+  await writeFile(path.join(first.path, "README.md"), "work in progress");
+  const second = await clone({ ...issue, iid: 2 }, { root: parent });
+  assert.equal(second.path, path.join(parent, "group", "nested", "repo", "Issue-2", "repo"));
+  assert.match(await readFile(path.join(second.path, "README.md"), "utf8"), /Initial content/);
+  const third = await clone({ ...issue, projectId: 9 }, { root: parent }, { ...project, id: 9, path: "group/CON/服務" });
+  assert.equal(path.basename(path.dirname(path.dirname(third.path))), "服務");
+  assert.equal(runGit(parent, "status", "--porcelain", "--untracked-files=all"), before);
+  await assert.rejects(readFile(path.join(parent, ".gitignore")), { code: "ENOENT" });
+  const privateCopy = await clone({ ...issue, iid: 3 });
+  assert.equal((await clone({ ...issue, iid: 3 }, { root: parent })).path, privateCopy.path);
+  await assert.rejects(clone(issue, { root: parent }), /已存在/);
+  const resumed = await clone(issue, { root: other, previous: first });
+  assert.deepEqual(resumed, first);
+  assert.equal(await readFile(path.join(first.path, "README.md"), "utf8"), "work in progress");
+  const review = await git.snapshot(resumed, issue, user, signal);
+  assert.deepEqual(await git.changes(first, review, signal), [{ status: "M", path: "README.md" }]);
+  await git.push(first, review, url, "symphony/3/1", header, signal);
+  assert.equal(runGit(root, `--git-dir=${remote}`, "rev-parse", "refs/heads/symphony/3/1"), review.sha);
+  await assert.rejects(git.existing(issue, { ...first, id: "different" }), /不符/);
+  await rename(first.path, path.join(root, "saved"));
+  await rename(second.path, first.path);
+  await assert.rejects(git.existing(issue, first), /不符/);
+  await rename(first.path, second.path);
+  await rename(path.join(root, "saved"), first.path);
+  await rename(path.dirname(first.path), path.join(root, "moved"));
+  await assert.rejects(clone(issue, { root: other, previous: first }), /原本/);
+});
+
+test("dispatch pins the checkout before Codex and reopens it after retry, recovery and handoff", async t => {
+  const { root, base } = await gitHttpFixture(t);
+  const repo = { ...project, path: "group/repo", remoteUrl: base + "group/repo.git" };
+  const store = new Store(path.join(root, "profile"));
+  const connection = { url: base, user, group, enabled: false };
+  await store.saveConnection(connection);
+  const folder = await realpath(await mkdtemp(path.join(root, "original-")));
+  const expected = path.join(folder, "group", "repo", "Issue-1", "repo");
+  let selected = folder;
+  const secrets = { get: async key => key === accountKey(connection) ? "fixture" : undefined,
+    store: async () => {}, delete: async () => {} };
+  const app = new Controller(store, secrets, () => ({ codex: "", caFile: "" }), () => true, () => {}, () => {},
+    () => ({ source: "custom", path: selected }));
+  t.after(() => app.close());
+  t.mock.method(GitLab.prototype, "snapshot", async () => ({
+    group, projects: new Map([[repo.id, repo]]), issues: new Map([[issue.key, issue]]),
+  }));
+  t.mock.method(GitLab.prototype, "verifyIssue", async () => ({ project: repo, issue }));
+  t.mock.method(GitLab.prototype, "verifyDispatchBranch", async () => {});
+  const codex = require("../dist/codex");
+  t.mock.method(codex, "findCodex", async () => "fixture-codex");
+  const calls = [];
+  t.mock.method(codex, "runCodex", async (_, cwd) => {
+    calls.push([cwd, (await store.records(connection))[issue.key].checkout.path]);
+    if (calls.length === 1) {
+      await writeFile(path.join(cwd, "README.md"), "partial");
+      throw Error("fixture interruption");
+    }
+  });
+  await app.init();
+  await app.claimManagement();
+  await app.refresh();
+  const run = () => app.runIssue(app.session, issue, new AbortController().signal);
+  await run();
+  assert.deepEqual(calls, [[expected, expected]]);
+  assert.equal(app.view().records[issue.key].job.phase, "blocked");
+  selected = await mkdtemp(path.join(root, "elsewhere-"));
+  await app.retry(issue.key);
+  const snapshot = app.session.git.snapshot.bind(app.session.git);
+  t.mock.method(app.session.git, "snapshot", async (...args) => {
+    await snapshot(...args);
+    throw Error("simulated interruption after snapshot");
+  });
+  await assert.rejects(run(), /simulated interruption/);
+  assert.deepEqual(calls[1], [expected, expected]);
+  await app.releaseManagement();
+  await app.claimManagement();
+  await app.confirmRecovery();
+  const record = app.view().records[issue.key];
+  assert.equal(record.job.phase, "review");
+  assert.equal((await app.visibleIssue(issue.key)).checkout.path, expected);
+  app.reviews.opened(app.session, issue.key, record, "README.md");
+  const preview = await app.previewPublication(issue.key);
+  assert.match(preview.summary, /README\.md/);
+  await app.validatePublicationPreview(preview);
+});
+
+test("an invalid, conflicting or linked destination stops before cloning and preserves local files", async t => {
+  const root = await temp(t);
+  const git = new Git(path.join(root, "private"));
+  await git.init();
+  const clone = (projectPath, folder = root) => git.checkout(issue, { ...project, path: projectPath },
+    project.remoteUrl, "", new AbortController().signal, { root: folder });
+  const run = t.mock.method(git, "run", async () => { throw Error("unexpected clone"); });
+  const existing = path.join(root, "team", "service", "Issue-1");
+  await mkdir(existing, { recursive: true });
+  const note = path.join(existing, "note.txt");
+  await writeFile(note, "keep");
+  await assert.rejects(clone("team/service"), /已存在/);
+  await assert.rejects(clone("team/service", note), /無法寫入/);
+  assert.equal(await readFile(note, "utf8"), "keep");
+  for (const name of ["../repo", "team/../repo", "team/.git/foo", "/foo", "team\\other/repo"]) {
+    await assert.rejects(clone(name), /路徑無效/);
+  }
+  await symlink(existing, path.join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(clone("linked/service"), /outside its storage/);
+  assert.equal(run.mock.callCount(), 0);
+});
 
 test("GitLab API and Git clone and push work over HTTP hostnames without forwarding credentials on redirects", async (t) => {
   const { createServer } = require("node:http");

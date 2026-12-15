@@ -93,6 +93,20 @@ test("paging and search leave global counts, active task, scheduling and native 
   assert.equal(first.issues.length, 50);
   assert.equal(first.issues.at(-1).iid, 50);
   assert.equal(dashboardActionAllowed(first, "openIssue", key), false);
+  assert.equal(dashboardActionAllowed(first, "openWorkspace", key), false);
+  view.executionRoot = { source: "custom", path: "D:\\new-root" };
+  view.records[key].checkout = { path: "D:\\original\\team\\Alpha\\Issue-51\\repo" };
+  const filtered = state(view, "no such issue");
+  assert.equal(filtered.activeTask.checkoutPath, view.records[key].checkout.path);
+  assert.equal(filtered.activeTask.revision, actionRevision(view, key));
+  assert.deepEqual(filtered.executionRoot, view.executionRoot);
+  assert.equal(dashboardActionAllowed(filtered, "openWorkspace", key), true);
+  assert.equal(currentAction(view, "openWorkspace", key, filtered.activeTask.revision), true);
+  assert.equal(dashboardActionAllowed(filtered, "openWorkspace", "8:1"), false);
+  assert.equal(dashboardActionAllowed(filtered, "resetExecutionRoot"), true);
+  assert.equal(dashboardActionAllowed(first, "resetExecutionRoot"), false);
+  assert.equal(dashboardActionAllowed(filtered, "selectExecutionRoot", key), false);
+  assert.equal(currentAction(view, "selectExecutionRoot", undefined, filtered.revision), true);
   const revision = actionRevision(view, key);
   assert.equal(currentAction(view, "openIssue", key, revision), true);
   for (const term of ["題目", "aBC", "#51", "8:51"]) {

@@ -3,13 +3,14 @@ import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/pr
 import { createConnection, createServer, type Server } from "node:net";
 import path from "node:path";
 import type { Job } from "./core";
-import type { Review } from "./git";
+import type { Checkout, Review } from "./git";
 import type { GitLabUser, Group } from "./gitlab";
 import type { Publication } from "./publish";
 export interface Connection { url: string; user: GitLabUser; group: Group; enabled: boolean; revision?: string; }
 export interface RunRecord {
   revision?: number;
   job: Job;
+  checkout?: Checkout;
   review?: Review;
   history?: Review[];
   mr?: Publication;

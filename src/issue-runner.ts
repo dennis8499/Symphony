@@ -12,7 +12,7 @@ export class IssueRunner {
   constructor(private readonly store: Store, private readonly state: RunStateStore, private readonly settings: () => Settings,
     private readonly log: (line: string) => void, private readonly recover: (guard: RunGuard) => void) {}
 
-  async runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id: string = randomUUID()): Promise<void> {
+  async runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id: string = randomUUID(), root?: string): Promise<void> {
     const { connection, client, git } = session;
     const { key } = issue;
     const log = (line: string) => this.log(`${key} ${line}`);
@@ -32,7 +32,14 @@ export class IssueRunner {
         await client.verifyDispatchBranch(verified.project, branch, signal);
         const executable = await findCodex(this.settings().codex);
         signal.throwIfAborted();
-        const checkout = await git.checkout(verified.issue, verified.project, client.repoUrl(verified.project), client.gitHeader(), signal);
+        const previous = session.records[key]?.checkout;
+        const checkout = await git.checkout(verified.issue, verified.project, client.repoUrl(verified.project), client.gitHeader(), signal,
+          { root, previous });
+        // Persist the exact copy before allowing Codex to write, including when an older internal checkout is reused.
+        if (!previous || previous.id !== checkout.id) {
+          await this.state.move(session, key, [], { checkout });
+        }
+        signal.throwIfAborted();
         const prompt = buildPrompt(verified.issue, await workflowBody(checkout.path));
         await runCodex(executable, checkout.path, prompt, signal, log);
 

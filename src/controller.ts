@@ -8,6 +8,7 @@ import path from "node:path";
 import { planSnapshot, transition, type Issue, type IssueSummary, type JobEvent, type Project } from "./core";
 import { updateSnapshotIssue } from "./issue-index";
 import { checkoutIdentity, Git, type Checkout, type Review } from "./git";
+import type { ExecutionRoot } from "./execution-root";
 import { GitLab, GitLabError, instanceUrl, type Group, type Snapshot } from "./gitlab";
 import { Management, type ManagementState, type TransferExpectation, type TransferMode, type TransferResult } from "./management";
 import type { Publication } from "./publish";
@@ -19,6 +20,7 @@ export interface Settings { codex: string; caFile: string; verifyTls: boolean; }
 export interface Secrets { get(key: string): Thenable<string | undefined>; store(key: string, value: string): Thenable<void>; delete(key: string): Thenable<void>; }
 
 export interface View {
+  executionRoot: ExecutionRoot;
   sessionId?: string;
   connection: Connection | null;
   owner: boolean;
@@ -86,7 +88,8 @@ export class Controller {
   private reconciling = false;
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
-    private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void) {
+    private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void,
+    private readonly executionRoot: () => ExecutionRoot = () => ({ source: "internal" })) {
     this.sessions = new SessionManager(store);
     this.state = new RunStateStore(store, () => { this.schedulePublishRefresh(); changed(); });
     this.reviews = new ReviewService(this.state);
@@ -97,7 +100,8 @@ export class Controller {
   }
 
   view(): View {
-    return { sessionId: this.session?.id, connection: this.connection, owner: this.management.owned && this.ownerReady, management: this.draining ? "waiting" : this.managementState,
+    return { executionRoot: this.executionRoot(), sessionId: this.session?.id, connection: this.connection,
+      owner: this.management.owned && this.ownerReady, management: this.draining ? "waiting" : this.managementState,
       recovering: this.management.owned && this.ownerReady ? this.recovery?.issue ?? (this.sessions.unsafeStop ? "派送設定" : this.failedWrite?.key) : undefined, draining: this.draining, snapshot: this.session?.snapshot,
       recoveringCandidate: Boolean(this.recovery?.snapshot),
       records: this.session?.records ?? {}, status: this.notice, hasSession: Boolean(this.session),
@@ -360,7 +364,7 @@ export class Controller {
     const [projectId, iid] = guard.issue.split(":").map(Number);
     const git = this.recoveryGit(guard);
     try {
-      const checkout = await git.existing({ projectId: projectId!, iid: iid! });
+      const checkout = await git.existing({ projectId: projectId!, iid: iid! }, record.checkout);
       if (!checkout || checkoutIdentity(checkout) !== checkpoint.checkout) { return; }
       await git.restoreReview(checkout, checkpoint.review, this.closing.signal);
     } catch (error) {
@@ -718,7 +722,7 @@ export class Controller {
 
   private runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id?: string): Promise<void> {
     const runner = new IssueRunner(this.store, this.state, this.settings, this.log, guard => { this.recovery = guard; });
-    return runner.runIssue(session, issue, signal, id);
+    return runner.runIssue(session, issue, signal, id, this.executionRoot().path);
   }
 
   async visibleIssue(key: string): Promise<{ session: Session; checkout: Checkout; project: Project; issue: Issue; review?: Review }> {
@@ -726,7 +730,7 @@ export class Controller {
     const issue = session.snapshot?.issues.get(key);
     if (!issue) { throw new Error("The issue is outside the current visible scope."); }
     const verified = await session.client.verifyIssue(session.connection.group.id, session.connection.user.id, issue, session.lifetime.signal, false);
-    const checkout = await session.git.existing(verified.issue);
+    const checkout = await session.git.existing(verified.issue, session.records[key]?.checkout);
     session.lifetime.signal.throwIfAborted();
     if (!checkout) { throw new Error("This issue does not have a local checkout yet."); }
     return { session, project: verified.project, issue: verified.issue, checkout, review: session.records[key]?.review };

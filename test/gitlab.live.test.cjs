@@ -122,12 +122,16 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
 
   const scratch = await mkdtemp(path.join(tmpdir(), "symphony-gitlab-test-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
-  async function prepare(actor, user, projectId, iid) {
+  async function prepare(actor, user, projectId, iid, root) {
     assert.ok(user.email, "The fixture users have a GitLab commit email");
     const git = new Git(path.join(scratch, user.username), caFile, true);
     await git.init();
     const item = await actor.client.verifyIssue(group.id, user.id, { projectId, iid }, signal);
-    const work = await git.checkout(item.issue, item.project, actor.client.repoUrl(item.project), actor.client.gitHeader(), signal);
+    const work = await git.checkout(item.issue, item.project, actor.client.repoUrl(item.project), actor.client.gitHeader(), signal, { root });
+    if (root) {
+      assert.equal(path.relative(root, work.path), path.join(item.project.path, `Issue-${iid}`, "repo"));
+      assert.deepEqual(await git.existing(item.issue, work), work);
+    }
     await writeFile(path.join(work.path, "symphony-fixture.txt"), `Fixture review for ${user.username}\n`);
     const review = await git.snapshot(work, item.issue, user, signal);
     assert.ok(review, "A review includes the new file");
@@ -143,7 +147,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   assert.equal(await reporter.client.branch(direct.id, readOnly.branch, signal), undefined);
   assert.deepEqual(await reporter.client.mergeRequests(direct.id, readOnly.branch, readOnly.review.target, signal), []);
 
-  const approved = await prepare(developer, devUser, child.id, devIssue.iid);
+  const approved = await prepare(developer, devUser, child.id, devIssue.iid, await mkdtemp(path.join(scratch, "工作區-")));
   const originalCreate = developer.client.createDraft.bind(developer.client);
   let posts = 0;
   developer.client.createDraft = async (...args) => { posts++; await originalCreate(...args); throw new TransientError("Simulated lost response"); };

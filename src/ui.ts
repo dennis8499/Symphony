@@ -148,9 +148,10 @@ export const pageSize = 50;
 
 export interface DashboardState extends DashboardQuery {
   scope?: string;
+  executionRoot: View["executionRoot"];
   total: number; pages: number; pendingTotal: number; pendingPages: number;
   counts: { queued: number; running: number; review: number; attention: number };
-  activeTask?: Pick<DashboardIssue, "key" | "iid" | "title" | "project">;
+  activeTask?: Pick<DashboardIssue, "key" | "iid" | "title" | "project" | "revision"> & { checkoutPath?: string };
   revision: string;
   connection?: { url: string; group: string; user: string; enabled: boolean };
   owner: boolean; trusted: boolean; hasSession: boolean; hasSnapshot: boolean; connecting: boolean; refreshing: boolean;
@@ -162,6 +163,7 @@ export interface DashboardState extends DashboardQuery {
 export const dashboardCommands: Record<string, string> = {
   connect: "symphony.connect", disconnect: "symphony.disconnect", start: "symphony.start", stop: "symphony.stop",
   refresh: "symphony.refresh", logs: "symphony.logs", settings: "symphony.settings", markReady: "symphony.markReady",
+  selectExecutionRoot: "symphony.selectExecutionRoot", resetExecutionRoot: "symphony.resetExecutionRoot",
   unmarkReady: "symphony.unmarkReady", retry: "symphony.retry", rebuild: "symphony.rebuild", review: "symphony.review",
   reconcile: "symphony.reconcile",
   publish: "symphony.publish", openIssue: "symphony.openIssue", openWorkspace: "symphony.openWorkspace", openMr: "symphony.openMr",
@@ -173,6 +175,7 @@ export function dashboardActionAllowed(state: DashboardState, action: string, ke
   if (!Object.hasOwn(dashboardCommands, action)) { return false; }
   if (key !== undefined) {
     if (typeof key !== "string" || !/^\d+:\d+$/.test(key) || key.length > 40) { return false; }
+    if (action === "openWorkspace" && state.activeTask?.key === key && state.activeTask.checkoutPath) { return true; }
     const rows = action === "reconcile" ? state.pending : state.issues;
     return rows.some((issue) => issue.key === key && issue.actions.includes(action));
   }
@@ -190,6 +193,8 @@ function globalActionAllowed(state: DashboardState | View, action: string): bool
     case "start": return !state.recovering && state.owner && state.hasSession && state.trusted && !state.connection?.enabled && !state.connecting && !state.draining;
     case "stop": return state.owner && state.hasSession && Boolean(state.connection?.enabled) && !state.connecting && !state.draining;
     case "refresh": return state.hasSession && !state.connecting;
+    case "resetExecutionRoot": return state.executionRoot?.source === "custom";
+    case "selectExecutionRoot":
     case "logs":
     case "settings": return true;
     default: return false;
@@ -230,7 +235,7 @@ export function issueModel(view: View, issue: IssueSummary, redact: (value: stri
         else if (!limited) { actions.push("publish"); }
       }
     }
-    if (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase)) { actions.push("openWorkspace"); }
+    if (record?.checkout || (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase))) { actions.push("openWorkspace"); }
     if (record?.mr) { actions.push("openMr"); }
     let status = job ? phaseText[job.phase] : issue.ready ? "待派送" : "尚未標記待派送";
     if (job?.phase === "queued" && !issue.ready) { status = "尚未標記待派送"; }
@@ -290,7 +295,9 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
       else if (issue.ready && (!phase || phase === "queued" || phase === "retryWaiting")) { counts.queued++; }
     }
   }
-  const activeTask = active ? { key: active.key, iid: active.iid, title: redact(active.title),
+  const activePath = active && view.records[active.key]?.checkout?.path;
+  const activeTask = active ? { key: active.key, iid: active.iid, title: redact(active.title), revision: actionRevision(view, active.key),
+    checkoutPath: activePath ? redact(activePath) : undefined,
     project: redact(view.snapshot?.projects.get(active.projectId)?.path ?? String(active.projectId)) } : undefined;
   const page = paginate(view.snapshot ? matchingIssues(view.snapshot, filter.query, redact) : [], filter.page);
   const pending = paginate(pendingPublications(view, redact), filter.pendingPage);
@@ -302,7 +309,9 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
   });
   const connection = view.connection ? { url: redact(view.connection.url), group: redact(view.connection.group.full_path),
     user: redact(view.connection.user.username), enabled: view.connection.enabled } : undefined;
-  return { scope: view.sessionId, revision: actionRevision(view), connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
+  const root = view.executionRoot;
+  const executionRoot: View["executionRoot"] = root?.path ? { source: root.source, path: redact(root.path) } : { source: "internal" };
+  return { scope: view.sessionId, revision: actionRevision(view), executionRoot, connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
     trusted: view.trusted, hasSession: view.hasSession, hasSnapshot: Boolean(view.snapshot), connecting: view.connecting,
     refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue, activeTask, counts,
     status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues, pending: pending.rows,

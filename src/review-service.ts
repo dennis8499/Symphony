@@ -124,7 +124,7 @@ export class ReviewService {
     checkPublishDelay(record);
     const signal = session.lifetime.signal;
     const checkApproval = async () => {
-      const current = await session.git.existing(issue);
+      const current = await session.git.existing(issue, record.checkout);
       if (!current || current.path !== checkout.path || session.records[key]?.review !== review) {
         throw new ApprovalInvalidatedError();
       }

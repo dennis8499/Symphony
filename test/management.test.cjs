@@ -11,7 +11,7 @@ const { Controller } = require("../dist/controller");
 const { GitLab, GitLabError } = require("../dist/gitlab");
 const { Git } = require("../dist/git");
 const codex = require("../dist/codex");
-const { Store, ProfileLock, accountKey, profilePipe, profileEndpoint } = require("../dist/storage");
+const { Store, ProfileLock, accountKey, profilePipe, profileEndpoint, profileCandidates } = require("../dist/storage");
 
 const origin = "https://gitlab.example.test/";
 const user = { id: 3, username: "dev", name: "Developer", email: "dev@example.test" };
@@ -202,7 +202,19 @@ test("different Unix profiles with the same first port remain independently excl
   for (let index = 0; index < 5000 && !pair; index++) {
     const identity = `/profiles/profile-${index}/globalStorage/symphony`;
     const port = profileEndpoint(identity, "owner", "darwin").port;
-    if (seen.has(port)) { pair = [seen.get(port), identity]; } else { seen.set(port, identity); }
+    if (!seen.has(port)) { seen.set(port, identity); continue; }
+    // Windows may reserve a range of TCP ports. This fixture needs both the collision
+    // port and the second profile's fallback to be bindable before simulating Unix.
+    const [primary, fallback] = profileCandidates(identity, "owner", "darwin");
+    const reservation = await ProfileLock.acquireEndpoint(primary);
+    if (!reservation) { continue; }
+    try {
+      const alternate = await ProfileLock.acquireEndpoint(fallback);
+      if (alternate) {
+        await alternate.close();
+        pair = [seen.get(port), identity];
+      }
+    } finally { await reservation.close(); }
   }
   assert.ok(pair, "the fixture includes two profiles with a colliding first port");
   const first = await ProfileLock.acquireIdentity(pair[0], "owner", "darwin");

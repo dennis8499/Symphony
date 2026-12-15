@@ -11,7 +11,8 @@ exports.run = async () => {
   assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative), "The installed VSIX is used instead of the development checkout");
   await extension.activate();
   const commands = await vscode.commands.getCommands();
-  for (const name of ["start", "stop", "retry", "review", "publish", "confirmPublish", "reconcile"]) {
+  for (const name of ["start", "stop", "retry", "review", "publish", "confirmPublish", "reconcile",
+    "selectExecutionRoot", "resetExecutionRoot"]) {
     assert.ok(commands.includes(`symphony.${name}`), `${name} is registered`);
   }
   for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "requestRework", "storage", "configureMcp"]) {
@@ -22,7 +23,7 @@ exports.run = async () => {
   assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
   assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const root = extension.extensionUri.fsPath;
-  assert.equal(extension.packageJSON.version, "0.1.4");
+  assert.equal(extension.packageJSON.version, "0.1.5");
   const files = await fs.readdir(path.join(root, "dist"));
   assert.ok(files.includes("core.js"));
   assert.ok(files.every(name => name.endsWith(".js") && !/wasm|symphony_core/i.test(name)), "only compiled host modules");

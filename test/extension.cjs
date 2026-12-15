@@ -199,10 +199,14 @@ async function inspectPublication(extension) {
     assert.equal(editor?.document.uri.scheme, "symphony-review");
     assert.equal(editor.document.uri.path, "/publish-summary.txt");
     assert.match(editor.document.getText(), /未開啟 125 個/);
-    await vscode.commands.executeCommand("cursorBottom");
+    // Target this editor explicitly. A global cursor command can go to a startup view instead.
+    const last = editor.document.lineAt(editor.document.lineCount - 1);
+    assert.match(last.text, /src\/125\.ts/);
+    editor.revealRange(last.range, vscode.TextEditorRevealType.InCenter);
+    const visible = () => editor.visibleRanges.some(range => range.contains(last.range.start));
     const deadline = Date.now() + 5000;
-    while (!editor.selection.active.line && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 50)); }
-    assert.match(editor.document.lineAt(editor.selection.active.line).text, /src\/125\.ts/);
+    while (!visible() && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 50)); }
+    assert.ok(visible(), "the last file in the summary is visible after scrolling");
     assert.equal(validations, 0);
     assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false);
     assert.equal(validations, 1);
@@ -233,6 +237,11 @@ exports.run = async () => {
   assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false, "no confirmation outside a live summary");
   assert.ok(commands.includes("symphony.reconcile"));
   assert.ok(commands.includes("symphony.dashboard"));
+  for (const name of ["symphony.selectExecutionRoot", "symphony.resetExecutionRoot"]) {
+    assert.ok(commands.includes(name));
+    assert.ok(extension.packageJSON.contributes.menus["view/title"].some(item => item.command === name));
+  }
+  assert.notEqual(await vscode.commands.executeCommand("symphony.resetExecutionRoot"), false);
   assert.ok(commands.includes("symphony.markReady"));
   assert.ok(commands.includes("symphony.unmarkReady"));
   assert.ok(commands.includes("symphony.claimManagement"));
