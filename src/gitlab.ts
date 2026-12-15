@@ -76,6 +76,13 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
+function readGroup(data: Group): Group {
+  if (!data || !Number.isSafeInteger(data.id) || data.id <= 0 || typeof data.full_path !== "string" || !data.full_path.trim()) {
+    throw new Error("Invalid GitLab Group response.");
+  }
+  return { id: data.id, full_path: data.full_path };
+}
+
 const sendRequest: Transport = (url, method, token, body, signal, ca, verifyTls = false) => new Promise((resolve, reject) => {
   const headers: Record<string, string | number> = { "Private-Token": token, Accept: "application/json" };
   if (body !== undefined) {
@@ -192,22 +199,34 @@ export class GitLab {
 
   async user(signal: AbortSignal): Promise<GitLabUser> {
     const { data } = await this.request<GitLabUser & { commit_email?: string; public_email?: string }>("user", signal);
-    if (!Number.isSafeInteger(data.id) || data.id <= 0 || !data.username || data.bot === true) {
+    if (!data || !Number.isSafeInteger(data.id) || data.id <= 0 || !data.username || data.bot === true) {
       throw new Error("Use a Personal Access Token for your GitLab user account.");
     }
     return { id: data.id, username: data.username, name: data.name || data.username,
       email: data.commit_email || data.email || data.public_email };
   }
 
+  async listGroups(signal: AbortSignal): Promise<Group[]> {
+    const groups = new Map<number, Group>();
+    for await (const page of this.pages<Group>("groups", signal,
+      { all_available: false, top_level_only: false, order_by: "id", sort: "asc" })) {
+      for (const data of page) {
+        const group = readGroup(data);
+        groups.set(group.id, group);
+      }
+    }
+    return [...groups.values()].sort((a, b) => a.full_path.localeCompare(b.full_path));
+  }
+
   async group(id: string | number, signal: AbortSignal): Promise<Group> {
     const { data } = await this.request<Group>(`groups/${encodeURIComponent(String(id))}`, signal);
-    if (!Number.isSafeInteger(data.id) || data.id <= 0 || !data.full_path) { throw new Error("Invalid GitLab Group response."); }
-    return data;
+    const group = readGroup(data);
+    if (typeof id === "number" && group.id !== id) { throw new Error("Invalid GitLab Group response."); }
+    return group;
   }
 
   async snapshot(groupId: number, userId: number, signal: AbortSignal): Promise<Snapshot> {
     const group = await this.group(groupId, signal);
-    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
     const readable = new Map<number, ReadableProject>();
     const visible = new Map<number, Project>();
     // A burst of already buffered pages can otherwise monopolize the extension host.
@@ -259,7 +278,6 @@ export class GitLab {
 
   async verifyReconciliationProject(groupId: number, projectId: number, signal: AbortSignal): Promise<ReadableProject> {
     const group = await this.group(groupId, signal);
-    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
     const { data } = await this.request<unknown>(`projects/${projectId}`, signal);
     const project = reconciliationProjects(group.full_path, [data]).find(entry => entry.id === projectId);
     if (!project) { throw new Error("無法在目前群組核對這個專案。"); }
@@ -268,7 +286,6 @@ export class GitLab {
 
   async verifyProject(groupId: number, projectId: number, signal: AbortSignal): Promise<Project> {
     const group = await this.group(groupId, signal);
-    if (group.id !== groupId) { throw new Error("Invalid GitLab Group response."); }
     const { data: rawProject } = await this.request<unknown>(`projects/${projectId}`, signal);
     const project = projects(group.full_path, [rawProject]).find((entry) => entry.id === projectId);
     if (!project) { throw new Error("The project is outside the active Group or issues are disabled."); }

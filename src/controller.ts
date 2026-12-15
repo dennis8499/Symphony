@@ -8,7 +8,7 @@ import path from "node:path";
 import { planSnapshot, transition, type Issue, type IssueSummary, type JobEvent, type Project } from "./core";
 import { updateSnapshotIssue } from "./issue-index";
 import { checkoutIdentity, Git, type Checkout, type Review } from "./git";
-import { GitLab, GitLabError, instanceUrl, type Snapshot } from "./gitlab";
+import { GitLab, GitLabError, instanceUrl, type Group, type Snapshot } from "./gitlab";
 import { Management, type ManagementState, type TransferExpectation, type TransferMode, type TransferResult } from "./management";
 import type { Publication } from "./publish";
 import { ReviewService, checkPublishDelay, type PublicationPreview } from "./review-service";
@@ -404,11 +404,36 @@ export class Controller {
     });
   }
 
-  async connect(url: string, groupPath: string, token: string): Promise<void> {
-    return this.ownedOperation(() => this.connectOwned(url, groupPath, token));
+  async listGroups(url: string, token: string, signal: AbortSignal): Promise<Group[]> {
+    this.requireOwner();
+    if (this.failedWrite || this.sessions.unsafeStop || this.recovery) { throw new Error("請先完成復原。"); }
+    const active = AbortSignal.any([this.closing.signal, signal]);
+    const client = await this.gitLabClient(url, token);
+    active.throwIfAborted();
+    // The groups endpoint alone can also return public results for anonymous requests.
+    await client.user(active);
+    return client.listGroups(active);
   }
 
-  private async connectOwned(url: string, groupPath: string, token: string): Promise<void> {
+  async connect(url: string, groupIdOrPath: number | string, token: string): Promise<void> {
+    return this.ownedOperation(() => this.connectOwned(url, groupIdOrPath, token));
+  }
+
+  private async saveLogin(connection: Connection, token: string): Promise<void> {
+    // Groups on the same server share a secret for each account.
+    const key = accountKey(connection);
+    const previous = await this.secrets.get(key);
+    if (previous === token) { return this.store.saveConnection(connection); }
+    await this.secrets.store(key, token);
+    try { await this.store.saveConnection(connection); }
+    catch (error) {
+      if (previous === undefined) { await this.secrets.delete(key); }
+      else { await this.secrets.store(key, previous); }
+      throw error;
+    }
+  }
+
+  private async connectOwned(url: string, groupIdOrPath: number | string, token: string): Promise<void> {
     this.requireOwner();
     if (this.failedWrite || this.sessions.unsafeStop || this.recovery) { throw new Error("請先完成復原。"); }
     this.sensitive.add(token);
@@ -416,21 +441,27 @@ export class Controller {
       const client = await this.gitLabClient(url, token);
       const verification = AbortSignal.any([this.closing.signal, AbortSignal.timeout(45_000)]);
       const user = await client.user(verification);
-      const group = await client.group(groupPath, verification);
+      const group = await client.group(groupIdOrPath, verification);
       if (this.closed) { return; }
       const oldConnection = this.connection;
       await this.endConnection();
       const connection: Connection = { url: client.base.href, user, group, enabled: false, revision: randomUUID() };
-      const session = await this.sessions.create(connection, client, true);
-      await this.secrets.store(accountKey(connection), token);
-      await this.store.saveConnection(connection);
-      await this.sessions.release();
+      let session: Session;
+      try {
+        session = await this.sessions.create(connection, client, true);
+        await this.sessions.release();
+        await this.saveLogin(connection, token);
+      } catch (error) {
+        if (oldConnection && !this.closed) { await this.restore(true); }
+        throw error;
+      }
       this.connection = connection;
       this.session = session;
       this.schedulePublishRefresh();
       this.notice = undefined;
       if (oldConnection && accountKey(oldConnection) !== accountKey(connection)) {
-        await this.secrets.delete(accountKey(oldConnection));
+        try { await this.secrets.delete(accountKey(oldConnection)); }
+        catch { this.log("已連線至 GitLab，但無法清除舊帳號的個人存取權杖。"); }
       }
     })();
     this.configuring = connectionChange;

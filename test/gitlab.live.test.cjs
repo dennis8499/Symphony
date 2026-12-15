@@ -73,6 +73,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   const group = await admin("groups", "POST", { name: `Symphony ${suffix}`, path: `symphony-${suffix}`, visibility: "private" });
   const nested = await admin("groups", "POST", { name: "Nested", path: "nested", parent_id: group.id, visibility: "private" });
   const outside = await admin("groups", "POST", { name: `Shared ${suffix}`, path: `shared-${suffix}`, visibility: "private" });
+  const unrelated = await admin("groups", "POST", { name: `Public ${suffix}`, path: `public-${suffix}`, visibility: "public" });
 
   await Promise.all([
     admin(`groups/${group.id}/members`, "POST", { user_id: developer.person.id, access_level: 30 }),
@@ -97,6 +98,10 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   assert.ok(sharedAccess.assignees.some((assignee) => assignee.id === developer.person.id), "The shared issue is assigned to the developer");
   const devUser = await developer.client.user(signal);
   const reportUser = await reporter.client.user(signal);
+  const memberships = await developer.client.listGroups(signal);
+  assert.ok(memberships.some(entry => entry.id === group.id && entry.full_path === group.full_path));
+  assert.ok(memberships.some(entry => entry.id === nested.id && entry.full_path === nested.full_path));
+  assert.ok(!memberships.some(entry => entry.id === unrelated.id), "public visibility alone must not grant membership");
   const devSnapshot = await developer.client.snapshot(group.id, devUser.id, signal);
   const reportSnapshot = await reporter.client.snapshot(group.id, reportUser.id, signal);
   assert.deepEqual([...devSnapshot.projects.keys()].sort(), [direct.id, child.id].sort());
@@ -190,7 +195,9 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
     try {
       await app.init();
       await app.claimManagement();
-      await app.connect(base.href, group.full_path, developer.token);
+      const selected = (await app.listGroups(base.href, developer.token, signal)).find(entry => entry.id === group.id);
+      assert.ok(selected);
+      await app.connect(base.href, selected.id, developer.token);
       await app.refresh();
       await app.setReady(key, true);
       await app.setEnabled(true);

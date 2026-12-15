@@ -290,20 +290,53 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   });
 
+  async function pickGitLabGroup(url: string, token: string, revision: string): Promise<number | undefined> {
+    const picker = vscode.window.createQuickPick<{ label: string; id: number }>();
+    const loading = new AbortController();
+    picker.title = "選擇 GitLab 群組 (3/3)";
+    picker.placeholder = "正在驗證帳號並載入群組…";
+    picker.ignoreFocusOut = true;
+    picker.busy = true;
+    picker.onDidHide(() => loading.abort());
+    try {
+      picker.show();
+      const groups = await app.listGroups(url, token, loading.signal);
+      if (loading.signal.aborted) { return; }
+      ensureCurrent("connect", undefined, revision);
+      if (!groups.length) {
+        void vscode.window.showInformationMessage("此帳號尚未加入任何 GitLab 群組。請確認帳號或加入群組後再連線。");
+        return;
+      }
+      picker.placeholder = "搜尋群組或子群組的完整路徑";
+      picker.items = groups.map(group => ({ label: group.full_path, id: group.id }));
+      picker.busy = false;
+      return await new Promise<number | undefined>(resolve => {
+        picker.onDidAccept(() => {
+          const selected = picker.selectedItems[0];
+          if (selected) { resolve(selected.id); }
+        });
+        loading.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+    } catch (error) {
+      if (!loading.signal.aborted) { throw error; }
+    } finally { picker.dispose(); }
+  }
+
   handle("connect", async () => {
     if (!app.view().owner) { throw new Error("請從管理 Symphony 工作階段的 VS Code 視窗連線。"); }
     const revision = actionRevision(app.view());
-    const current = app.view().connection;
-    const url = await vscode.window.showInputBox({ title: "GitLab 伺服器", prompt: "HTTP 或 HTTPS 基底網址", value: current?.url, ignoreFocusOut: true });
-    if (!url?.trim()) { return; }
-    const group = await vscode.window.showInputBox({ title: "GitLab 群組", prompt: "完整群組路徑或數字 ID", value: current?.group.full_path, ignoreFocusOut: true });
-    if (!group?.trim()) { return; }
-    const token = await vscode.window.showInputBox({ title: "個人存取權杖", prompt: "具備 api 範圍的個人存取權杖", password: true, ignoreFocusOut: true });
-    if (token?.trim()) {
-      ensureCurrent("connect", undefined, revision);
-      await vscode.window.withProgress({ location: { viewId: "symphony.issues" }, title: "正在連線 GitLab…" },
-        () => app.connect(url, group.trim().replace(/^\/+|\/+$/g, ""), token.trim()));
-    }
+    const url = (await vscode.window.showInputBox({ title: "GitLab 伺服器 (1/3)", prompt: "HTTP 或 HTTPS 基底網址",
+      placeHolder: "https://gitlab.example.com", value: app.view().connection?.url, ignoreFocusOut: true }))?.trim();
+    if (!url) { return; }
+    const token = (await vscode.window.showInputBox({ title: "個人存取權杖 (2/3)", prompt: "請輸入具備 api 範圍的 Personal Access Token",
+      password: true, ignoreFocusOut: true }))?.trim();
+    if (!token) { return; }
+    ensureCurrent("connect", undefined, revision);
+    const groupId = await pickGitLabGroup(url, token, revision);
+    if (groupId === undefined) { return; }
+    ensureCurrent("connect", undefined, revision);
+    await vscode.window.withProgress({ location: { viewId: "symphony.issues" }, title: "正在連線 GitLab…" },
+      () => app.connect(url, groupId, token));
   });
   handle("dashboard", () => dashboard.open());
   handle("settings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:symphony-local.symphony-gitlab"));

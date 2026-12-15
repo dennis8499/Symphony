@@ -8,7 +8,7 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { Controller } = require("../dist/controller");
-const { GitLab } = require("../dist/gitlab");
+const { GitLab, GitLabError } = require("../dist/gitlab");
 const { Git } = require("../dist/git");
 const codex = require("../dist/codex");
 const { Store, ProfileLock, accountKey, profilePipe, profileEndpoint } = require("../dist/storage");
@@ -60,6 +60,63 @@ async function fixture(t, connected = false) {
   }
   return { dir, first, second, stores, secrets };
 }
+
+test("group discovery and failed login leave the active connection and its secret untouched", async t => {
+  const { first, second, stores, secrets } = await fixture(t, true);
+  const previous = first.view();
+  const signal = new AbortController().signal;
+  const nested = { id: 9, full_path: "group/nested" };
+  let lookups = 0;
+  const started = deferred();
+  t.mock.method(GitLab.prototype, "listGroups", async function (active) {
+    lookups++;
+    if (lookups === 1) { return []; }
+    if (lookups === 2) {
+      started.resolve();
+      await new Promise(resolve => active.addEventListener("abort", resolve, { once: true }));
+      active.throwIfAborted();
+    }
+    return [nested];
+  });
+  await assert.rejects(second.listGroups(origin, "new-token", signal), /管理權/);
+  const rejectLogin = t.mock.method(GitLab.prototype, "user", async () => { throw new GitLabError(401, "user"); });
+  await assert.rejects(first.listGroups(origin, "invalid-token", signal), /HTTP 401/);
+  rejectLogin.mock.restore();
+  assert.equal(lookups, 0);
+  assert.deepEqual(await first.listGroups(origin, "new-token", signal), []);
+  const cancel = new AbortController();
+  const pending = first.listGroups(origin, "new-token", cancel.signal);
+  await started.promise;
+  cancel.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(await first.listGroups(origin, "new-token", signal), [nested]);
+  t.mock.method(GitLab.prototype, "group", async id => {
+    assert.equal(id, nested.id);
+    throw new GitLabError(403, "groups");
+  });
+  await assert.rejects(first.connect(origin, nested.id, "new-token"), /HTTP 403/);
+  assert.equal(first.view().sessionId, previous.sessionId);
+  assert.equal(first.view().snapshot, previous.snapshot);
+  assert.equal(first.view().connecting, false);
+  assert.deepEqual(await stores[0].connection(), previous.connection);
+  assert.equal(await secrets.get(accountKey(previous.connection)), "fixture-token");
+});
+
+test("a failed connection write restores the previous token and session on reconnect", async t => {
+  const { first, stores, secrets } = await fixture(t, true);
+  const previous = await stores[0].connection();
+  const key = accountKey(previous);
+  const other = { id: 7, full_path: "group/other" };
+  t.mock.method(GitLab.prototype, "group", async () => other);
+  t.mock.method(stores[0], "saveConnection", async () => { throw new Error("connection write failed"); });
+  await assert.rejects(first.connect(origin, other.id, "replacement-token"), /connection write failed/);
+  assert.equal(await secrets.get(key), "fixture-token");
+  assert.deepEqual(await stores[0].connection(), previous);
+  assert.deepEqual(first.view().connection, previous);
+  assert.ok(first.view().hasSession);
+  await first.refresh();
+  assert.ok(first.view().snapshot);
+});
 
 test("HTTP connection and restoration do not require an unrelated TLS CA file", async (t) => {
   const { first, stores, secrets, dir } = await fixture(t, true);

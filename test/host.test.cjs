@@ -42,6 +42,41 @@ async function temp(t) {
   return dir;
 }
 
+test("GitLab lists only memberships, including subgroups, across all pages in full path order", async () => {
+  const pages = [];
+  const first = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, full_path: "team/sub-" + (i + 1), description: "unused" }));
+  const parent = { id: 101, full_path: "team" };
+  const client = new GitLab(origin + "gitlab/", "fixture-token", undefined, async (url, method, token) => {
+    assert.equal(method, "GET");
+    assert.equal(token, "fixture-token");
+    assert.equal(url.pathname, "/gitlab/api/v4/groups");
+    assert.equal(url.searchParams.get("all_available"), "false");
+    assert.equal(url.searchParams.get("top_level_only"), "false");
+    assert.equal(url.searchParams.get("per_page"), "100");
+    pages.push(url.searchParams.get("page"));
+    return pages.length === 1 ? reply(first, { headers: { "x-next-page": "2" } }) : reply([first[99], parent]);
+  });
+  const groups = await client.listGroups(new AbortController().signal);
+  assert.deepEqual(pages, ["1", "2"]);
+  assert.equal(groups.length, 101);
+  assert.deepEqual(groups[0], parent);
+  assert.deepEqual(groups[1], { id: 1, full_path: "team/sub-1" });
+  assert.ok(groups.every((item, i) => !i || groups[i - 1].full_path.localeCompare(item.full_path) < 0));
+});
+
+test("group selection rejects malformed data, mismatched IDs and incomplete pages", async () => {
+  const signal = new AbortController().signal;
+  const client = data => new GitLab(origin, "fixture-token", undefined, async () => reply(data));
+  assert.deepEqual(await client([]).listGroups(signal), []);
+  for (const invalid of [null, { ...group, id: 0 }, { ...group, full_path: " " }, { ...group, full_path: 7 }]) {
+    await assert.rejects(client([group, invalid]).listGroups(signal), /Invalid GitLab Group/);
+  }
+  await assert.rejects(client(group).group(2, signal), /Invalid GitLab Group/);
+  const incomplete = new GitLab(origin, "fixture-token", undefined, async url => url.searchParams.get("page") === "1"
+    ? reply([group], { headers: { "x-next-page": "2" } }) : reply({}, { status: 503 }));
+  await assert.rejects(incomplete.listGroups(signal), error => error instanceof GitLabError && error.status === 503);
+});
+
 test("GitLab pages use the configured origin and limit the group and assignee", async () => {
   const requests = [];
   const client = new GitLab(origin, "fixture-token", undefined, async (url, method, token) => {

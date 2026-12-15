@@ -65,6 +65,83 @@ async function inspectLargeSnapshot(fromExtension) {
   } finally { tree.dispose(); dashboard.dispose(); }
 }
 
+async function inspectGroupPicker(store) {
+  const { showInputBox, createQuickPick, showInformationMessage, showErrorMessage } = vscode.window;
+  const prompts = [], requests = [];
+  const token = "fixture-token";
+  let inputToken = token, info, error;
+  const nested = { id: 9, full_path: "team/backend" };
+  let groups = [{ id: 1, full_path: "team" }, nested];
+  const server = require("node:http").createServer((req, res) => {
+    const resource = req.url.split("?")[0];
+    requests.push(resource);
+    if (req.headers["private-token"] !== token) { res.writeHead(401).end(); return; }
+    const data = {
+      "/api/v4/user": { id: 3, username: "dev", name: "Developer" },
+      "/api/v4/groups": groups,
+      "/api/v4/groups/9": nested,
+      "/api/v4/groups/9/projects": [],
+    }[resource];
+    res.writeHead(data ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+  });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  let picker;
+  const waitFor = async predicate => {
+    const deadline = Date.now() + 5000;
+    while (!predicate() && Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 25)); }
+    assert.ok(predicate(), "expected the native GitLab group picker to update");
+  };
+  try {
+    // Keep the native picker and the command. Supply test credentials without using the clipboard.
+    vscode.window.showInputBox = async options => {
+      prompts.push(options);
+      return options.password ? inputToken : url;
+    };
+    vscode.window.createQuickPick = () => (picker = createQuickPick());
+    vscode.window.showInformationMessage = async message => { info = message; };
+    vscode.window.showErrorMessage = async message => { error = message; };
+    const login = vscode.commands.executeCommand("symphony.connect");
+    await waitFor(() => picker?.activeItems[0]?.id === 1);
+    assert.deepEqual(prompts.map(options => Boolean(options.password)), [false, true]);
+    assert.deepEqual(requests, ["/api/v4/user", "/api/v4/groups"]);
+    assert.equal(await store.connection(), null);
+    assert.deepEqual(picker.items.map(item => item.label), ["team", "team/backend"]);
+    picker.value = "backend";
+    await waitFor(() => picker.activeItems[0]?.id === 9);
+    await vscode.commands.executeCommand("workbench.action.acceptSelectedQuickOpenItem");
+    await waitFor(() => requests.includes("/api/v4/groups/9/projects"));
+    assert.notEqual(await login, false);
+    const previous = await store.connection();
+    assert.deepEqual(previous.group, nested);
+    assert.ok(!JSON.stringify(previous).includes(token));
+    groups = [nested];
+    picker = undefined;
+    const cancelled = vscode.commands.executeCommand("symphony.connect");
+    await waitFor(() => picker?.activeItems[0]?.id === 9);
+    assert.equal(prompts[2].value, url);
+    assert.equal(picker.items.length, 1);
+    picker.hide();
+    assert.notEqual(await cancelled, false);
+    assert.deepEqual(await store.connection(), previous, "cancelling a single result keeps the original connection");
+    groups = [];
+    await vscode.commands.executeCommand("symphony.connect");
+    assert.match(info, /尚未加入任何 GitLab 群組/);
+    assert.equal(error, undefined);
+    inputToken = "invalid-fixture-token";
+    assert.equal(await vscode.commands.executeCommand("symphony.connect"), false);
+    assert.match(error, /401.*個人存取權杖/);
+    assert.ok(!error.includes(inputToken));
+    assert.equal(requests.at(-1), "/api/v4/user");
+    assert.deepEqual(await store.connection(), previous, "empty results and invalid credentials do not replace the connection");
+  } finally {
+    picker?.dispose();
+    Object.assign(vscode.window, { showInputBox, createQuickPick, showInformationMessage, showErrorMessage });
+    await new Promise(resolve => server.close(resolve));
+    if (await store.connection()) { await vscode.commands.executeCommand("symphony.disconnect"); }
+  }
+}
+
 async function inspectPublication(extension) {
   // VS Code and the test loader can spell the same Windows drive letter differently.
   const fromExtension = name => {
@@ -169,13 +246,14 @@ exports.run = async () => {
   assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile", "symphony.gitlabVerifyTls"]);
   assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
   assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
-  const { ProfileLock } = require("../dist/storage");
+  const { ProfileLock, Store } = require("../dist/storage");
   const storage = path.join(process.env.SYMPHONY_EXTENSION_TEST_PROFILE, "User", "globalStorage", "symphony-local.symphony-gitlab");
   const freeAtStartup = await ProfileLock.acquire(storage);
   assert.ok(freeAtStartup, "activation does not automatically claim management");
   await freeAtStartup.close();
   await vscode.commands.executeCommand("symphony.claimManagement");
   assert.equal(await ProfileLock.acquire(storage), undefined, "the command claims management");
+  await inspectGroupPicker(new Store(storage));
   await inspectPublication(extension);
   await vscode.commands.executeCommand("symphony.releaseManagement");
   const freeAfterRelease = await ProfileLock.acquire(storage);

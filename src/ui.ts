@@ -119,6 +119,10 @@ export function translateDiagnostic(value: string): string {
   const starting = /^Starting (\d+:\d+)\.$/.exec(value);
   if (starting?.[1]) { return `正在啟動 ${starting[1]}。`; }
   const http = /^GitLab returned HTTP (\d+) for ([^.]+)\.$/.exec(value);
+  if (http?.[1] === "401") { return "GitLab 驗證失敗 (HTTP 401)。請確認個人存取權杖有效且尚未過期，再重新連線。"; }
+  if (http?.[1] === "403" && (http[2] === "user" || http[2] === "groups")) {
+    return "GitLab 拒絕存取 (HTTP 403)。請確認帳號權限及個人存取權杖的 api 範圍。";
+  }
   if (http?.[1] && http[2]) { return `GitLab 的 ${http[2]} 請求回傳 HTTP ${http[1]}。`; }
   const operator = /^Codex requested operator action \(([^)]+)\)\.$/.exec(value);
   if (operator?.[1]) { return `Codex 需要人工操作（${operator[1]}）。`; }
