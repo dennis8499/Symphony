@@ -58,6 +58,8 @@ const diagnostics: Record<string, string> = {
   "Enter a GitLab HTTPS base URL without credentials or query parameters.": "請輸入不含認證資訊或查詢參數的 GitLab HTTPS 基底網址。",
   "Enter a GitLab HTTPS URL or a loopback HTTP URL.": "請輸入 GitLab HTTPS 網址，或使用 127.0.0.1 的本機 HTTP 網址。",
   "Enter a GitLab HTTPS URL or a 127.0.0.1 HTTP URL without credentials or query parameters.": "請輸入 HTTPS 或 127.0.0.1 HTTP 網址，且不要包含認證資訊或查詢參數。",
+  "Enter a GitLab HTTP or HTTPS URL.": "請輸入 GitLab HTTP 或 HTTPS 基底網址。",
+  "Enter a GitLab HTTP or HTTPS URL without credentials, query parameters or a fragment.": "請輸入不含認證資訊、查詢參數或片段的 GitLab HTTP 或 HTTPS 基底網址。",
   "Invalid GitLab repository URL.": "GitLab 儲存庫網址無效。",
   "Enter a valid GitLab Personal Access Token.": "請輸入有效的 GitLab 個人存取權杖。",
   "The project clone URL does not match the configured GitLab instance and project path.": "專案複製網址與設定的 GitLab 伺服器或專案路徑不符。",

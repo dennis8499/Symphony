@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { childEnvironment, command, CommandError } from "./process";
-import { isLiteralLoopbackHttp, isLoopbackHttp, type GitLabUser } from "./gitlab";
+import { isLoopbackHttp, type GitLabUser } from "./gitlab";
 import type { Issue, Project } from "./core";
 
 const reviewRef = "refs/symphony/review";
@@ -49,7 +49,7 @@ async function existingDirectory(parent: string, name: string): Promise<string |
 
 export class Git {
   private executable?: string;
-  constructor(private readonly root: string, private readonly caFile?: string) {}
+  constructor(private readonly root: string, private readonly caFile?: string, private readonly verifyTls = false) {}
 
   private async findGit(): Promise<string> {
     if (this.executable) { return this.executable; }
@@ -83,17 +83,21 @@ export class Git {
     if (options.header) {
       let remote: URL;
       try { remote = new URL(options.remote ?? ""); } catch { throw new Error("Invalid GitLab repository URL."); }
-      if ((remote.protocol !== "https:" && (!isLoopbackHttp(remote) || !isLiteralLoopbackHttp(options.remote ?? ""))) ||
+      if ((remote.protocol !== "https:" && remote.protocol !== "http:") ||
         remote.username || remote.password || remote.search || remote.hash) {
         throw new Error("Invalid GitLab repository URL.");
       }
       env.SYMPHONY_GIT_AUTH_HEADER = options.header;
       config.push("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "--config-env=http.extraHeader=SYMPHONY_GIT_AUTH_HEADER");
+      if (remote.protocol === "http:") { config.push("-c", "protocol.http.allow=always"); }
       if (isLoopbackHttp(remote)) {
-        config.push("-c", "protocol.http.allow=always", "-c", "http.proxy=");
+        config.push("-c", "http.proxy=");
         for (const key of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) { delete env[key]; }
       }
-      if (this.caFile && remote.protocol === "https:") { config.push("-c", `http.sslCAInfo=${this.caFile}`, "-c", "http.schannelUseSSLCAInfo=true"); }
+      if (remote.protocol === "https:") {
+        config.push("-c", `http.sslVerify=${this.verifyTls ? "true" : "false"}`);
+        if (this.verifyTls && this.caFile) { config.push("-c", `http.sslCAInfo=${this.caFile}`, "-c", "http.schannelUseSSLCAInfo=true"); }
+      }
     }
     if (options.identity) {
       const { name, email } = options.identity;

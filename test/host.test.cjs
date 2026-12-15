@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
-const { mkdtemp, mkdir, rm, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
@@ -72,18 +72,29 @@ test("GitLab pages use the configured origin and limit the group and assignee", 
   assert.equal(client.safeLink("https://elsewhere.example.test/repo"), undefined);
 });
 
-test("GitLab accepts HTTP only on 127.0.0.1 and keeps credential-bearing URLs invalid", () => {
+test("GitLab accepts HTTP and HTTPS hosts and retains URL and origin checks", () => {
   const { instanceUrl } = require("../dist/gitlab");
-  assert.equal(instanceUrl("http://127.0.0.1:8930").href, "http://127.0.0.1:8930/");
-  assert.equal(instanceUrl("https://gitlab.example.test/root").href, "https://gitlab.example.test/root/");
-  for (const value of ["http://localhost:8930", "http://192.168.1.2:8930", "http://127.0.0.1.example.test:8930",
-    "http://127.1:8930", "http://2130706433:8930", "http://0177.0.0.1:8930", "http://0x7f000001:8930", "http://%31%32%37.0.0.1:8930",
-    "http://user:pass@127.0.0.1:8930", "http://127.0.0.1:8930/?token=test", "http://127.0.0.1:8930/#fragment"]) {
+  for (const [value, expected] of [
+    ["http://localhost:8930", "http://localhost:8930/"],
+    ["http://192.168.1.2:8930/gitlab", "http://192.168.1.2:8930/gitlab/"],
+    ["http://[2001:db8::2]:8080/gitlab", "http://[2001:db8::2]:8080/gitlab/"],
+    ["http://127.1:8930", "http://127.0.0.1:8930/"],
+    ["https://gitlab.example.test/root", "https://gitlab.example.test/root/"],
+  ]) { assert.equal(instanceUrl(value).href, expected); }
+  for (const value of ["not a url", "ftp://gitlab.example.test/", "http://user:pass@localhost:8930",
+    "http://localhost:8930/?token=test", "http://localhost:8930/#fragment"]) {
     assert.throws(() => instanceUrl(value), /GitLab/);
   }
-  const client = new GitLab("http://127.0.0.1:8930/", "fixture-token");
-  assert.equal(client.safeLink("http://127.1:8930/group/repo"), undefined);
-  assert.throws(() => client.repoUrl({ ...project, path: "group/repo", remoteUrl: "http://127.1:8930/group/repo.git" }), /clone URL/);
+  const client = new GitLab("http://localhost:8930/gitlab/", "fixture-token");
+  const remote = "http://localhost:8930/gitlab/group/repo.git";
+  assert.equal(client.safeLink("http://localhost:8930/gitlab/group/repo/-/issues/1"),
+    "http://localhost:8930/gitlab/group/repo/-/issues/1");
+  assert.equal(client.repoUrl({ ...project, path: "group/repo", remoteUrl: remote }), remote);
+  for (const bad of ["https://localhost:8930/gitlab/group/repo.git", "http://localhost:8931/gitlab/group/repo.git",
+    "http://localhost:8930/elsewhere/group/repo.git", "http://localhost:8930/gitlab/group/other.git",
+    remote + "?token=test", remote + "#fragment"]) {
+    assert.throws(() => client.repoUrl({ ...project, path: "group/repo", remoteUrl: bad }), /clone URL/);
+  }
 });
 
 test("GitLab sends API requests and authentication to an HTTP loopback instance", async (t) => {
@@ -111,7 +122,24 @@ test("GitLab sends API requests and authentication to an HTTP loopback instance"
   assert.equal(client.safeLink("http://localhost:8930/demo"), undefined);
 });
 
-test("Git authenticates an HTTP loopback clone directly and rejects non-loopback HTTP", async (t) => {
+test("GitLab sends API requests to an IPv6 HTTP host", async (t) => {
+  const { createServer } = require("node:http");
+  const server = createServer((req, res) => {
+    assert.equal(req.url, "/gitlab/api/v4/user");
+    assert.equal(req.headers["private-token"], "fixture-token");
+    res.end(JSON.stringify({ id: 3, username: "fixture", name: "Fixture" }));
+  });
+  try { await new Promise((resolve, reject) => server.once("error", reject).listen(0, "::1", resolve)); }
+  catch (error) {
+    if (["EADDRNOTAVAIL", "EAFNOSUPPORT"].includes(error.code)) { t.skip("IPv6 is unavailable"); return; }
+    throw error;
+  }
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const client = new GitLab(`http://[::1]:${server.address().port}/gitlab/`, "fixture-token");
+  assert.equal((await client.user(new AbortController().signal)).username, "fixture");
+});
+
+test("Git authenticates an HTTP loopback clone directly and rejects invalid transports", async (t) => {
   const { createServer } = require("node:http");
   const root = await temp(t);
   const requests = [];
@@ -133,16 +161,23 @@ test("Git authenticates an HTTP loopback clone directly and rejects non-loopback
   const signal = new AbortController().signal;
   await assert.rejects(git.checkout(issue, project, local, header, signal), /could not clone/i);
   assert.ok(requests.some((request) => request.path.includes("info/refs") && request.authorization === "Basic Zml4dHVyZTpmaXh0dXJl"));
-  await assert.rejects(git.checkout(issue, project, "http://192.0.2.2/repo.git", header, signal), /Invalid GitLab repository URL/);
-  await assert.rejects(git.checkout(issue, project, `http://127.1:${server.address().port}/group/repo.git`, header, signal), /Invalid GitLab repository URL/);
+  await assert.rejects(git.checkout(issue, project, "ftp://localhost/repo.git", header, signal), /Invalid GitLab repository URL/);
+  await assert.rejects(git.checkout(issue, project, `http://user:pass@127.0.0.1:${server.address().port}/group/repo.git`, header, signal), /Invalid GitLab repository URL/);
 });
 
-test("Git can clone and push over loopback HTTP without forwarding credentials on redirects", async (t) => {
-  const { createServer } = require("node:http");
+async function gitHttpFixture(t, secure = false) {
   const root = await temp(t);
   const repositories = path.join(root, "repositories");
   const remote = path.join(repositories, "group", "repo.git");
   const seed = path.join(root, "seed");
+  // This certificate and key are public test-only material for the local fixture.
+  const caFile = path.join(__dirname, "fixtures", "gitlab-test-cert.pem");
+  const options = secure ? { cert: await readFile(caFile), key: await readFile(path.join(__dirname, "fixtures", "gitlab-test-key.pem")) } : {};
+  const { createServer } = require(secure ? "node:https" : "node:http");
+  const proxyNames = ["NO_PROXY", "no_proxy"];
+  const savedProxy = Object.fromEntries(proxyNames.map((name) => [name, process.env[name]]));
+  t.after(() => { for (const name of proxyNames) { if (savedProxy[name] === undefined) delete process.env[name]; else process.env[name] = savedProxy[name]; } });
+  for (const name of proxyNames) { process.env[name] = "localhost,127.0.0.1,::1"; }
   await mkdir(path.dirname(remote), { recursive: true });
   await mkdir(seed);
   const runGit = (cwd, ...args) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args],
@@ -155,12 +190,18 @@ test("Git can clone and push over loopback HTTP without forwarding credentials o
   runGit(seed, "push", remote, "main");
 
   const requests = [];
-  const server = createServer((req, res) => {
-    requests.push({ path: req.url, authorization: req.headers.authorization });
+  const server = createServer(options, (req, res) => {
+    requests.push({ path: req.url, authorization: req.headers.authorization, token: req.headers["private-token"] });
     const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/gitlab/api/v4/user") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ id: 3, username: "fixture", name: "Fixture" }));
+      return;
+    }
+    if (!url.pathname.startsWith("/gitlab/")) { res.writeHead(404); res.end(); return; }
     const backend = spawn("git", ["http-backend"], { windowsHide: true, env: { ...process.env,
       GIT_PROJECT_ROOT: repositories, GIT_HTTP_EXPORT_ALL: "1", REMOTE_USER: "fixture", REQUEST_METHOD: req.method,
-      PATH_INFO: url.pathname, QUERY_STRING: url.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "",
+      PATH_INFO: url.pathname.slice("/gitlab".length), QUERY_STRING: url.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "",
       CONTENT_LENGTH: req.headers["content-length"] ?? "" } });
     const chunks = [];
     backend.stdout.on("data", (chunk) => chunks.push(chunk));
@@ -187,13 +228,24 @@ test("Git can clone and push over loopback HTTP without forwarding credentials o
     });
     req.pipe(backend.stdin);
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "localhost", resolve));
   t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  const base = `${secure ? "https" : "http"}://localhost:${server.address().port}/gitlab/`;
+  return { root, remote, runGit, server, requests, base, caFile };
+}
+
+test("GitLab API and Git clone and push work over HTTP hostnames without forwarding credentials on redirects", async (t) => {
+  const { createServer } = require("node:http");
+  const { root, remote, runGit, requests, base } = await gitHttpFixture(t);
+  const client = new GitLab(base, "fixture-token");
+  const signal = new AbortController().signal;
+  assert.equal((await client.user(signal)).username, "fixture");
+  assert.ok(requests.some((request) => request.path === "/gitlab/api/v4/user" && request.token === "fixture-token"));
   const git = new Git(path.join(root, "managed"));
   await git.init();
-  const url = `http://127.0.0.1:${server.address().port}/group/repo.git`;
+  const url = base + "group/repo.git";
+  assert.equal(client.repoUrl({ ...project, path: "group/repo", remoteUrl: url }), url);
   const header = "Authorization: Basic Zml4dHVyZTpmaXh0dXJl";
-  const signal = new AbortController().signal;
   const checkout = await git.checkout(issue, project, url, header, signal);
   await writeFile(path.join(checkout.path, "README.md"), "Updated content\n");
   const review = await git.snapshot(checkout, issue, user, signal);
@@ -202,7 +254,8 @@ test("Git can clone and push over loopback HTTP without forwarding credentials o
   assert.equal(runGit(root, `--git-dir=${remote}`, "rev-parse", "refs/heads/symphony/8/1"), review.sha);
   assert.ok(requests.some((request) => request.path.includes("git-upload-pack")));
   assert.ok(requests.some((request) => request.path.includes("git-receive-pack")));
-  assert.ok(requests.every((request) => request.authorization === "Basic Zml4dHVyZTpmaXh0dXJl"));
+  assert.ok(requests.filter((request) => !request.path.includes("/api/v4/"))
+    .every((request) => request.authorization === "Basic Zml4dHVyZTpmaXh0dXJl"));
 
   let redirectedRequests = 0;
   const destination = createServer((req, res) => { redirectedRequests++; res.end(); });
@@ -216,6 +269,44 @@ test("Git can clone and push over loopback HTTP without forwarding credentials o
   await assert.rejects(git.checkout({ ...issue, iid: 2 }, project,
     `http://127.0.0.1:${redirect.address().port}/repo.git`, header, signal), /could not clone/i);
   assert.equal(redirectedRequests, 0);
+});
+
+test("GitLab API and Git support self-signed HTTPS and optional strict CA validation", async (t) => {
+  const { root, remote, runGit, requests, base, caFile } = await gitHttpFixture(t, true);
+  const signal = new AbortController().signal;
+  const originalTlsEnv = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  const insecure = new GitLab(base, "fixture-token");
+  assert.equal((await insecure.user(signal)).username, "fixture");
+  const strict = new GitLab(base, "fixture-token", undefined, undefined, { verify: true });
+  await assert.rejects(strict.user(signal), /TLS validation failed/);
+  const ca = await readFile(caFile, "utf8");
+  const trusted = new GitLab(base, "fixture-token", ca, undefined, { verify: true, caFile });
+  assert.equal((await trusted.user(signal)).username, "fixture");
+  assert.equal(process.env.NODE_TLS_REJECT_UNAUTHORIZED, originalTlsEnv);
+
+  const header = "Authorization: Basic Zml4dHVyZTpmaXh0dXJl";
+  const url = base + "group/repo.git";
+  const git = new Git(path.join(root, "default"));
+  await git.init();
+  const work = await git.checkout(issue, project, url, header, signal);
+  await writeFile(path.join(work.path, "README.md"), "HTTPS change\n");
+  const snapshot = await git.snapshot(work, issue, user, signal);
+  assert.ok(snapshot);
+  await git.push(work, snapshot, url, "symphony/8/1", header, signal);
+  assert.equal(runGit(root, `--git-dir=${remote}`, "rev-parse", "refs/heads/symphony/8/1"), snapshot.sha);
+
+  const rejectedGit = new Git(path.join(root, "untrusted"), undefined, true);
+  await rejectedGit.init();
+  await assert.rejects(rejectedGit.checkout({ ...issue, iid: 2 }, project, url, header, signal), /could not clone/i);
+  const trustedGit = new Git(path.join(root, "trusted"), caFile, true);
+  await trustedGit.init();
+  const trustedWork = await trustedGit.checkout({ ...issue, iid: 3 }, project, url, header, signal);
+  await writeFile(path.join(trustedWork.path, "README.md"), "Trusted HTTPS change\n");
+  const trustedSnapshot = await trustedGit.snapshot(trustedWork, { ...issue, iid: 3 }, user, signal);
+  assert.ok(trustedSnapshot);
+  await trustedGit.push(trustedWork, trustedSnapshot, url, "symphony/8/3", header, signal);
+  assert.equal(runGit(root, `--git-dir=${remote}`, "rev-parse", "refs/heads/symphony/8/3"), trustedSnapshot.sha);
+  assert.ok(requests.some((request) => request.path === "/gitlab/api/v4/user" && request.token === "fixture-token"));
 });
 
 test("a failed page preserves the last visible snapshot while a confirmed 401 clears it", async (t) => {

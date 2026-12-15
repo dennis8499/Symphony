@@ -166,7 +166,9 @@ exports.run = async () => {
     assert.equal(commands.includes("symphony." + name), false, name);
   }
   const settings = extension.packageJSON.contributes.configuration.properties;
-  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile"]);
+  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile", "symphony.gitlabVerifyTls"]);
+  assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
+  assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const { ProfileLock } = require("../dist/storage");
   const storage = path.join(process.env.SYMPHONY_EXTENSION_TEST_PROFILE, "User", "globalStorage", "symphony-local.symphony-gitlab");
   const freeAtStartup = await ProfileLock.acquire(storage);

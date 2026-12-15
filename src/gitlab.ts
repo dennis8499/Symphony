@@ -33,7 +33,9 @@ export interface Snapshot {
 
 type Query = Record<string, string | number | boolean>;
 export type Transport = (url: URL, method: string, token: string, body: string | undefined,
-  signal: AbortSignal, ca?: string) => Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>;
+  signal: AbortSignal, ca?: string, verifyTls?: boolean) => Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>;
+
+export interface TlsSettings { readonly verify: boolean; readonly caFile?: string; }
 
 export class GitLabError extends Error {
   constructor(readonly status: number, readonly resource: string, readonly retryAfter?: number) {
@@ -45,21 +47,16 @@ export class GitLabError extends Error {
 
 export class TransientError extends Error {}
 
-/** Plain HTTP is limited to the literal IPv4 loopback address. */
 export function isLoopbackHttp(url: URL): boolean {
   return url.protocol === "http:" && url.hostname === "127.0.0.1";
 }
 
-export function isLiteralLoopbackHttp(value: string): boolean {
-  return /^http:\/\/127\.0\.0\.1(?::[0-9]{1,5})?(?:\/|$)/i.test(value.trim());
-}
-
 export function instanceUrl(value: string): URL {
   let url: URL;
-  try { url = new URL(value.trim()); } catch { throw new Error("Enter a GitLab HTTPS URL or a loopback HTTP URL."); }
-  if ((url.protocol !== "https:" && (!isLoopbackHttp(url) || !isLiteralLoopbackHttp(value))) ||
+  try { url = new URL(value.trim()); } catch { throw new Error("Enter a GitLab HTTP or HTTPS URL."); }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") ||
     url.username || url.password || url.search || url.hash) {
-    throw new Error("Enter a GitLab HTTPS URL or a 127.0.0.1 HTTP URL without credentials or query parameters.");
+    throw new Error("Enter a GitLab HTTP or HTTPS URL without credentials, query parameters or a fragment.");
   }
   url.pathname = url.pathname.replace(/\/+$/, "") + "/";
   return url;
@@ -79,18 +76,19 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-const sendRequest: Transport = (url, method, token, body, signal, ca) => new Promise((resolve, reject) => {
+const sendRequest: Transport = (url, method, token, body, signal, ca, verifyTls = false) => new Promise((resolve, reject) => {
   const headers: Record<string, string | number> = { "Private-Token": token, Accept: "application/json" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = Buffer.byteLength(body);
   }
-  if (url.protocol !== "https:" && !isLoopbackHttp(url)) { reject(new Error("Invalid GitLab transport.")); return; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") { reject(new Error("Invalid GitLab transport.")); return; }
+  const http = url.protocol === "http:";
   const local = isLoopbackHttp(url);
-  const request = local ? httpRequest : httpsRequest;
+  const request = http ? httpRequest : httpsRequest;
   // An explicit agent avoids routing the token through a configured global proxy.
   const agent = local ? new HttpAgent({ keepAlive: false }) : undefined;
-  const req = request(url, { method, headers, signal, ...(local ? { agent } : { ca }) }, (res) => {
+  const req = request(url, { method, headers, signal, ...(http ? { agent } : { ca, rejectUnauthorized: verifyTls }) }, (res) => {
     let size = 0;
     const chunks: Buffer[] = [];
     res.on("data", (chunk: Buffer) => {
@@ -113,7 +111,7 @@ export class GitLab {
   readonly base: URL;
 
   constructor(url: string, private readonly token: string, private readonly ca?: string,
-    private readonly transport: Transport = sendRequest) {
+    private readonly transport: Transport = sendRequest, readonly tls: TlsSettings = { verify: false }) {
     this.base = instanceUrl(url);
     if (!/^[\x21-\x7e]+$/.test(token)) { throw new Error("Enter a valid GitLab Personal Access Token."); }
   }
@@ -121,8 +119,7 @@ export class GitLab {
   safeLink(value: string): string | undefined {
     try {
       const url = new URL(value);
-      if ((url.protocol !== "http:" || isLiteralLoopbackHttp(value)) && url.origin === this.base.origin &&
-        url.pathname.startsWith(this.base.pathname) && !url.username && !url.password) {
+      if (url.origin === this.base.origin && url.pathname.startsWith(this.base.pathname) && !url.username && !url.password) {
         return url.href;
       }
     } catch { /* Invalid URLs cannot be opened. */ }
@@ -132,8 +129,7 @@ export class GitLab {
   repoUrl(project: Project): string {
     const expected = new URL(project.path.split("/").map(encodeURIComponent).join("/") + ".git", this.base);
     const actual = new URL(project.remoteUrl);
-    if ((actual.protocol === "http:" && !isLiteralLoopbackHttp(project.remoteUrl)) ||
-      !this.safeLink(actual.href) || actual.search || actual.hash || actual.pathname !== expected.pathname) {
+    if (!this.safeLink(actual.href) || actual.search || actual.hash || actual.pathname !== expected.pathname) {
       throw new Error("The project clone URL does not match the configured GitLab instance and project path.");
     }
     return actual.href;
@@ -152,7 +148,7 @@ export class GitLab {
     let response;
     try {
       response = await this.transport(url, method, this.token,
-        body === undefined ? undefined : JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(15_000)]), this.ca);
+        body === undefined ? undefined : JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(15_000)]), this.ca, this.tls.verify);
     } catch (error) {
       signal.throwIfAborted();
       const code = (error as NodeJS.ErrnoException).code;

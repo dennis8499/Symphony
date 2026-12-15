@@ -5,7 +5,7 @@ Symphony 在 VS Code 桌面版中，將符合條件的 GitLab Issue 交給本機
 ## 安裝與連線
 
 1. 準備 VS Code 1.100 以上版本、Git、已登入且支援 app-server 的原生 Codex CLI。Windows 需先完成 Codex 沙箱設定。使用「從 VSIX 安裝」安裝擴充功能，開啟信任的工作區。若找不到 Codex，請在使用者設定將 `symphony.codexExecutable` 設為執行檔絕對路徑。
-2. 在活動列開啟 **Symphony**，選擇「在此視窗取得管理權」及「連線至 GitLab」。輸入 GitLab HTTPS 基底網址、群組完整路徑或數字 ID，以及具備 `api` 範圍的個人存取權杖。權杖存於 VS Code SecretStorage。使用私人 CA 時，先將 `symphony.gitlabCaFile` 設為 PEM 憑證的絕對路徑。只有本機 `127.0.0.1` 允許 HTTP，該連線不提供 TLS 加密。
+2. 在活動列開啟 **Symphony**，選擇「在此視窗取得管理權」及「連線至 GitLab」。輸入 GitLab HTTP 或 HTTPS 基底網址、群組完整路徑或數字 ID，以及具備 `api` 範圍的個人存取權杖。網址可使用網域、IP 位址、連接埠及安裝子路徑。權杖存於 VS Code SecretStorage。HTTP 會以明文傳送權杖和資料。HTTPS 預設接受未受信任的憑證，因而無法確認伺服器身分；若要驗證，請開啟 `symphony.gitlabVerifyTls`，使用私人 CA 時再將 `symphony.gitlabCaFile` 設為 PEM 憑證的絕對路徑。既有 CA 設定僅在開啟驗證時生效。變更設定後請重新連線或重新載入視窗。
 3. 側欄與「開啟儀表板」會顯示群組及子群組內指派給你且尚未關閉的 Issue。分享進群組的外部專案不在派送範圍。請先確認 GitLab 帳號的 commit 電子郵件及專案的複製、推送和建立 MR 權限。
 
 ## 瀏覽大量 Issue

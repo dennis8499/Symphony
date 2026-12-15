@@ -33,7 +33,7 @@ export class SessionManager {
   private changes = Promise.resolve();
   private intent = 0;
 
-  constructor(private readonly store: Store, private readonly caFile: () => string) {}
+  constructor(private readonly store: Store) {}
 
   async acquire(): Promise<void> {
     this.recovery = await this.store.runGuard();
@@ -85,7 +85,7 @@ export class SessionManager {
 
   async create(connection: Connection, client: GitLab, recoverOwner: boolean): Promise<Session> {
     const git = new Git(path.join(this.store.account(connection), "workspaces"),
-      client.base.protocol === "https:" ? this.caFile() || undefined : undefined);
+      client.tls.caFile, client.tls.verify);
     const records = await this.store.records(connection);
     if (recoverOwner) {
       if (this.unsafeStop) { connection.enabled = false; }

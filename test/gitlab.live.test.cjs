@@ -66,7 +66,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
     const person = await admin("users", "POST", { username, name: `Symphony ${role}`, email: `${username}@example.test`,
       password: `Fixture-${randomUUID()}-1a!`, skip_confirmation: true });
     const { token } = await admin(`users/${person.id}/personal_access_tokens`, "POST", { name: "Symphony E2E", scopes: ["api"], expires_at: expiry });
-    return { person, token, client: new GitLab(base.href, token, ca), api: fixtureApi(base, ca, token) };
+    return { person, token, client: new GitLab(base.href, token, ca, undefined, { verify: true, caFile }), api: fixtureApi(base, ca, token) };
   }
 
   const [developer, reporter] = await Promise.all([actor("dev"), actor("reporter")]);
@@ -119,7 +119,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   t.after(() => rm(scratch, { recursive: true, force: true }));
   async function prepare(actor, user, projectId, iid) {
     assert.ok(user.email, "The fixture users have a GitLab commit email");
-    const git = new Git(path.join(scratch, user.username), caFile);
+    const git = new Git(path.join(scratch, user.username), caFile, true);
     await git.init();
     const item = await actor.client.verifyIssue(group.id, user.id, { projectId, iid }, signal);
     const work = await git.checkout(item.issue, item.project, actor.client.repoUrl(item.project), actor.client.gitHeader(), signal);
@@ -178,7 +178,7 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
     const branch = "symphony/" + devUser.id + "/" + unmarked.iid;
     const values = new Map();
     const secrets = { get: async k => values.get(k), store: async (k,v) => values.set(k,v), delete: async k => values.delete(k) };
-    const app = new Controller(new Store(path.join(scratch, "dispatch")), secrets, () => ({ codex: "", caFile }),
+    const app = new Controller(new Store(path.join(scratch, "dispatch")), secrets, () => ({ codex: "", caFile, verifyTls: true }),
       () => true, () => {}, () => {});
     let turns = 0;
     t.mock.method(codex, "findCodex", async () => "fixture");

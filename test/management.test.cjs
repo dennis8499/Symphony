@@ -61,19 +61,46 @@ async function fixture(t, connected = false) {
   return { dir, first, second, stores, secrets };
 }
 
-test("local HTTP connection and restoration do not require an unrelated TLS CA file", async (t) => {
+test("HTTP connection and restoration do not require an unrelated TLS CA file", async (t) => {
   const { first, stores, secrets, dir } = await fixture(t, true);
-  const settings = () => ({ codex: "", caFile: path.join(dir, "missing-ca.pem") });
+  const settings = () => ({ codex: "", caFile: path.join(dir, "missing-ca.pem"), verifyTls: true });
   first.settings = settings;
-  await first.connect("http://127.0.0.1:8930/", "group", "fixture-token-local");
-  assert.equal(first.view().connection.url, "http://127.0.0.1:8930/");
+  await first.connect("http://gitlab.example.test:8930/gitlab", "group", "fixture-token-local");
+  assert.equal(first.view().connection.url, "http://gitlab.example.test:8930/gitlab/");
   assert.equal(first.view().hasSession, true);
   await first.close();
   const reopened = new Controller(stores[0], secrets, settings, () => true, () => {}, () => {});
   t.after(() => reopened.close());
   await reopened.init();
-  assert.equal(reopened.view().connection.url, "http://127.0.0.1:8930/");
+  assert.equal(reopened.view().connection.url, "http://gitlab.example.test:8930/gitlab/");
   assert.equal(reopened.view().hasSession, true);
+});
+
+test("HTTPS TLS settings are shared by API and Git and applied on reconnect and restoration", async (t) => {
+  const { first, stores, secrets, dir } = await fixture(t, true);
+  const config = { codex: "", caFile: path.join(dir, "missing-ca.pem"), verifyTls: false };
+  const settings = () => ({ ...config });
+  first.settings = settings;
+  await first.connect("https://gitlab.example.test/gitlab", "group", "fixture-token-tls");
+  assert.equal(first.session.client.tls.verify, false);
+  assert.equal(first.session.git.verifyTls, false);
+  assert.equal(first.session.git.caFile, undefined);
+  config.verifyTls = true;
+  assert.equal(first.session.client.tls.verify, false);
+  await assert.rejects(first.connect("https://gitlab.example.test/gitlab", "group", "fixture-token-tls"), { code: "ENOENT" });
+  assert.equal(first.session.client.tls.verify, false);
+  config.caFile = path.join(__dirname, "fixtures", "gitlab-test-cert.pem");
+  await first.connect("https://gitlab.example.test/gitlab", "group", "fixture-token-tls");
+  assert.deepEqual(first.session.client.tls, { verify: true, caFile: config.caFile });
+  assert.equal(first.session.git.verifyTls, true);
+  assert.equal(first.session.git.caFile, config.caFile);
+  await first.close();
+  const reopened = new Controller(stores[0], secrets, settings, () => true, () => {}, () => {});
+  t.after(() => reopened.close());
+  await reopened.init();
+  assert.equal(reopened.view().connection.url, "https://gitlab.example.test/gitlab/");
+  assert.deepEqual(reopened.session.client.tls, { verify: true, caFile: config.caFile });
+  assert.equal(reopened.session.git.verifyTls, true);
 });
 
 test("windows start without an owner; an idle owner can be switched and release never auto-acquires", async (t) => {

@@ -116,7 +116,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const app = new Controller(storage, context.secrets, () => {
     const config = vscode.workspace.getConfiguration("symphony", null);
     return { codex: config.inspect<string>("codexExecutable")?.globalValue ?? "",
-      caFile: config.inspect<string>("gitlabCaFile")?.globalValue ?? "" };
+      caFile: config.inspect<string>("gitlabCaFile")?.globalValue ?? "",
+      verifyTls: config.inspect<boolean>("gitlabVerifyTls")?.globalValue ?? false };
   }, () => vscode.workspace.isTrusted, () => {
     const view = app.view();
     const account = view.sessionId ?? "";
@@ -293,7 +294,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (!app.view().owner) { throw new Error("請從管理 Symphony 工作階段的 VS Code 視窗連線。"); }
     const revision = actionRevision(app.view());
     const current = app.view().connection;
-    const url = await vscode.window.showInputBox({ title: "GitLab 伺服器", prompt: "HTTPS 基底網址；127.0.0.1 可使用 HTTP", value: current?.url, ignoreFocusOut: true });
+    const url = await vscode.window.showInputBox({ title: "GitLab 伺服器", prompt: "HTTP 或 HTTPS 基底網址", value: current?.url, ignoreFocusOut: true });
     if (!url?.trim()) { return; }
     const group = await vscode.window.showInputBox({ title: "GitLab 群組", prompt: "完整群組路徑或數字 ID", value: current?.group.full_path, ignoreFocusOut: true });
     if (!group?.trim()) { return; }

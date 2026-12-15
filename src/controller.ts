@@ -15,7 +15,7 @@ import { ReviewService, checkPublishDelay, type PublicationPreview } from "./rev
 import { accountKey, Store, type Connection, type Records, type RunGuard } from "./storage";
 
 const interval = 30_000;
-export interface Settings { codex: string; caFile: string; }
+export interface Settings { codex: string; caFile: string; verifyTls: boolean; }
 export interface Secrets { get(key: string): Thenable<string | undefined>; store(key: string, value: string): Thenable<void>; delete(key: string): Thenable<void>; }
 
 export interface View {
@@ -87,7 +87,7 @@ export class Controller {
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
     private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void) {
-    this.sessions = new SessionManager(store, () => settings().caFile);
+    this.sessions = new SessionManager(store);
     this.state = new RunStateStore(store, () => { this.schedulePublishRefresh(); changed(); });
     this.reviews = new ReviewService(this.state);
     this.dispatch = new DispatchCoordinator((session) => this.session === session && this.management.owned && this.ownerReady &&
@@ -155,8 +155,11 @@ export class Controller {
 
   private async gitLabClient(url: string, token: string): Promise<GitLab> {
     const base = instanceUrl(url);
-    const ca = base.protocol === "https:" ? await caBundle(this.settings().caFile) : undefined;
-    return new GitLab(base.href, token, ca);
+    const settings = this.settings();
+    const verify = base.protocol === "https:" && settings.verifyTls === true;
+    const caFile = verify ? settings.caFile || undefined : undefined;
+    const ca = caFile ? await caBundle(caFile) : undefined;
+    return new GitLab(base.href, token, ca, undefined, { verify, caFile });
   }
 
   private requireOwner(allowDraining = false): void {

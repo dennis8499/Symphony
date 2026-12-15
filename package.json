@@ -186,7 +186,13 @@
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "GitLab 伺服器的 PEM CA 憑證檔案絕對路徑。留空時使用系統信任設定。"
+          "description": "開啟 GitLab TLS 驗證時使用的 PEM CA 憑證檔案絕對路徑。留空時使用系統信任設定。"
+        },
+        "symphony.gitlabVerifyTls": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "驗證 GitLab HTTPS 伺服器的憑證。關閉時接受未受信任的憑證；變更後請重新連線或重新載入視窗。"
         }
       }
     },

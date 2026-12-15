@@ -18,7 +18,9 @@ exports.run = async () => {
     assert.equal(commands.includes("symphony." + name), false, name);
   }
   const settings = extension.packageJSON.contributes.configuration.properties;
-  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile"]);
+  assert.deepEqual(Object.keys(settings).sort(), ["symphony.codexExecutable", "symphony.gitlabCaFile", "symphony.gitlabVerifyTls"]);
+  assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
+  assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const root = extension.extensionUri.fsPath;
   assert.equal(extension.packageJSON.version, "0.1.4");
   const files = await fs.readdir(path.join(root, "dist"));
