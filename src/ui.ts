@@ -113,6 +113,8 @@ const diagnostics: Record<string, string> = {
 };
 
 export function translateDiagnostic(value: string): string {
+  const localCommand = /^The local command failed\.(\r?\n[\s\S]*)$/.exec(value);
+  if (localCommand) { return `本機命令執行失敗。${localCommand[1]}`; }
   const direct = diagnostics[value];
   if (direct) { return direct; }
   const issueLine = /^(\d+:\d+) (.+)$/.exec(value);

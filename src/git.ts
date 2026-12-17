@@ -12,6 +12,31 @@ function activeRef(work: Checkout) {
 }
 const validSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
+function safeGitOutput(stderr: string | undefined, header?: string): string | undefined {
+  if (!stderr) { return undefined; }
+  let output = stderr;
+  if (header) {
+    const value = header.replace(/^[^:]+:\s*/, "");
+    for (const secret of [header, value]) { if (secret) { output = output.split(secret).join("[redacted authorization]"); } }
+  }
+  output = output
+    .replace(/(authorization|proxy-authorization)\s*:\s*(?:basic|bearer)\s+\S+/gi, "$1: [redacted]")
+    .replace(/\b(?:basic|bearer)\s+[A-Za-z0-9+/=_-]{8,}/gi, "[redacted authorization]")
+    .trim();
+  return output || undefined;
+}
+
+function gitFailure(error: CommandError, operation: string, header?: string): CommandError {
+  const stderr = safeGitOutput(error.stderr, header);
+  const details = [
+    error.message,
+    `Git 階段：${operation}`,
+    error.code !== undefined ? `退出碼：${error.code}` : undefined,
+    stderr ? `Git stderr：\n${stderr}` : undefined,
+  ].filter((line): line is string => Boolean(line));
+  return new CommandError(details.join("\n"), error.code, stderr, operation);
+}
+
 interface ExternalLocation { root: string; projectPath: string; }
 export interface Checkout { path: string; baseSha: string; target: string; id: string; external?: ExternalLocation; worktree?: { repo: string; branch: string; projectId: number; iid: number }; }
 interface CheckoutOptions { root?: string; previous?: Checkout; branch?: string; legacy?: boolean; }
@@ -120,7 +145,7 @@ export class Git {
   }
 
   async run(cwd: string, args: string[], signal: AbortSignal, options: {
-    header?: string; remote?: string; identity?: GitLabUser; input?: Buffer; indexFile?: string;
+    header?: string; remote?: string; identity?: GitLabUser; input?: Buffer; indexFile?: string; operation?: string;
   } = {}): Promise<Buffer> {
     const env = childEnvironment();
     const config: string[] = ["-c", `core.hooksPath=${path.join(this.root, "empty-hooks")}`,
@@ -163,7 +188,14 @@ export class Git {
     if (["clone", "fetch", "push"].includes(args[0] ?? "")) {
       signal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
     }
-    return command(await this.findGit(), [...config, ...args], { cwd, env, signal, input: options.input });
+    try {
+      return await command(await this.findGit(), [...config, ...args], { cwd, env, signal, input: options.input });
+    } catch (error) {
+      if (error instanceof CommandError) {
+        throw gitFailure(error, options.operation ?? `git ${args[0] ?? "command"}`, options.header);
+      }
+      throw error;
+    }
   }
 
   async init(): Promise<void> {
@@ -434,8 +466,8 @@ async function plainDirectory(folder: string) {
 export class WorktreeService {
   private queues = new Map<number,Promise<void>>();
   constructor(private readonly root: () => string,private readonly git: Git["run"]) {}
-  private text(cwd: string,args: string[],signal = new AbortController().signal) {
-    return this.git(cwd,args,signal).then(data => data.toString("utf8").trimEnd());
+  private text(cwd: string,args: string[],signal = new AbortController().signal,operation?: string) {
+    return this.git(cwd,args,signal,operation ? { operation } : undefined).then(data => data.toString("utf8").trimEnd());
   }
   private async locked<T>(project: number, action: () => Promise<T>): Promise<T> {
     const before = this.queues.get(project) ?? Promise.resolve();
@@ -449,14 +481,16 @@ export class WorktreeService {
   }
   private async fetch(repo: string,target: string,remote: string,header: string,signal: AbortSignal) {
     if (!target || target.startsWith("-") || /[\0\r\n]/.test(target)) throw new Error("無效的目標分支。");
-    await this.git(this.root(),["check-ref-format","refs/heads/"+target],signal);
+    await this.git(this.root(),["check-ref-format","refs/heads/"+target],signal,{operation:"檢查目標分支格式"});
     // Keep authentication out of repository-controlled configuration.
     const staging = await mkdtemp(path.join(this.root(),".fetch-"));
     try {
-      await this.git(staging,["init","--bare","."],signal);
-      await this.git(staging,["fetch","--no-tags","--no-recurse-submodules","--",remote,"refs/heads/"+target+":refs/heads/source"],signal,{header,remote});
-      await this.git(repo,["fetch","--no-tags","--no-recurse-submodules","--",staging,"+refs/heads/source:refs/remotes/origin/"+target],signal);
-      const sha = await this.text(repo,["rev-parse","refs/remotes/origin/"+target],signal);
+      await this.git(staging,["init","--bare","."],signal,{operation:"準備抓取用暫存儲存庫"});
+      await this.git(staging,["fetch","--no-tags","--no-recurse-submodules","--",remote,"refs/heads/"+target+":refs/heads/source"],signal,
+        {header,remote,operation:"從 GitLab 抓取目標分支"});
+      await this.git(repo,["fetch","--no-tags","--no-recurse-submodules","--",staging,"+refs/heads/source:refs/remotes/origin/"+target],signal,
+        {operation:"更新共用儲存庫"});
+      const sha = await this.text(repo,["rev-parse","refs/remotes/origin/"+target],signal,"讀取目標分支版本");
       if (!validSha.test(sha)) throw new Error("無法取得分支版本。");
       return sha;
     } finally { if (within(this.root(),staging)) await rm(staging,{recursive:true,force:true}); }
@@ -478,7 +512,7 @@ export class WorktreeService {
       const repo = this.repository(project.id);
       if (!await existingDirectory(repositories,String(project.id))) {
         await mkdir(repo);
-        await this.git(repo,["init","--bare","."],signal);
+        await this.git(repo,["init","--bare","."],signal,{operation:"初始化共用儲存庫"});
         await writeFile(path.join(repo,"symphony-project"),String(project.id),{flag:"wx"});
       }
       await plainDirectory(repo);
@@ -494,7 +528,8 @@ export class WorktreeService {
       try {
         await writeFile(path.join(folder,".gitignore"),"*\n",{flag:"wx"});
         await writeFile(path.join(folder,"checkout.json"),JSON.stringify(work),{flag:"wx"});
-        await this.git(repo,["worktree","add","-b",branch,work.path,baseSha],AbortSignal.timeout(180000));
+        await this.git(repo,["worktree","add","-b",branch,work.path,baseSha],AbortSignal.timeout(180000),
+          {operation:"建立 Issue 工作目錄"});
         await this.mark(work);
         await this.check(work,issue);
         return work;
@@ -517,7 +552,7 @@ export class WorktreeService {
         checkoutIdentity(work)!==checkoutIdentity(stored)) throw new Error("此目錄與原任務不符。");
     return folder;
   }
-  private async admin(work: Checkout) {
+  private async admin(work: Checkout, operation = "檢查 Git worktree 管理資訊") {
     const repo = work.worktree!.repo;
     await plainDirectory(work.path);
     const link = path.join(work.path,".git");
@@ -525,18 +560,18 @@ export class WorktreeService {
     if (!same(path.dirname(admin),path.join(repo,"worktrees"))) throw new Error("Git worktree 連結不符。");
     await plainDirectory(admin);
     if (!same(await readMetadata(path.join(admin,"gitdir")).then(s=>s.trim()),link) ||
-        !same(await this.text(work.path,["rev-parse","--path-format=absolute","--git-common-dir"]),repo)) throw new Error("Git 目錄已變更。");
+        !same(await this.text(work.path,["rev-parse","--path-format=absolute","--git-common-dir"],undefined,operation),repo)) throw new Error("Git 目錄已變更。");
     return admin;
   }
   private async mark(work: Checkout) {
-    await writeFile(path.join(await this.admin(work),"symphony-id"),work.id,{flag:"wx"});
+    await writeFile(path.join(await this.admin(work,"標記 Issue 工作目錄"),"symphony-id"),work.id,{flag:"wx"});
   }
   async check(work: Checkout,issue: IssueId) {
     const meta = work.worktree!;
     await this.folder(work);
     if (meta.projectId!==issue.projectId || meta.iid!==issue.iid ||
-        await readMetadata(path.join(await this.admin(work),"symphony-id"))!==work.id ||
-        await this.text(work.path,["symbolic-ref","HEAD"])!=="refs/heads/"+meta.branch) throw new Error("Git 分支或工作目錄已變更。");
+        await readMetadata(path.join(await this.admin(work,"驗證 Issue 工作目錄"),"symphony-id"))!==work.id ||
+        await this.text(work.path,["symbolic-ref","HEAD"],undefined,"驗證 Issue 工作目錄")!=="refs/heads/"+meta.branch) throw new Error("Git 分支或工作目錄已變更。");
   }
   async inspect(work: Checkout,signal: AbortSignal): Promise<Inspection> {
     await this.check(work,work.worktree!);

@@ -1,4 +1,4 @@
-# Symphony for GitLab 0.3.0
+# Symphony for GitLab 0.3.1
 
 在 VS Code 裡從 GitLab Issue 派工給 Codex，追蹤對話、接手編輯並檢查差異。**每個新任務使用獨立的 Git worktree。只有開啟目前審查版本的差異、核對摘要並確認發布後，Symphony 才會推送並建立草稿 MR。**
 
@@ -7,7 +7,7 @@
 ## 第一次使用
 
 1. 準備 VS Code 桌面版 1.100 以上、Git 與支援 app-server 的原生 Codex CLI。先以同一個系統帳號完成 CLI 登入及 Windows 沙箱設定。企業環境請選對 ChatGPT 工作區。終端和腳本優先使用 PowerShell 7，Windows 也可使用 5.1。
-2. 在 VS Code 的「擴充功能」選單選擇「從 VSIX 安裝…」，挑選 `symphony-gitlab-0.3.0-*.vsix` 檔案。開啟你信任的本機資料夾。使用短路徑可減少 Windows 長路徑問題。
+2. 在 VS Code 的「擴充功能」選單選擇「從 VSIX 安裝…」，挑選 `symphony-gitlab-0.3.1-*.vsix` 檔案。開啟你信任的本機資料夾。使用短路徑可減少 Windows 長路徑問題。
 3. 建議先在 VS Code 使用者設定開啟 `symphony.gitlabVerifyTls`。私人 CA 可用 `symphony.gitlabCaFile` 指向 PEM 檔絕對路徑，變更後請重新連線。為相容既有環境，憑證驗證預設關閉。未驗證的 HTTPS 無法確認伺服器身分，HTTP 會明文傳送權杖和程式碼。這兩種情況在連線前均有提示。
 4. 開啟活動列的 **Symphony**，選「在此視窗取得管理權」和「連線至 GitLab」。輸入 GitLab 基底網址（包含安裝子路徑，省略 `/api/v4`）與具備 `api` 範圍的個人存取權杖，再從可搜尋的群組清單選取一個群組。
 5. 在「工作區」選擇同步的專案。預設列出群組與子群組內開啟 Issues 的可用專案，排除外部分享專案。清單顯示指派給登入帳號且尚未關閉的 Issue。請確認 GitLab 的提交電子郵件及複製、推送與建立 MR 的權限。GitLab 回報專案權限時，派工與發布會檢查 Developer 以上的存取層級。

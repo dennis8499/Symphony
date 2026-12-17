@@ -79,7 +79,7 @@ main { max-width: 1180px; margin: 0 auto; padding: 38px clamp(18px, 4vw, 52px) 6
 .project-name { color: var(--vscode-descriptionForeground); font-size: .9em; overflow-wrap: anywhere; }
 .issue-title { font-size: 1.03em; font-weight: 600; line-height: 1.45; margin: 4px 0 0; overflow-wrap: anywhere; }
 .issue-status { flex-shrink: 0; font-size: .85em; }
-.issue-detail { color: var(--vscode-errorForeground); line-height: 1.5; margin: 10px 0 0; overflow-wrap: anywhere; }
+.issue-detail { color: var(--vscode-errorForeground); line-height: 1.5; margin: 10px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .issue-actions { margin-top: 13px; }
 .issue-actions .button, .issue-actions .more-summary { font-size: .92em; padding: 5px 9px; min-height: 27px; }
 .busy-note { color: var(--vscode-descriptionForeground); }
