@@ -29,7 +29,7 @@
 
 - 開啟單一本機資料夾時，預設在該資料夾下建立 `群組/專案/Issue-編號/repo`。多根目錄、遠端或空白視窗預設使用擴充功能內部儲存區。可從儀表板選擇或重設「任務執行目錄」，只影響尚未建立的工作目錄。
 - 單一本機資料夾各自保存 GitLab 工作區設定、任務狀態及管理鎖；同一資料夾一次只能由一個 Symphony 視窗管理，不同資料夾可分別派工。連線與工作區設定存在 VS Code workspace state，不會新增專案設定檔。
-- 同一 GitLab 帳號、專案與 Issue 沿用原任務。每個專案共用本機 Git 物件庫，任務分支為 `symphony/<user-id>/<issue-iid>`。請勿移動、切換分支、在 worktree 手動提交、推送或刪除管理檔案。
+- 同一 GitLab 帳號、專案與 Issue 沿用原任務。每個專案共用本機 Git 物件庫，任務分支為 `symphony/<user-id>/<issue-iid>`。Windows 將共用庫放在 `%LOCALAPPDATA%\Symphony\repositories` 以縮短 Git 物件路徑，首次使用時會搬遷舊庫並修復既有 worktree 連結。請勿移動、切換分支、在 worktree 手動提交、推送或刪除管理檔案。
 - 關閉任務分頁可繼續工作。關閉持有管理權的視窗會停止執行，未完成的工作等候人工繼續。沒有系統匣或常駐服務。「中斷任務」只停止所選 Issue，「停止派送」停止排程和執行中的任務。已開始的發布會先完成。
 
 ## Codex 與編輯器
@@ -84,9 +84,10 @@ hooks:
 ## 本機資料、升級與復原
 
 - 同一本機資料夾只有一個管理視窗；不同資料夾可由不同視窗同時管理。空白、多根目錄或遠端工作區沿用目前 VS Code 設定檔的管理範圍；不同電腦無法互斥。
-- GitLab 權杖和本機加密金鑰使用 VS Code SecretStorage。工作區連線與設定保存在 VS Code workspace state，設定以 AES-256-GCM 加密；任務紀錄與 Git 資料依工作區分開存於擴充功能儲存區。工作目錄、任務狀態和診斷輸出可能含有原始碼及專案資訊，請保護本機資料。
+- GitLab 權杖和本機加密金鑰使用 VS Code SecretStorage。工作區連線與設定保存在 VS Code workspace state，設定以 AES-256-GCM 加密；任務紀錄與 Git 資料依工作區分開存於擴充功能儲存區。Windows 共用 bare repository 存在 `%LOCALAPPDATA%\Symphony\repositories`。工作目錄、任務狀態和診斷輸出可能含有原始碼及專案資訊，請保護本機資料。
+- Windows 若出現 `unable to open loose object ... Filename too long`，先停止派送並等候目前的 Issue 操作結束，再重新載入含修正的 Symphony 版本，並在持有管理權的視窗重試原操作。新版會自動搬遷共用庫、修復所有既有 worktree 連結並更新任務紀錄。若搬遷中斷，保留新舊儲存庫並在管理視窗重試；不要手動移動或刪除共用庫、worktree 或其管理檔案。
 - 首次啟用資料夾範圍後，既有全域任務和 Git 資料會留在原路徑並歸屬第一個初始化的本機資料夾；不會複製到其他工作區。後續資料夾建立獨立狀態。
-- 從 0.1.x 升級前先停止派送，等候發布結束，備份 VS Code 設定檔、`globalStorage/symphony-local.symphony-gitlab` 和自訂工作目錄。安裝後重新載入所有視窗。新版讀取 v2 紀錄，在 v3 保存後續狀態，不覆寫 v2 紀錄。舊版副本沿用原位置，只有新任務使用 worktree。升級後預設關閉自動派工。
+- 從 0.1.x 升級前先停止派送，等候發布結束，備份 VS Code 設定檔、`globalStorage/symphony-local.symphony-gitlab`、Windows 的 `%LOCALAPPDATA%\Symphony\repositories` 和自訂工作目錄。安裝後重新載入所有視窗。新版讀取 v2 紀錄，在 v3 保存後續狀態，不覆寫 v2 紀錄。舊版副本沿用原位置，只有新任務使用 worktree。升級後預設關閉自動派工。
 - 異常中斷時先確認舊 Codex 程序已停止，再選「確認舊任務已停止」。可核對的快照回到審查，其他任務保留檔案供人工重試。若寫入失敗，先排除磁碟問題。回復舊版前先停工、備份新版狀態並核對遠端，再還原相符的 VSIX 與備份。舊版無法讀取 v3 新紀錄。
 
 ## 建置與驗證

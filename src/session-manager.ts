@@ -185,7 +185,7 @@ export class SessionManager {
       await this.store.saveRecords(connection, records);
     }
     const runs = new Map<string, ActiveTask>();
-    return {
+    const session: Session = {
       runs,
       prefs,
       identity,
@@ -212,5 +212,7 @@ export class SessionManager {
       updateVersion: 0,
       syncVersion: 0,
     };
+    git.worktrees.configureRecords(() => session.records, updated => this.store.saveRecords(connection, updated), () => session.managing);
+    return session;
   }
 }

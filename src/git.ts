@@ -1,10 +1,12 @@
-import { access, lstat, readdir, rmdir, unlink, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, cp, lstat, readdir, rmdir, unlink, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import path from "node:path";
 import { childEnvironment, command, CommandError } from "./process";
 import { isLoopbackHttp, type GitLabUser } from "./gitlab";
 import type { Issue, Project } from "./core";
+import type { Records } from "./storage";
 import { writableRoot } from "./execution-root";
 
 function activeRef(work: Checkout) {
@@ -123,9 +125,20 @@ async function assertVacant(destination: string): Promise<void> {
 
 export class Git {
   private executable?: string;
+  private readonly repositoriesRoot: string;
+  readonly worktrees: WorktreeService;
   constructor(private readonly root: string, private readonly caFile?: string, private readonly verifyTls = false,
-    private readonly legacyRoot?: string) {}
-  readonly worktrees = new WorktreeService(() => this.root, this.run.bind(this));
+    private readonly legacyRoot?: string) {
+    if (process.platform === "win32") {
+      const local = process.env.LOCALAPPDATA;
+      const localRoot = local && path.isAbsolute(local) ? local : path.join(homedir(), "AppData", "Local");
+      const namespace = createHash("sha256").update(path.resolve(root).toLowerCase()).digest("hex");
+      this.repositoriesRoot = path.join(localRoot, "Symphony", "repositories", namespace);
+    } else {
+      this.repositoriesRoot = path.join(root, "repositories");
+    }
+    this.worktrees = new WorktreeService(() => this.root, this.run.bind(this), () => this.repositoriesRoot);
+  }
 
   private async findGit(): Promise<string> {
     if (this.executable) { return this.executable; }
@@ -344,6 +357,7 @@ export class Git {
   async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal,
     beforeRef?: (review: Review) => Promise<void>): Promise<Review | undefined> {
     if (checkout.external || checkout.worktree) { await this.existing(issue, checkout); }
+    if (checkout.worktree) { await this.worktrees.prepareRepository(checkout,signal); }
     const tree = await this.reviewTree(checkout, signal);
     if (!tree) { return undefined; }
     const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,
@@ -463,9 +477,38 @@ async function plainDirectory(folder: string) {
   if (!info.isDirectory() || info.isSymbolicLink() || !same(folder,await realpath(folder))) throw new Error("目錄已被替換或含連結。");
 }
 
+async function plainTree(folder: string): Promise<void> {
+  await plainDirectory(folder);
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    const item = path.join(folder, entry.name);
+    const info = await lstat(item);
+    if (info.isSymbolicLink() || !within(folder, await realpath(item))) throw new Error("共用 Git 儲存庫含連結，已停止搬遷以保護資料。");
+    if (info.isDirectory()) await plainTree(item);
+    else if (!info.isFile()) throw new Error("共用 Git 儲存庫含非一般檔案，已停止搬遷以保護資料。");
+  }
+}
+
+async function atomicJson(file: string, value: unknown): Promise<void> {
+  const staged = path.join(path.dirname(file),`.s-${randomUUID().replaceAll("-","").slice(0,10)}`);
+  try {
+    await writeFile(staged, JSON.stringify(value), { flag: "wx", flush: true });
+    await rename(staged, file);
+  } finally { await unlink(staged).catch(() => {}); }
+}
+
 export class WorktreeService {
   private queues = new Map<number,Promise<void>>();
-  constructor(private readonly root: () => string,private readonly git: Git["run"]) {}
+  private records?: () => Records;
+  private saveRecords?: (records: Records) => Promise<void>;
+  private canMigrate?: () => boolean;
+  private resolvedRepositoriesRoot?: string;
+  constructor(private readonly root: () => string,private readonly git: Git["run"],
+    private readonly repositoriesRoot: () => string) {}
+  configureRecords(records: () => Records, save: (records: Records) => Promise<void>, canMigrate: () => boolean = () => true): void {
+    this.records = records;
+    this.saveRecords = save;
+    this.canMigrate = canMigrate;
+  }
   private text(cwd: string,args: string[],signal = new AbortController().signal,operation?: string) {
     return this.git(cwd,args,signal,operation ? { operation } : undefined).then(data => data.toString("utf8").trimEnd());
   }
@@ -477,7 +520,216 @@ export class WorktreeService {
     try { return await next; } finally { if(this.queues.get(project)===done) this.queues.delete(project); }
   }
   private repository(project: number) {
-    return path.join(this.root(),"repositories",String(project));
+    return path.join(this.resolvedRepositoriesRoot ?? this.repositoriesRoot(),String(project));
+  }
+  private async legacyRepository(project: number) {
+    return path.join(await realpath(this.root()),"repositories",String(project));
+  }
+  private async repositoryParent(): Promise<string> {
+    if (process.platform !== "win32") { return checkedDirectory(this.root(),"repositories"); }
+    const local = process.env.LOCALAPPDATA;
+    const base = local && path.isAbsolute(local) ? local : path.join(homedir(),"AppData","Local");
+    const relative = path.relative(path.resolve(base),path.resolve(this.repositoriesRoot()));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("Windows 共用 Git 儲存庫位置無效。");
+    }
+    let parent = await realpath(base).catch(() => { throw new Error("無法存取 Windows 本機應用程式資料夾，無法建立短路徑 Git 儲存庫。"); });
+    for (const part of relative.split(path.sep)) { parent = await checkedDirectory(parent,part); }
+    this.resolvedRepositoriesRoot = parent;
+    return parent;
+  }
+  private checkRepositoryPath(repo: string): void {
+    const longestPackPath = path.join(repo,"objects","pack",`pack-${"f".repeat(64)}.keep`);
+    if (process.platform === "win32" && longestPackPath.length > 240) {
+      throw new Error("Windows 本機 Git 儲存位置仍太長。請縮短 LOCALAPPDATA 路徑後再重試。");
+    }
+  }
+  private async validateRepository(repo: string, project: number, signal: AbortSignal): Promise<void> {
+    await plainDirectory(repo);
+    if (await readMetadata(path.join(repo,"symphony-project")) !== String(project) ||
+        await this.text(repo,["rev-parse","--is-bare-repository"],signal) !== "true") {
+      throw new Error("共用儲存庫識別資料不符，已保留原資料。");
+    }
+  }
+  private async references(repo: string, signal: AbortSignal): Promise<string> {
+    return this.text(repo,["for-each-ref","--format=%(refname) %(objectname)%(symref)"],signal);
+  }
+  private async worktreePaths(repo: string, signal: AbortSignal): Promise<string[]> {
+    const output = await this.text(repo,["worktree","list","--porcelain"],signal);
+    const paths = output.split(/\r?\n/).filter(line => line.startsWith("worktree ")).map(line => line.slice("worktree ".length))
+      .filter(worktree => !same(worktree,repo));
+    if (paths.some(worktree => !path.isAbsolute(worktree)) || new Set(paths.map(worktree => path.resolve(worktree).toLowerCase())).size !== paths.length) {
+      throw new Error("無法安全讀取共用儲存庫的 worktree 清單，已保留原資料。");
+    }
+    return paths;
+  }
+  private async repairWorktrees(repo: string, paths: string[], signal: AbortSignal): Promise<void> {
+    const present: string[] = [];
+    for (const worktree of paths) {
+      try {
+        await plainDirectory(worktree);
+        present.push(worktree);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") { continue; }
+        throw error;
+      }
+    }
+    for (let i = 0; i < present.length; i += 16) {
+      await this.git(repo,["worktree","repair",...present.slice(i,i + 16)],signal,{operation:"修復共用儲存庫 worktree 連結"});
+    }
+  }
+  private migrationFile(repo: string) { return path.join(repo,"symphony-repository-migration.json"); }
+  private async updateCheckoutMetadata(project: number, oldRepo: string, newRepo: string, paths: string[], signal: AbortSignal): Promise<void> {
+    for (const worktree of paths) {
+      signal.throwIfAborted();
+      if (!await lstat(worktree).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error))) { continue; }
+      const file = path.join(path.dirname(worktree),"checkout.json");
+      const stored = await readMetadata(file).then(value => JSON.parse(value) as Checkout,
+        error => (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : Promise.reject(error));
+      if (!stored?.worktree) { continue; }
+      if (!same(stored.path,worktree) || stored.worktree.projectId !== project ||
+          (!same(stored.worktree.repo,oldRepo) && !same(stored.worktree.repo,newRepo))) {
+        throw new Error("Issue 工作目錄中繼資料與共用儲存庫不符，已保留原資料。");
+      }
+      const next = { ...stored, worktree: { ...stored.worktree, repo: newRepo } };
+      await atomicJson(file,next);
+    }
+    const records = this.records?.();
+    if (records) {
+      for (const record of Object.values(records)) {
+        const checkout = record.checkout;
+        if (checkout?.worktree?.projectId === project &&
+            (same(checkout.worktree.repo,oldRepo) || same(checkout.worktree.repo,newRepo))) {
+          checkout.worktree.repo = newRepo;
+        }
+      }
+      await this.saveRecords?.(records);
+    }
+    for (const worktree of paths) {
+      if (!await lstat(worktree).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error))) { continue; }
+      const common = await this.text(worktree,["rev-parse","--path-format=absolute","--git-common-dir"],signal,"驗證修復後的 worktree");
+      if (!same(common,newRepo)) { throw new Error("worktree 尚未連到新的共用儲存庫，原始儲存庫已保留。"); }
+    }
+  }
+  private async finishMigration(project: number, oldRepo: string, repo: string, signal: AbortSignal): Promise<void> {
+    const marker = JSON.parse(await readMetadata(this.migrationFile(repo))) as { version?: number; projectId?: number; source?: string };
+    if (marker.version !== 1 || marker.projectId !== project || !same(marker.source ?? "",oldRepo)) {
+      throw new Error("共用儲存庫搬遷紀錄不符，已保留所有資料。");
+    }
+    await this.validateRepository(repo,project,signal);
+    const sourceExists = await lstat(oldRepo).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error));
+    if (sourceExists) {
+      await this.validateRepository(oldRepo,project,signal);
+      if (await this.references(oldRepo,signal) !== await this.references(repo,signal)) {
+        throw new Error("新舊共用儲存庫的分支參照不同，已保留所有資料供復原。");
+      }
+    }
+    const paths = await this.worktreePaths(repo,signal);
+    await this.repairWorktrees(repo,paths,signal);
+    await this.updateCheckoutMetadata(project,oldRepo,repo,paths,signal);
+    let archive: string | undefined;
+    if (sourceExists) {
+      if (!within(await realpath(this.root()),oldRepo) || !same(oldRepo,await this.legacyRepository(project))) {
+        throw new Error("舊共用儲存庫位置不符，已保留原資料。");
+      }
+      await plainDirectory(oldRepo);
+      signal.throwIfAborted();
+      archive = path.join(path.dirname(oldRepo),`.m-${randomUUID().replaceAll("-","").slice(0,10)}`);
+      await assertVacant(archive);
+      await rename(oldRepo,archive);
+    }
+    await unlink(this.migrationFile(repo)).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (archive) {
+      try {
+        if (!within(await realpath(this.root()),archive) || !same(path.dirname(archive),path.dirname(oldRepo))) { return; }
+        await plainDirectory(archive);
+        await rm(archive,{recursive:true,force:false});
+      } catch { /* The verified short-path repository is active; leave an undeletable backup for later cleanup. */ }
+    }
+  }
+  private async migrateRepository(project: number, oldRepo: string, repo: string, signal: AbortSignal): Promise<void> {
+    const parent = path.dirname(repo);
+    await plainTree(oldRepo);
+    if (await readMetadata(path.join(oldRepo,"symphony-project")) !== String(project)) {
+      throw new Error("舊共用儲存庫識別資料不符，已保留原資料。");
+    }
+    if (await lstat(path.join(oldRepo,"objects","info","alternates")).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error))) {
+      throw new Error("共用儲存庫使用外部 Git 物件庫，無法安全自動搬遷；原資料已保留。");
+    }
+    const staged = path.join(parent,`.m-${randomUUID().replaceAll("-","").slice(0,16)}`);
+    try {
+      signal.throwIfAborted();
+      await cp(oldRepo,staged,{recursive:true,errorOnExist:true,force:false,preserveTimestamps:true});
+      await atomicJson(path.join(staged,"symphony-repository-migration.json"),{version:1,projectId:project,source:oldRepo});
+      await this.validateRepository(staged,project,signal);
+      if (await this.references(oldRepo,signal) !== await this.references(staged,signal)) {
+        throw new Error("共用儲存庫搬遷驗證失敗，原資料已保留。");
+      }
+      signal.throwIfAborted();
+      await assertVacant(repo);
+      await rename(staged,repo);
+    } catch (error) {
+      if (within(parent,staged)) { await rm(staged,{recursive:true,force:true}).catch(() => {}); }
+      throw error;
+    }
+  }
+  private async ensureRepository(project: number, work?: Checkout, signal = new AbortController().signal,
+    options: { createParent?: boolean; migrate?: boolean } = {}): Promise<string> {
+    if (process.platform !== "win32") {
+      const repo = this.repository(project);
+      if (options.createParent) { await checkedDirectory(this.root(),"repositories"); }
+      if (work?.worktree) { work.worktree.repo = repo; }
+      return repo;
+    }
+    const canMigrate = this.canMigrate?.() ?? true;
+    if (!canMigrate || !options.migrate) {
+      const expected = path.join(this.repositoriesRoot(),String(project));
+      const current = await lstat(expected).then(() => realpath(expected), error => error.code === "ENOENT" ? undefined : Promise.reject(error));
+      if (current) {
+        this.resolvedRepositoriesRoot = path.dirname(current);
+        const marker = await lstat(this.migrationFile(current)).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error));
+        if (marker) { throw new Error("共用 Git 儲存庫正在搬遷；請先在管理此工作區的 Symphony 視窗完成復原。"); }
+        const legacy = await existingDirectory(this.root(),"repositories").then(async directory =>
+          directory ? existingDirectory(directory,String(project)) : undefined);
+        if (legacy) { throw new Error("短路徑與舊路徑共用儲存庫同時存在，請在管理此工作區的 Symphony 視窗完成搬遷。"); }
+        await this.validateRepository(current,project,signal);
+        if (work?.worktree) { work.worktree.repo = current; }
+        return current;
+      }
+      const legacy = await existingDirectory(this.root(),"repositories").then(async directory =>
+        directory ? existingDirectory(directory,String(project)) : undefined);
+      if (legacy) {
+        this.resolvedRepositoriesRoot = path.dirname(legacy);
+        await this.validateRepository(legacy,project,signal);
+        if (work?.worktree) { work.worktree.repo = legacy; }
+        return legacy;
+      }
+      return expected;
+    }
+    const parent = await this.repositoryParent();
+    const repo = path.join(parent,String(project));
+    this.checkRepositoryPath(repo);
+    const current = await existingDirectory(parent,String(project));
+    const legacy = process.platform === "win32" ? await existingDirectory(this.root(),"repositories").then(async directory =>
+      directory ? existingDirectory(directory,String(project)) : undefined) : undefined;
+    if (current) {
+      await this.validateRepository(repo,project,signal);
+      const marker = await readMetadata(this.migrationFile(repo)).then(value => JSON.parse(value) as { version?: number; source?: string },
+        error => (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : Promise.reject(error));
+      if (marker) {
+        const source = await this.legacyRepository(project);
+        if (!same(marker.source ?? "",source)) { throw new Error("共用儲存庫搬遷來源不符，已保留所有資料。"); }
+        await this.finishMigration(project,source,repo,signal);
+      } else if (legacy) {
+        throw new Error("短路徑與舊路徑同時存在但沒有搬遷紀錄，已保留所有資料供人工核對。");
+      }
+    } else if (legacy) {
+      await this.validateRepository(legacy,project,signal);
+      await this.migrateRepository(project,legacy,repo,signal);
+      await this.finishMigration(project,legacy,repo,signal);
+    }
+    if (work?.worktree) { work.worktree.repo = repo; }
+    return repo;
   }
   private async fetch(repo: string,target: string,remote: string,header: string,signal: AbortSignal) {
     if (!target || target.startsWith("-") || /[\0\r\n]/.test(target)) throw new Error("無效的目標分支。");
@@ -499,8 +751,9 @@ export class WorktreeService {
     const meta = work.worktree;
     if (!meta || head===work.baseSha) return;
     await this.locked(meta.projectId,async()=>{
-      if (await this.fetch(meta.repo,work.target,remote,header,signal)!==head ||
-          await this.text(meta.repo,["merge-base",head,review.sha],signal)!==work.baseSha) throw new Error("目標分支或共同基底已變更，請重新審查。");
+      const repo = await this.ensureRepository(meta.projectId,work,signal,{migrate:true});
+      if (await this.fetch(repo,work.target,remote,header,signal)!==head ||
+          await this.text(repo,["merge-base",head,review.sha],signal)!==work.baseSha) throw new Error("目標分支或共同基底已變更，請重新審查。");
     });
   }
   async create(issue: Issue, project: Project,remote: string,header: string,branch: string,signal: AbortSignal,root?: string) {
@@ -508,9 +761,8 @@ export class WorktreeService {
         !Number.isSafeInteger(issue.iid) || issue.iid<=0 || !/^symphony\/[1-9]\d*\/[1-9]\d*$/.test(branch) || !branch.endsWith("/"+issue.iid)) throw new Error("無效的任務分支。");
     const target = project.defaultBranch;
     return this.locked(project.id,async()=>{
-      const repositories = await checkedDirectory(this.root(),"repositories");
-      const repo = this.repository(project.id);
-      if (!await existingDirectory(repositories,String(project.id))) {
+      const repo = await this.ensureRepository(project.id,undefined,signal,{createParent:true,migrate:true});
+      if (!await lstat(repo).then(() => true, error => error.code === "ENOENT" ? false : Promise.reject(error))) {
         await mkdir(repo);
         await this.git(repo,["init","--bare","."],signal,{operation:"初始化共用儲存庫"});
         await writeFile(path.join(repo,"symphony-project"),String(project.id),{flag:"wx"});
@@ -531,7 +783,7 @@ export class WorktreeService {
         await this.git(repo,["worktree","add","-b",branch,work.path,baseSha],AbortSignal.timeout(180000),
           {operation:"建立 Issue 工作目錄"});
         await this.mark(work);
-        await this.check(work,issue);
+        await this.checkLocked(work,issue);
         return work;
       } catch(error) {
         if (await lstat(work.path).then(()=>false, e=>e.code==="ENOENT")) await this.clearFolder(work);
@@ -549,6 +801,7 @@ export class WorktreeService {
     await plainDirectory(folder);
     const stored = JSON.parse(await readMetadata(path.join(folder,"checkout.json"))) as Checkout;
     if (!same(path.join(folder,"repo"),work.path) || !same(stored.path,work.path) || stored.worktree?.branch!==meta.branch ||
+        !same(stored.worktree?.repo ?? "",meta.repo) ||
         checkoutIdentity(work)!==checkoutIdentity(stored)) throw new Error("此目錄與原任務不符。");
     return folder;
   }
@@ -567,14 +820,31 @@ export class WorktreeService {
     await writeFile(path.join(await this.admin(work,"標記 Issue 工作目錄"),"symphony-id"),work.id,{flag:"wx"});
   }
   async check(work: Checkout,issue: IssueId) {
+    const meta = work.worktree;
+    if (!meta) { throw new Error("工作目錄識別資料不符。"); }
+    await this.locked(meta.projectId,() => this.checkLocked(work,issue));
+  }
+  private async checkLocked(work: Checkout,issue: IssueId) {
     const meta = work.worktree!;
+    await this.ensureRepository(meta.projectId,work);
     await this.folder(work);
     if (meta.projectId!==issue.projectId || meta.iid!==issue.iid ||
         await readMetadata(path.join(await this.admin(work,"驗證 Issue 工作目錄"),"symphony-id"))!==work.id ||
         await this.text(work.path,["symbolic-ref","HEAD"],undefined,"驗證 Issue 工作目錄")!=="refs/heads/"+meta.branch) throw new Error("Git 分支或工作目錄已變更。");
   }
+  async prepareRepository(work: Checkout,signal: AbortSignal): Promise<void> {
+    if (!work.worktree) { return; }
+    await this.locked(work.worktree.projectId,async()=>{
+      await this.ensureRepository(work.worktree!.projectId,work,signal,{migrate:true});
+    });
+  }
   async inspect(work: Checkout,signal: AbortSignal): Promise<Inspection> {
-    await this.check(work,work.worktree!);
+    const meta = work.worktree;
+    if (!meta) { throw new Error("此操作僅適用新版 worktree。"); }
+    return this.locked(meta.projectId,() => this.inspectLocked(work,signal));
+  }
+  private async inspectLocked(work: Checkout,signal: AbortSignal): Promise<Inspection> {
+    await this.checkLocked(work,work.worktree!);
     const head = await this.text(work.path,["rev-parse","HEAD"],signal);
     const list = async (args: string[]) => (await this.git(work.path,args,signal)).toString("utf8").split("\0").filter(Boolean);
     const changes = await list(["status","--porcelain=v1","-z","--untracked-files=all","--ignore-submodules=none"]);
@@ -599,13 +869,15 @@ export class WorktreeService {
   }
   async align(work: Checkout,review: Review,signal: AbortSignal) {
     if (!work.worktree) return;
-    await this.check(work,work.worktree);
-    if ((await this.git(work.path,["diff","--cached","--name-only","HEAD"],signal)).length) return;
-    const current = await this.text(work.path,["rev-parse","HEAD"],signal);
-    if(current===work.baseSha) {
-      await this.git(work.path,["update-ref","refs/heads/"+work.worktree.branch,review.sha,current],signal);
-      await this.git(work.path,["read-tree",review.sha],signal);
-    }
+    await this.locked(work.worktree.projectId,async()=>{
+      await this.checkLocked(work,work.worktree!);
+      if ((await this.git(work.path,["diff","--cached","--name-only","HEAD"],signal)).length) return;
+      const current = await this.text(work.path,["rev-parse","HEAD"],signal);
+      if(current===work.baseSha) {
+        await this.git(work.path,["update-ref","refs/heads/"+work.worktree!.branch,review.sha,current],signal);
+        await this.git(work.path,["read-tree",review.sha],signal);
+      }
+    });
   }
   private async clearFolder(work: Checkout) {
     const dir = path.dirname(work.path);
@@ -616,7 +888,8 @@ export class WorktreeService {
   async remove(work: Checkout, expected: string, sha: string, discard: boolean, signal: AbortSignal, permit: ()=>boolean) {
     const meta = work.worktree!;
     await this.locked(meta.projectId,async()=>{
-      const info = await this.inspect(work,signal);
+      await this.ensureRepository(meta.projectId,work,signal);
+      const info = await this.inspectLocked(work,signal);
       if (!permit() || info.fingerprint!==expected || info.head!==sha || (!discard && (info.changes.length || info.ignored.length))) throw new Error("版本、檔案或使用狀態已改變，請重新掃描。");
       if (discard && (await readdir(path.dirname(work.path))).some(f=>!["repo","checkout.json",".gitignore"].includes(f))) throw new Error("任務外層目錄有其他檔案。");
       await this.git(meta.repo,["worktree","remove",...(discard?["--force"]:[]),"--",work.path],signal);
@@ -631,12 +904,13 @@ export class WorktreeService {
   async restore(work: Checkout,expected: string,signal: AbortSignal) {
     const meta = work.worktree!;
     await this.locked(meta.projectId,async()=>{
+      await this.ensureRepository(meta.projectId,work,signal);
       await this.folder(work);
       await assertVacant(work.path);
       if(await this.text(meta.repo,["rev-parse","refs/heads/"+meta.branch],signal)!==expected) throw new Error("分支已變更，無法重建。");
       await this.git(meta.repo,["worktree","add",work.path,meta.branch],signal);
       await this.mark(work);
-      await this.check(work,meta);
+      await this.checkLocked(work,meta);
     });
   }
 }

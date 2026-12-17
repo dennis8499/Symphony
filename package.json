@@ -2,7 +2,7 @@
   "name": "symphony-gitlab",
   "displayName": "Symphony for GitLab",
   "description": "在 VS Code 管理 GitLab Issues 與並行 Codex 任務，接手編輯、審查及發布草稿 MR。",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "publisher": "symphony-local",
   "license": "Apache-2.0",
   "engines": {

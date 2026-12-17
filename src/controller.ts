@@ -366,9 +366,14 @@ export class Controller {
     this.changed();
   }
 
-  private recoveryGit(guard: RunGuard): Git {
-    if (this.session && accountKey(this.session.connection) === guard.account) { return this.session.git; }
-    return new Git(path.join(this.store.accountDirectory(guard.account), "workspaces"),undefined,false,path.join(this.store.root,"v2","accounts",guard.account,"workspaces"));
+  private recoveryGit(guard: RunGuard, records?: Records): Git {
+    const git = this.session && accountKey(this.session.connection) === guard.account
+      ? this.session.git
+      : new Git(path.join(this.store.accountDirectory(guard.account), "workspaces"),undefined,false,path.join(this.store.root,"v2","accounts",guard.account,"workspaces"));
+    if (records) {
+      git.worktrees.configureRecords(() => records, updated => this.store.saveRecordsForAccount(guard.account,updated));
+    }
+    return git;
   }
 
   private async recoverSnapshot(guard: RunGuard, records: Records): Promise<void> {
@@ -378,7 +383,7 @@ export class Controller {
     if (!checkpoint?.review || !record || record.job.phase !== "running") { return; }
     if (record.revision !== checkpoint.revision) { throw new Error("審查快照與任務版本不符，請核對本機資料。"); }
     const [projectId, iid] = guard.issue.split(":").map(Number);
-    const git = this.recoveryGit(guard);
+    const git = this.recoveryGit(guard,records);
     try {
       const checkout = await git.existing({ projectId: projectId!, iid: iid! }, record.checkout);
       if (!checkout || checkoutIdentity(checkout) !== checkpoint.checkout) { return; }
