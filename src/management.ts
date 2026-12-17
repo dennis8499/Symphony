@@ -23,7 +23,8 @@ export class Management {
 
   constructor(private readonly store: Store, private readonly secrets: Secrets,
     private readonly onTransfer: (mode: TransferMode | "status", activity?: string) => Promise<TransferResult>,
-    private readonly onAcquired: () => Promise<void>, private readonly changed: () => void) {}
+    private readonly onAcquired: () => Promise<void>, private readonly changed: () => void,
+    private readonly lockIdentity = store.root) {}
 
   get owned(): boolean { return Boolean(this.lock); }
   get instanceId(): string { return this.id; }
@@ -109,7 +110,7 @@ export class Management {
   }
 
   private async pipePresent(): Promise<boolean | undefined> {
-    return ProfileLock.present(this.store.root);
+    return ProfileLock.present(this.lockIdentity);
   }
 
   async status(): Promise<ManagementState> {
@@ -119,14 +120,17 @@ export class Management {
       if (result.kind === "busy" || result.kind === "released") { return "other"; }
       if (result.kind === "waiting") { return "waiting"; }
     } catch { /* A stale or inaccessible endpoint is not proof of another owner. */ }
-    return await this.pipePresent() === false ? "available" : "unknown";
+    const present = await this.pipePresent();
+    return present === false ? "available" : present === true ? "other" : "unknown";
   }
 
   async check(): Promise<TransferResult> {
     if (this.owned) { return { kind: "acquired" }; }
     try { return await this.request("status"); }
     catch (error) {
-      if (await this.pipePresent() === false) { return { kind: "released" }; }
+      const present = await this.pipePresent();
+      if (present === false) { return { kind: "released" }; }
+      if (present === true) { return { kind: "busy" }; }
       throw error;
     }
   }
@@ -150,27 +154,31 @@ export class Management {
 
   async claim(mode: TransferMode = "inspect", expected?: TransferExpectation, awaitingRelease = false): Promise<TransferResult> {
     if (this.owned) { return { kind: "acquired" }; }
-    let gate = await ProfileLock.acquire(this.store.root, "handoff");
+    let gate = await ProfileLock.acquire(this.lockIdentity, "handoff");
     // The outgoing owner can have dropped its owner pipe while still closing the handoff gate.
     const waiting = !gate && awaitingRelease && mode === "inspect";
     for (let attempt = 0; waiting && !gate && attempt < 40; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      gate = await ProfileLock.acquire(this.store.root, "handoff");
+      gate = await ProfileLock.acquire(this.lockIdentity, "handoff");
     }
     if (!gate) { throw new Error("另一個視窗正在取得或釋放管理權，請稍後再試。"); }
     try {
-      let lock = mode === "inspect" ? await ProfileLock.acquire(this.store.root) : undefined;
+      let lock = mode === "inspect" ? await ProfileLock.acquire(this.lockIdentity) : undefined;
       if (!lock && waiting) { return { kind: "changed" }; }
       if (!lock) {
         let result: TransferResult;
         try { result = await this.request(mode, expected); }
         catch (error) {
-          if (mode !== "inspect" && await this.pipePresent() === false) { return { kind: "waiting" }; }
+          const present = await this.pipePresent();
+          if (present === true) {
+            throw new Error("此資料夾已由另一個 Symphony 視窗管理。請在原視窗釋放管理權後再試。");
+          }
+          if (mode !== "inspect" && present === false) { return { kind: "waiting" }; }
           throw error;
         }
         if (result.kind !== "released") { return result; }
         if (mode !== "inspect") { return { kind: "waiting" }; }
-        lock = await ProfileLock.acquire(this.store.root);
+        lock = await ProfileLock.acquire(this.lockIdentity);
         if (!lock) { throw new Error("管理權尚未釋放，請稍後再試。"); }
       }
       await this.becomeOwner(lock);
@@ -200,7 +208,7 @@ export class Management {
   }
 
   async withGate<T>(action: () => Promise<T>): Promise<T> {
-    const gate = await ProfileLock.acquire(this.store.root, "handoff");
+    const gate = await ProfileLock.acquire(this.lockIdentity, "handoff");
     if (!gate) { throw new Error("另一個視窗正在取得或釋放管理權，請稍後再試。"); }
     try { return await action(); } finally { await gate.close(); }
   }

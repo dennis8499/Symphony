@@ -289,7 +289,7 @@ export async function runCodex(executable: string, cwd: string, prompt: string, 
   let threadId: string | undefined;
   let turnId: string | undefined;
   try {
-    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.2.0" }, capabilities: { experimentalApi: true } });
+    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.3.0" }, capabilities: { experimentalApi: true } });
     rpc.notify("initialized");
     if (process.platform === "win32") {
       const windows = await rpc.call<{ status: string }>("windowsSandbox/readiness", runSignal);

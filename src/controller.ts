@@ -95,15 +95,16 @@ export class Controller {
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
     private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void,
-    private readonly executionRoot: () => ExecutionRoot = () => ({ source: "internal" }),scope="") {
-    this.sessions = new SessionManager(store,secrets,scope);
+    private readonly executionRoot: () => ExecutionRoot = () => ({ source: "internal" }),scope="", lockIdentity?: string, legacyScope="") {
+    this.sessions = new SessionManager(store,secrets,scope,legacyScope);
     this.state = new RunStateStore(store, () => { this.schedulePublishRefresh(); changed(); });
     this.tasks=new Tasks(store,secrets,this.state,this.sessions,settings,s=>this.redact(s),changed);
     this.reviews = new ReviewService(this.state,cwd=>this.tasks.inUse(cwd));
     this.dispatch = new DispatchCoordinator((session) => this.session === session && this.management.owned && this.ownerReady &&
       !this.closed && !this.configuring && !this.draining && !this.recovery && !this.sessions.unsafeStop && !this.failedWrite && this.trusted(),
       changed, (error) => { this.notice = message(error); this.log(this.notice); });
-    this.management = new Management(store, secrets, (mode, activity) => this.transfer(mode, activity), () => this.acquired(), () => this.changed());
+    this.management = new Management(store, secrets, (mode, activity) => this.transfer(mode, activity),
+      () => this.acquired(), () => this.changed(), lockIdentity ?? store.root);
   }
 
   readyOnly=false;
@@ -466,9 +467,9 @@ export class Controller {
       const user = await client.user(verification);
       const group = await client.group(groupIdOrPath, verification);
       if (this.closed) { return; }
+      const connection: Connection = { url: client.base.href, user, group, enabled: false, revision: randomUUID() };
       const oldConnection = this.connection;
       await this.endConnection();
-      const connection: Connection = { url: client.base.href, user, group, enabled: false, revision: randomUUID() };
       let session: Session;
       try {
         session = await this.sessions.create(connection, client, true);

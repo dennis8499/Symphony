@@ -57,7 +57,7 @@ export interface Preferences extends Layer {
   rules: Rule[];
 }
 export function defaults(): Preferences {
-  return { projects: {}, poll: 30, max: 3, perProject: 1, autoClean: false, days: 7, templates: [], rules: [] };
+  return { projects: {}, poll: 30, max: 3, perProject: 1, autoClean: true, days: 7, templates: [], rules: [] };
 }
 export function preset(mode: Mode): Policy {
   const full = mode === "development";

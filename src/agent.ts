@@ -136,7 +136,7 @@ function args(p: Policy) {
 }
 export async function initialize(rpc: Rpc, signal: AbortSignal) {
   const hello = await rpc.call<Json>("initialize", signal, {
-    clientInfo: { name: "symphony_gitlab", title: "Symphony", version: "0.2.0" },
+    clientInfo: { name: "symphony_gitlab", title: "Symphony", version: "0.3.0" },
     capabilities: { experimentalApi: true },
   });
   rpc.notify("initialized");

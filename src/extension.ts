@@ -2,6 +2,7 @@ import { Workbench } from "./workbench";
 import { preview as decodePreview,type CodePage } from "./encoding";
 import { chooseEncoding } from "./editor";
 import { createHash, randomUUID } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
 import * as vscode from "vscode";
 import { Controller, type View } from "./controller";
 import type { IssueSummary, Project } from "./core";
@@ -107,10 +108,51 @@ interface ReviewDocument { codePage?:CodePage; key: string; identity: string; fi
 const scheme = "symphony-review";
 let controller: Controller | undefined;
 
+interface WorkspaceIdentity {
+  workspaceScope: string;
+  workspaceId: string;
+  lockIdentity: string;
+  localFolder: boolean;
+}
+
+function currentWorkspaceScope(): string {
+  return createHash("sha256").update(vscode.workspace.workspaceFile?.toString() ??
+    JSON.stringify(vscode.workspace.workspaceFolders?.map((folder) => folder.uri.toString()) ?? [])).digest("hex").slice(0, 24);
+}
+
+async function currentWorkspaceIdentity(globalStorage: string): Promise<WorkspaceIdentity> {
+  const workspaceScope = currentWorkspaceScope();
+  const folders = vscode.workspace.workspaceFolders;
+  const folderUri = folders?.length === 1 ? folders[0]?.uri : undefined;
+  if (folderUri?.scheme === "file") {
+    try {
+      const folder = await realpath(folderUri.fsPath);
+      if ((await stat(folder)).isDirectory()) {
+        const normalized = process.platform === "win32" ? folder.toLowerCase() : folder;
+        return {
+          workspaceScope,
+          workspaceId: createHash("sha256").update("folder\0" + normalized).digest("hex").slice(0, 24),
+          lockIdentity: folder,
+          localFolder: true,
+        };
+      }
+    } catch { /* A missing or inaccessible folder keeps the legacy profile scope. */ }
+  }
+  return { workspaceScope, workspaceId: workspaceScope, lockIdentity: globalStorage, localFolder: false };
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const output = vscode.window.createOutputChannel("Symphony");
-  const storage = new Store(context.globalStorageUri.fsPath);
-  const roots = new ExecutionRoots(context.workspaceState, vscode.workspace);
+  const globalStorage = context.globalStorageUri.fsPath;
+  const identity = await currentWorkspaceIdentity(globalStorage);
+  const { workspaceScope, workspaceId, lockIdentity, localFolder } = identity;
+  const storage = await Store.openWorkspace(globalStorage, workspaceId, localFolder, context.workspaceState);
+  // Preserve the old lock path for the workspace that continues using legacy global storage.
+  const managerLockIdentity = localFolder
+    ? storage.root === globalStorage ? storage.root : lockIdentity
+    : storage.root;
+  const roots = new ExecutionRoots(context.workspaceState, vscode.workspace, workspaceId, localFolder);
+  await roots.initialize();
   const documents = new Map<string, ReviewDocument>();
   const publicationPreviews = new Map<string, PublicationPreview>();
   const confirming = new Set<PublicationPreview>();
@@ -146,8 +188,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void vscode.commands.executeCommand("setContext", "symphony.session", view.hasSession);
     void vscode.commands.executeCommand("setContext", "symphony.trusted", view.trusted);
     void vscode.commands.executeCommand("setContext", "symphony.connecting", view.connecting);
-  }, record, () => roots.current(),createHash("sha256").update(vscode.workspace.workspaceFile?.toString() ??
-    JSON.stringify(vscode.workspace.workspaceFolders?.map(f=>f.uri.toString())??[])).digest("hex").slice(0,24));
+  }, record, () => roots.current(), workspaceId, managerLockIdentity, localFolder ? workspaceScope : "");
   controller = app;
   function record(line: string): void {
     const translated = translateDiagnostic(app.redact(line));
@@ -165,8 +206,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     dashboard.update();
     void vscode.commands.executeCommand("setContext", "symphony.customRoot", roots.current().source === "custom");
   }
+  let workspaceScopeInvalidated = false;
+  async function workspaceFoldersChanged(): Promise<void> {
+    refreshRoot();
+    const next = await currentWorkspaceIdentity(globalStorage);
+    if ((next.workspaceScope === workspaceScope && next.workspaceId === workspaceId && next.localFolder === localFolder) ||
+        workspaceScopeInvalidated) { return; }
+    workspaceScopeInvalidated = true;
+    await app.close();
+    const choice = await vscode.window.showWarningMessage(
+      "VS Code 工作區已變更。Symphony 已釋放原工作區的管理權，請重新載入視窗以使用新的工作區設定。",
+      "重新載入視窗",
+    );
+    if (choice) { await vscode.commands.executeCommand("workbench.action.reloadWindow"); }
+  }
   context.subscriptions.push(output, tree, dashboard, issueView,
-    vscode.workspace.onDidChangeWorkspaceFolders(refreshRoot),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { void workspaceFoldersChanged().catch((error) => record(error instanceof Error ? error.message : "工作區變更處理失敗。")); }),
     issueView.onDidExpandElement(event => tree.setExpanded(event.element, true)),
     issueView.onDidCollapseElement(event => tree.setExpanded(event.element, false)));
   refreshRoot();

@@ -58,9 +58,14 @@ export class SessionManager {
     private readonly store: Store,
     private readonly secrets: Secrets,
     private readonly scope = "",
+    private readonly legacyScope = "",
   ) {}
   private settingsName(group: number) {
     return "settings-" + group + (this.scope ? "-" + this.scope : "");
+  }
+  private legacySettingsNames(group: number): string[] {
+    return this.legacyScope && this.legacyScope !== this.scope
+      ? ["settings-" + group + "-" + this.legacyScope] : [];
   }
 
   async acquire(): Promise<void> {
@@ -150,6 +155,7 @@ export class SessionManager {
       connection,
       this.settingsName(connection.group.id),
       { prefs: defaults() },
+      this.legacySettingsNames(connection.group.id),
     );
     validate(prefs);
     const records = await this.store.records(connection);

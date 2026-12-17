@@ -25,7 +25,7 @@ exports.run = async () => {
   assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
   assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const root = extension.extensionUri.fsPath;
-  assert.equal(extension.packageJSON.version, "0.2.0");
+  assert.equal(extension.packageJSON.version, "0.3.0");
   const files = await fs.readdir(path.join(root, "dist"));
   for(const name of ["core","agent","tasks","workbench","editor","workflow","encoding","vendor"])assert.ok(files.includes(name+".js"));
   for(const asset of ["studio.js","studio.css"])await fs.access(path.join(root,"media",asset));
