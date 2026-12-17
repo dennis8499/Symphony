@@ -636,9 +636,14 @@
   "devDependencies": {
     "@types/node": "22.20.8",
     "@types/vscode": "1.100.0",
-    "@vscode/vsce": "3.9.2",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "0.28.2",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.13"
+    }
   },
   "dependencies": {
     "iconv-lite": "0.7.3",
