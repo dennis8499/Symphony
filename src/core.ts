@@ -3,6 +3,7 @@ export interface Project {
   path: string;
   defaultBranch: string | null;
   remoteUrl: string;
+  canDispatch?:boolean;
 }
 
 export type ReadableProject = Pick<Project, "id" | "path">;
@@ -15,11 +16,13 @@ export interface Issue {
   description: string | null;
   labels: string[];
   createdAt: string;
+  updatedAt?: string;
+  assignees?: number[];
   webUrl: string;
   ready: boolean;
 }
 
-export type Phase = "queued" | "running" | "retryWaiting" | "blocked" | "review" | "publishing" | "published" | "noChanges";
+export type Phase = "queued" | "running" | "retryWaiting" | "blocked" | "review" | "publishing" | "published" | "noChanges" | "waiting" | "editing" | "paused" | "merged";
 
 export interface Job {
   phase: Phase;
@@ -29,7 +32,7 @@ export interface Job {
 }
 
 export type JobEvent =
-  | { type: "start" | "pause" | "retry" | "rebuild" | "recover" | "readyForReview" | "noChanges" | "publish" | "published" }
+  | { type: "wait" | "resume" | "interrupt" | "edit" | "capture" | "enqueue" | "merged" | "start" | "pause" | "retry" | "rebuild" | "recover" | "readyForReview" | "noChanges" | "publish" | "published" }
   | { type: "runFailed"; message: string; transient: boolean; now: number }
   | { type: "publishFailed"; message: string };
 
@@ -149,8 +152,10 @@ function parseIssues(userId: number, projectId: number, payload: unknown[], full
     if (project !== projectId || !validId(iid) || state !== "opened" || !assigned) { continue; }
     const key = `${projectId}:${iid}`;
     const ready = labels.includes(readyLabel);
-    const issue = full ? { key, projectId, iid, title, description, labels, createdAt, webUrl, ready }
+    const issue: Issue | IssueSummary = full ? { key, projectId, iid, title, description, labels, createdAt, webUrl, ready }
       : { key, projectId, iid, title, labels, createdAt, webUrl, ready };
+    if(full && typeof row.updated_at==="string") issue.updatedAt=row.updated_at;
+    if(full && typeof row.updated_at==="string" && Array.isArray(row.assignees)) issue.assignees=row.assignees.map(a=>asUnsigned(fields(a,assigneeFields).id));
     result.push(issue);
   }
   return result;
@@ -179,7 +184,7 @@ export function buildPrompt(issue: Issue, workflow: string): string {
 
 // Job state machine
 
-const phases: ReadonlySet<Phase> = new Set(["queued", "running", "retryWaiting", "blocked", "review", "publishing", "published", "noChanges"]);
+const phases: ReadonlySet<Phase> = new Set(["waiting", "editing", "paused", "merged", "queued", "running", "retryWaiting", "blocked", "review", "publishing", "published", "noChanges"]);
 
 function validateJob(input: Job): Job {
   const job = Array.isArray(input) ? fields(input, ["phase", "attempts", "retryAt", "message"]) : input;
@@ -199,6 +204,19 @@ export function transition(job: Job | undefined, event: JobEvent): Job {
     ({ phase, attempts, retryAt, message });
 
   switch (event.type) {
+    case "wait": if (phase === "running") return move("waiting"); break;
+    case "resume": if (phase === "waiting") return move("running"); break;
+    case "interrupt":
+      if (["queued","running","waiting","editing","retryWaiting"].includes(phase)) return move("paused");
+      break;
+    case "edit":
+      if (["review","blocked","paused","noChanges","retryWaiting","queued"].includes(phase)) return move("editing");
+      break;
+    case "capture": if (phase === "editing") return move("running"); break;
+    case "enqueue":
+      if (["review","blocked","paused","editing","noChanges","retryWaiting","queued"].includes(phase)) return queued();
+      break;
+    case "merged": if (phase === "published") return move("merged"); break;
     case "start":
       if (phase === "queued" || phase === "retryWaiting") {
         return { phase: "running", attempts: Math.min(attempts + 1, 255), retryAt: null, message: null };
@@ -221,7 +239,7 @@ export function transition(job: Job | undefined, event: JobEvent): Job {
       const message = asString(event.message);
       const transient = asBoolean(event.transient);
       const now = asUnsigned(event.now);
-      if (phase !== "running") { break; }
+      if (phase !== "running" && phase !== "waiting") { break; }
       if (transient && (attempts === 1 || attempts === 2)) {
         return move("retryWaiting", message, Math.min(2 ** 64 - 1, now + attempts * 30_000));
       }

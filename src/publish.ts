@@ -51,7 +51,7 @@ export async function queryDraft(client: GitLab, groupId: number, userId: number
 export async function publishDraft(client: GitLab, git: Pick<Git, "push">, groupId: number, userId: number,
   issue: Issue, checkout: Checkout, review: Review, signal: AbortSignal,
   options: { reconcileOnly?: boolean; beforePost?: () => Promise<void>; checkApproval?: () => Promise<void>;
-    expectedProjectPath?: string } = {}): Promise<Publication> {
+    expectedProjectPath?: string; targetHead?:string; fields?:{title:string;description:string}; markPushed?:()=>Promise<void> } = {}): Promise<Publication> {
   const projectId = issue.projectId;
   if (options.reconcileOnly) { return queryDraft(client, groupId, userId, projectId, issue.iid, review, signal); }
   const branch = `symphony/${userId}/${issue.iid}`;
@@ -60,13 +60,16 @@ export async function publishDraft(client: GitLab, git: Pick<Git, "push">, group
     signal.throwIfAborted();
     if ((await client.user(signal)).id !== userId) { throw new Error("The GitLab account changed. Reconnect before publishing."); }
     const verified = await client.verifyIssue(groupId, userId, issue, signal);
+    if(verified.project.canDispatch===false)throw new Error("GitLab 專案需要 Developer 以上權限。");
     if (options.expectedProjectPath !== undefined && verified.project.path !== options.expectedProjectPath) {
       throw new Error("目標專案路徑已變更，請重新開啟發布摘要。");
     }
     if (verified.project.id !== projectId || verified.issue.key !== issue.key || !verified.issue.ready) {
       throw new Error("The issue no longer meets the dispatch conditions.");
     }
-    if (verified.project.defaultBranch !== review.target) {
+    if(options.targetHead){
+      if(await client.branch(projectId,review.target,signal)!==options.targetHead) throw new ApprovalInvalidatedError();
+    } else if (verified.project.defaultBranch !== review.target) {
       throw new Error("The project's default branch changed. Use Rebuild Review for New Default Branch before publishing.");
     }
     return verified;
@@ -106,6 +109,7 @@ export async function publishDraft(client: GitLab, git: Pick<Git, "push">, group
       if (!(await branchHead())) { throw error; }
     }
   }
+  if(options.markPushed) await options.markPushed();
   const concurrent = await lookup();
   await verifyRemote();
   if (concurrent) { return concurrent; }
@@ -117,7 +121,7 @@ export async function publishDraft(client: GitLab, git: Pick<Git, "push">, group
   let accepted = false;
   let result: Publication | undefined;
   try {
-    const draft = await client.createDraft(projectId, branch, review.target, verified.issue, signal);
+    const draft = await client.createDraft(projectId, branch, review.target, verified.issue, signal,options.fields);
     accepted = true;
     result = await confirm([draft]);
   } catch (error) {

@@ -1,3 +1,4 @@
+import { encodingNotices } from "./encoding";
 import type { Issue, Project } from "./core";
 import { GitLabError } from "./gitlab";
 import { checkoutIdentity, type ChangedFile, type Checkout, type Review } from "./git";
@@ -26,6 +27,9 @@ export interface PublicationPreview {
   readonly projectPath: string;
   readonly identity: string;
   readonly summary: string;
+  readonly notices?:string[];
+  readonly targetHead?:string;
+  readonly fields?:{title:string;description:string};
 }
 
 export class DiffRequiredError extends Error {
@@ -36,7 +40,7 @@ export function reviewIdentity(session: Session, key: string, record?: RunRecord
   const review = record?.review;
   const { url, user, group, revision } = session.connection;
   return JSON.stringify([session.id, session.managing, url, user.id, group.id, revision, key, record?.revision,
-    record?.job.phase, review?.sha, review?.baseSha, review?.target, review?.checkout, review?.treeSha]);
+    session.prefs?.projects[key.split(":")[0]!]?.big5, record?.job.phase, review?.sha, review?.baseSha, review?.target, review?.checkout, review?.treeSha]);
 }
 
 export function checkPublishDelay(record: RunRecord): void {
@@ -47,7 +51,7 @@ export function checkPublishDelay(record: RunRecord): void {
 
 export class ReviewService {
   private readonly viewed = new WeakMap<Session, Map<string, { identity: string; files: Set<string> }>>();
-  constructor(private readonly state: RunStateStore) {}
+  constructor(private readonly state: RunStateStore,private readonly inUse:(cwd:string)=>boolean=()=>false) {}
 
   opened(session: Session, key: string, record: RunRecord, file?: string): ReadonlySet<string> {
     const identity = reviewIdentity(session, key, record);
@@ -72,23 +76,38 @@ export class ReviewService {
     const visible = session.snapshot?.projects.get(issue.projectId);
     if (!issue.ready || !session.snapshot?.issues.get(key)?.ready ||
         !session.managing || project.id !== issue.projectId || visible?.path !== project.path ||
-        visible.defaultBranch !== review.target || project.defaultBranch !== review.target) {
+        (!checkout.worktree && (visible.defaultBranch !== review.target || project.defaultBranch !== review.target))) {
       throw new Error("發布目標或資格已變更，請重新核對目前審查。");
     }
     await this.verifyCommit(session, checkout, review);
     const files = await session.git.changes(checkout, review, session.lifetime.signal);
     const opened = this.opened(session, key, record);
     if (!files.some(file => opened.has(file.path))) { throw new DiffRequiredError(); }
+    const signal=session.lifetime.signal;
+    const data=session.conversations?.get(key);
+    const fields={title:data?.title||issue.title,description:data?.description??("Related issue #"+issue.iid)};
+    let targetHead:string|undefined;
+    let notices:string[]=[];
+    if(checkout.worktree) {
+      targetHead=await session.client.branch(issue.projectId,review.target,signal);
+      if(!targetHead) throw new Error("找不到目標分支。");
+      await session.git.worktrees.verifyTarget(checkout,review,targetHead,session.client.repoUrl(project),session.client.gitHeader(),signal);
+      notices=await encodingNotices(session.git,checkout,review,files,!!session.prefs.projects[issue.projectId]?.big5,signal);
+    }
     const identity = JSON.stringify([reviewIdentity(session, key, record), checkoutIdentity(checkout), session.connection.enabled,
-      project.id, project.path, review.target, review.treeSha, issue.iid]);
-    const summary = publicationSummary(project.path, issue, session.connection.user.id, review, files, opened);
-    return Object.freeze({ key, sha: review.sha, projectPath: project.path, identity, summary });
+      project.id, project.path, review.target, review.treeSha, issue.iid,targetHead,notices,fields]);
+    const summary = [
+      "目標版本　"+(targetHead??review.baseSha), "草稿 MR　"+fields.title, fields.description,
+      "", "Codex 回報（請自行核對）",data?.summary??"未提供", "", ...notices, publicationSummary(project.path,issue,session.connection.user.id,review,files,opened)].join("\n").replace(/\r\n/g,"\n");
+    return Object.freeze({ key, sha: review.sha, projectPath: project.path, identity, summary, targetHead,fields,notices });
   }
 
   private async verifyCommit(session: Session, checkout: Checkout, review: Review): Promise<void> {
     const signal = session.lifetime.signal;
     if (this.state.failed) { throw new Error("請先完成復原。"); }
     try {
+      if(this.inUse(checkout.path) || checkout.worktree && await session.git.reviewTree(checkout,signal)!==review.treeSha)
+        throw new ApprovalInvalidatedError();
       if (!review.treeSha || review.checkout !== checkoutIdentity(checkout) ||
           await session.git.commitTree(checkout, review, signal) !== review.treeSha) {
         throw new ApprovalInvalidatedError();
@@ -114,6 +133,7 @@ export class ReviewService {
     signal.throwIfAborted();
     if (session.records[key] !== record) { throw new Error("發布紀錄已變更。"); }
     await this.state.move(session, key, [{type:"publish"}, {type:"published"}], { mr: result, publicationPending: undefined });
+    if(record.checkout?.worktree) await session.git.worktrees.align(record.checkout,record.review,signal).catch(()=>{ /* Retain the worktree when alignment is unsafe. */ });
     return result;
   }
 
@@ -142,7 +162,8 @@ export class ReviewService {
     try {
       await checkApproval();
       result = await publishDraft(session.client, session.git, session.connection.group.id, session.connection.user.id,
-        issue, checkout, review, signal, { checkApproval, expectedProjectPath: preview.projectPath,
+        issue, checkout, review, signal, { checkApproval, expectedProjectPath: preview.projectPath, targetHead:preview.targetHead,fields:preview.fields,
+          markPushed:checkout.worktree?()=>this.state.move(session,key,[],{pushed:true}):undefined,
           beforePost: () => this.state.move(session, key, [], { publicationPending: true }) });
     } catch (error) {
       const retryAt = error instanceof GitLabError && error.status === 429 ? Date.now() + (error.retryAfter ?? 30_000) : undefined;
@@ -154,7 +175,8 @@ export class ReviewService {
       if (retryAt) { throw new Error(detail); }
       throw error;
     }
-    await this.state.move(session, key, { type: "published" }, { mr: result, publicationPending: undefined });
+    await this.state.move(session,key,{type:"published"},{mr:result,publicationPending:undefined});
+    if(checkout.worktree) await session.git.worktrees.align(checkout,review,signal).catch(()=>{ /* keep unaligned task, cleanup checks its SHA */ });
     return result;
   }
 }

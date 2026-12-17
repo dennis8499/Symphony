@@ -142,8 +142,9 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
   }
 
   const readOnly = await prepare(reporter, reportUser, direct.id, reportIssue.iid);
+  assert.equal(readOnly.item.project.canDispatch,false);
   await assert.rejects(publishDraft(reporter.client, readOnly.git, group.id, reportUser.id, readOnly.item.issue,
-    readOnly.work, readOnly.review, signal), /rejected|permission|HTTP 403/i);
+    readOnly.work, readOnly.review, signal), /rejected|permission|HTTP 403|Developer/i);
   assert.equal(await reporter.client.branch(direct.id, readOnly.branch, signal), undefined);
   assert.deepEqual(await reporter.client.mergeRequests(direct.id, readOnly.branch, readOnly.review.target, signal), []);
 
@@ -204,6 +205,8 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
       await app.connect(base.href, selected.id, developer.token);
       await app.refresh();
       await app.setReady(key, true);
+      const scope=app.workspace();
+      await app.configure({...scope.prefs,projects:{[direct.id]:{auto:true}}},scope.settingsRevision);
       await app.setEnabled(true);
       const deadline = Date.now() + 45000;
       while (Date.now() < deadline && (!app.view().records[key] || app.view().activeIssue)) await delay(150);
@@ -213,11 +216,21 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
       assert.equal(await developer.client.branch(direct.id, branch, signal), undefined);
       assert.deepEqual(await developer.client.mergeRequests(direct.id, branch, record.review.target, signal), []);
       await assert.rejects(app.previewPublication(key), /差異檔/);
+      await app.exclusive(key,s=>app.tasks.edit(s,key));
+      assert.equal(app.view().records[key].history.at(-1).sha,record.review.sha);
+      await writeFile(path.join(record.checkout.path,"review.txt"),"review me after editing\n");
+      await app.exclusive(key,s=>app.tasks.capture(s,key));
       const { session, checkout, review } = await app.visibleIssue(key);
+      assert.notEqual(review.sha,record.review.sha);
+      const transcript=await app.tasks.data(session,key);
+      transcript.title="Edited change";
+      transcript.description="Reviewed manually";
+      await app.tasks.save(session,key);
       assert.match(await session.git.content(checkout, review.sha, "review.txt", signal), /^review me/);
-      app.reviews.opened(session, key, record, "review.txt");
+      app.reviews.opened(session, key, app.view().records[key], "review.txt");
       const preview = await app.previewPublication(key);
       assert.ok(preview.summary.includes(review.sha));
+      assert.match(preview.summary,/Reviewed manually/);
       assert.equal(await developer.client.branch(direct.id, branch, signal), undefined);
       const result = await app.publish(key, preview);
       assert.equal(app.view().records[key].job.phase, "published");
@@ -227,6 +240,14 @@ test("GitLab CE 16.11.10 honors Group membership and publishes one approved draf
       assert.equal(items.length, 1);
       assert.equal(items[0].iid, result.iid);
       assert.equal(items[0].draft, true);
+      assert.match(items[0].title,/Edited change/);
+      const scan=await app.tasks.inspect(session,key);
+      assert.equal(scan.head,review.sha);
+      assert.deepEqual(scan.changes,[]);
+      await app.exclusive(key,s=>app.tasks.remove(s,key,"clean",scan));
+      assert.ok(app.view().records[key].cleaned);
+      await app.exclusive(key,s=>app.tasks.restore(s,key));
+      assert.equal((await readFile(path.join(checkout.path,"review.txt"),"utf8")).trim(),"review me after editing");
       assert.equal(turns, 1);
     } finally { await app.close(); }
   });

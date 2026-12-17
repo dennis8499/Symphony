@@ -3,6 +3,7 @@ import { matchingIssues } from "./issue-index";
 import type { View } from "./controller";
 
 export const phaseText: Record<Job["phase"], string> = {
+  waiting: "等待回答或核准", editing: "人工接手", paused: "已暫停", merged: "已合併",
   queued: "待派送", running: "執行中", retryWaiting: "等待重試", blocked: "需要處理",
   review: "待審查", publishing: "發布中", published: "已建立草稿 MR", noChanges: "沒有變更",
 };
@@ -151,6 +152,7 @@ export interface DashboardState extends DashboardQuery {
   executionRoot: View["executionRoot"];
   total: number; pages: number; pendingTotal: number; pendingPages: number;
   counts: { queued: number; running: number; review: number; attention: number };
+  activeTasks?:DashboardIssue[];
   activeTask?: Pick<DashboardIssue, "key" | "iid" | "title" | "project" | "revision"> & { checkoutPath?: string };
   revision: string;
   connection?: { url: string; group: string; user: string; enabled: boolean };
@@ -161,6 +163,7 @@ export interface DashboardState extends DashboardQuery {
 }
 
 export const dashboardCommands: Record<string, string> = {
+  task:"symphony.task", dispatch:"symphony.dispatch", workspaceSettings:"symphony.workspaceSettings", filterReady:"symphony.filterReady",
   connect: "symphony.connect", disconnect: "symphony.disconnect", start: "symphony.start", stop: "symphony.stop",
   refresh: "symphony.refresh", logs: "symphony.logs", settings: "symphony.settings", markReady: "symphony.markReady",
   selectExecutionRoot: "symphony.selectExecutionRoot", resetExecutionRoot: "symphony.resetExecutionRoot",
@@ -175,6 +178,7 @@ export function dashboardActionAllowed(state: DashboardState, action: string, ke
   if (!Object.hasOwn(dashboardCommands, action)) { return false; }
   if (key !== undefined) {
     if (typeof key !== "string" || !/^\d+:\d+$/.test(key) || key.length > 40) { return false; }
+    if(action==="task"&&state.activeTasks?.some(row=>row.key===key&&row.actions.includes(action))) return true;
     if (action === "openWorkspace" && state.activeTask?.key === key && state.activeTask.checkoutPath) { return true; }
     const rows = action === "reconcile" ? state.pending : state.issues;
     return rows.some((issue) => issue.key === key && issue.actions.includes(action));
@@ -194,6 +198,8 @@ function globalActionAllowed(state: DashboardState | View, action: string): bool
     case "stop": return state.owner && state.hasSession && Boolean(state.connection?.enabled) && !state.connecting && !state.draining;
     case "refresh": return state.hasSession && !state.connecting;
     case "resetExecutionRoot": return state.executionRoot?.source === "custom";
+    case "workspaceSettings":return state.owner&&state.hasSession&&state.trusted;
+    case "filterReady":return state.hasSession;
     case "selectExecutionRoot":
     case "logs":
     case "settings": return true;
@@ -224,6 +230,10 @@ export function issueModel(view: View, issue: IssueSummary, redact: (value: stri
     const busy = view.busyIssues.includes(issue.key);
     const writable = !view.recovering && view.owner && view.hasSession && !view.connecting && !view.draining && !busy;
     const actions = ["openIssue"];
+    if (view.trusted && view.owner && view.hasSession && !view.recovering) {
+      actions.push("task");
+      if(writable&&issue.ready&&(!job||job.phase==="paused"||job.phase==="noChanges")&&!record?.mr&&!record?.deleting) actions.push("dispatch");
+    }
     if (writable) { actions.push(issue.ready ? "unmarkReady" : "markReady"); }
     if (record?.review) { actions.push("review"); }
     if (writable && view.trusted && issue.ready && (job?.phase === "blocked" || job?.phase === "retryWaiting")) { actions.push("retry"); }
@@ -231,11 +241,11 @@ export function issueModel(view: View, issue: IssueSummary, redact: (value: stri
       const branch = view.snapshot?.projects.get(issue.projectId)?.defaultBranch;
       if (record.publicationPending) { actions.push("reconcile"); }
       else if (issue.ready && branch && !record.mr) {
-        if (branch !== record.review.target) { actions.push("rebuild"); }
+        if (!record.checkout?.worktree && branch !== record.review.target) { actions.push("rebuild"); }
         else if (!limited) { actions.push("publish"); }
       }
     }
-    if (record?.checkout || (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase))) { actions.push("openWorkspace"); }
+    if (!record?.cleaned&&!record?.deleting&&(record?.checkout || (job && ["review", "published", "blocked", "retryWaiting"].includes(job.phase)))) { actions.push("openWorkspace"); }
     if (record?.mr) { actions.push("openMr"); }
     let status = job ? phaseText[job.phase] : issue.ready ? "待派送" : "尚未標記待派送";
     if (job?.phase === "queued" && !issue.ready) { status = "尚未標記待派送"; }
@@ -289,7 +299,7 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
   if (view.snapshot) {
     for (const issue of view.snapshot.issues.values()) {
       const phase = Object.hasOwn(view.records, issue.key) ? view.records[issue.key]?.job.phase : undefined;
-      if (phase === "running") { counts.running++; active ??= issue; }
+      if (phase === "running" || phase==="waiting") { counts.running++; active ??= issue; }
       else if (phase === "review") { counts.review++; }
       else if (phase === "blocked") { counts.attention++; }
       else if (issue.ready && (!phase || phase === "queued" || phase === "retryWaiting")) { counts.queued++; }
@@ -299,7 +309,12 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
   const activeTask = active ? { key: active.key, iid: active.iid, title: redact(active.title), revision: actionRevision(view, active.key),
     checkoutPath: activePath ? redact(activePath) : undefined,
     project: redact(view.snapshot?.projects.get(active.projectId)?.path ?? String(active.projectId)) } : undefined;
-  const page = paginate(view.snapshot ? matchingIssues(view.snapshot, filter.query, redact) : [], filter.page);
+  const rows=view.snapshot?matchingIssues(view.snapshot,filter.query,redact):[];
+  const page=paginate(view.readyOnly?rows.filter(i=>i.ready):rows,filter.page);
+  const activeTasks=(view.activeKeys??[]).flatMap(key=>{
+    const issue=view.snapshot?.issues.get(key);
+    return issue?[issueModel(view,issue,redact)]:[];
+  });
   const pending = paginate(pendingPublications(view, redact), filter.pendingPage);
   const issues = page.rows.map(issue => {
     const model = issueModel(view, issue, redact);
@@ -313,7 +328,7 @@ export function dashboardState(view: View, events: DashboardEvent[], redact: (va
   const executionRoot: View["executionRoot"] = root?.path ? { source: root.source, path: redact(root.path) } : { source: "internal" };
   return { scope: view.sessionId, revision: actionRevision(view), executionRoot, connection, owner: view.owner, management: view.management, recovering: view.recovering, draining: view.draining,
     trusted: view.trusted, hasSession: view.hasSession, hasSnapshot: Boolean(view.snapshot), connecting: view.connecting,
-    refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue, activeTask, counts,
+    refreshing: view.refreshing, lastSync: view.lastSync, activeIssue: view.activeIssue, activeTask,activeTasks, counts,
     status: view.status ? translateDiagnostic(redact(view.status)) : undefined, issues, pending: pending.rows,
     query: redact(filter.query), page: page.page, pages: page.pages, total: page.total,
     pendingPage: pending.page, pendingPages: pending.pages, pendingTotal: pending.total,

@@ -35,7 +35,7 @@ async function main() {
   const dir = await mkdtemp(path.join(tmpdir(), "symphony-disposable-"));
   let id;
   try {
-    id = docker("run", "--detach", "--rm", "--pull=never", "--name", name, "--hostname", "symphony.test",
+    id = docker("run", "--detach", "--pull=never", "--name", name, "--hostname", "symphony.test",
       "--shm-size", "256m", "--publish", "127.0.0.1:" + port + ":" + port, "--env", "GITLAB_OMNIBUS_CONFIG=" + config,
       "gitlab/gitlab-ce:16.11.10-ce.0");
     if (!/^[a-f0-9]{64}$/.test(id)) { throw new Error("Unexpected Docker response."); }
@@ -67,7 +67,15 @@ async function main() {
   } finally {
     try {
       if (id && /^[a-f0-9]{64}$/.test(id)) {
-        docker("stop", "--time", "15", id);
+        try {
+          if (docker("inspect", "--format", "{{.State.Running}}", id) === "true") docker("stop", "--time", "15", id);
+          else {
+            const failures=docker("logs", "--tail", "160", id).split(/\r?\n/).filter(line=>/ERROR|FATAL|Exception|failed|timed out/i.test(line)&&!/key|pass|token|secret|credential|private/i.test(line));
+            console.error(failures.slice(-10).map(line=>line.slice(0,240)).join("\n"));
+          }
+        } finally {
+          if (docker("inspect","--format","{{.Name}}",id) === "/"+name) docker("rm","--volumes",id);
+        }
         console.log("Stopped disposable GitLab fixture.");
       }
     } finally { await rm(dir, { recursive: true, force: true }); }

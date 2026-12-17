@@ -66,7 +66,7 @@ async function inspectLargeSnapshot(fromExtension) {
 }
 
 async function inspectGroupPicker(store) {
-  const { showInputBox, createQuickPick, showInformationMessage, showErrorMessage } = vscode.window;
+  const { showWarningMessage, showInputBox, createQuickPick, showInformationMessage, showErrorMessage } = vscode.window;
   const prompts = [], requests = [];
   const token = "fixture-token";
   let inputToken = token, info, error;
@@ -93,6 +93,7 @@ async function inspectGroupPicker(store) {
     assert.ok(predicate(), "expected the native GitLab group picker to update");
   };
   try {
+    vscode.window.showWarningMessage=async (message,opts,choice)=>{assert.match(message,/HTTP/);assert.ok(opts.modal);return choice;};
     // Keep the native picker and the command. Supply test credentials without using the clipboard.
     vscode.window.showInputBox = async options => {
       prompts.push(options);
@@ -112,6 +113,12 @@ async function inspectGroupPicker(store) {
     await vscode.commands.executeCommand("workbench.action.acceptSelectedQuickOpenItem");
     await waitFor(() => requests.includes("/api/v4/groups/9/projects"));
     assert.notEqual(await login, false);
+    const settingsTabs=()=>vscode.window.tabGroups.all.flatMap(group=>group.tabs).filter(tab=>tab.input instanceof vscode.TabInputWebview&&tab.input.viewType.endsWith("symphony.settings"));
+    await vscode.commands.executeCommand("symphony.workspaceSettings");
+    await waitFor(()=>settingsTabs().length===1);
+    await vscode.commands.executeCommand("symphony.templates");
+    assert.equal(settingsTabs().length,1);
+    await vscode.window.tabGroups.close(settingsTabs());
     const previous = await store.connection();
     assert.deepEqual(previous.group, nested);
     assert.ok(!JSON.stringify(previous).includes(token));
@@ -136,7 +143,7 @@ async function inspectGroupPicker(store) {
     assert.deepEqual(await store.connection(), previous, "empty results and invalid credentials do not replace the connection");
   } finally {
     picker?.dispose();
-    Object.assign(vscode.window, { showInputBox, createQuickPick, showInformationMessage, showErrorMessage });
+    Object.assign(vscode.window, { showWarningMessage,showInputBox, createQuickPick, showInformationMessage, showErrorMessage });
     await new Promise(resolve => server.close(resolve));
     if (await store.connection()) { await vscode.commands.executeCommand("symphony.disconnect"); }
   }
@@ -173,6 +180,7 @@ async function inspectPublication(extension) {
   const saved = {};
   let writes = 0, validations = 0, lastDiagnostic, requested = false;
   const overrides = {
+    workspace() { return session; },
     view() { return view; },
     redact(message) { lastDiagnostic ??= message; return message; },
     async visibleIssue() {
@@ -211,6 +219,37 @@ async function inspectPublication(extension) {
     assert.equal(await vscode.commands.executeCommand("symphony.confirmPublish"), false);
     assert.equal(validations, 1);
     assert.equal(writes, 0);
+    await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    const fs=require("node:fs/promises");
+    const dir=await fs.realpath(await fs.mkdtemp(path.join(process.env.SYMPHONY_EXTENSION_TEST_PROFILE,"editor-")));
+    const name="測試.txt",target=path.join(dir,name),codec=fromExtension("encoding");
+    await fs.writeFile(target,codec.encode("繁體中文\r\n第二行","utf16le",true));
+    session.prefs=fromExtension("workflow").defaults();
+    session.runs=new Map();
+    session.conversations=new Map([[issue.key,{messages:[]}]]);
+    session.busyIssues=new Set();
+    record.checkout={path:dir,id:"fixture"};
+    record.job.phase="editing";
+    session.git.existing=async()=>record.checkout;
+    const ref={kind:"issue",issue,revision:actionRevision(view,issue.key)};
+    await vscode.commands.executeCommand("symphony.task",ref);
+    const tasks=()=>vscode.window.tabGroups.all.flatMap(group=>group.tabs).filter(tab=>tab.input instanceof vscode.TabInputWebview&&tab.input.viewType.endsWith("symphony.task"));
+    for(let n=0;n<100&&!tasks().length;n++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(tasks().length,1);
+    await vscode.commands.executeCommand("symphony.task",ref);
+    assert.equal(tasks().length,1);
+    await vscode.window.tabGroups.close(tasks());
+    const pick=vscode.window.showQuickPick;
+    try {
+      vscode.window.showQuickPick=async rows=>rows.find(r=>r.name===name);
+      assert.notEqual(await vscode.commands.executeCommand("symphony.browse",ref),false);
+    } finally {vscode.window.showQuickPick=pick;}
+    const active=vscode.window.activeTextEditor;
+    assert.equal(active.document.uri.scheme,"symphony-edit");
+    assert.equal(active.document.getText(),"繁體中文\r\n第二行");
+    await active.edit(e=>e.insert(new vscode.Position(0,0),"新增"));
+    assert.ok(await active.document.save());
+    assert.deepEqual(await fs.readFile(target),codec.encode("新增繁體中文\r\n第二行","utf16le",true));
     await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
   } finally { Object.assign(proto, saved); }
 }

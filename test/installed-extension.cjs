@@ -12,6 +12,8 @@ exports.run = async () => {
   await extension.activate();
   const commands = await vscode.commands.getCommands();
   for (const name of ["start", "stop", "retry", "review", "publish", "confirmPublish", "reconcile",
+    "task","dispatch","takeOver","capture","interrupt","workspaceSettings","projects","templates","checkCodex","filterReady",
+    "worktrees","restoreTask","deleteTask","lineFeedback","reviewEncoding","convert","browse","terminal","changes","history","switchWorkspace",
     "selectExecutionRoot", "resetExecutionRoot"]) {
     assert.ok(commands.includes(`symphony.${name}`), `${name} is registered`);
   }
@@ -23,9 +25,16 @@ exports.run = async () => {
   assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
   assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const root = extension.extensionUri.fsPath;
-  assert.equal(extension.packageJSON.version, "0.1.5");
+  assert.equal(extension.packageJSON.version, "0.2.0");
   const files = await fs.readdir(path.join(root, "dist"));
-  assert.ok(files.includes("core.js"));
+  for(const name of ["core","agent","tasks","workbench","editor","workflow","encoding","vendor"])assert.ok(files.includes(name+".js"));
+  for(const asset of ["studio.js","studio.css"])await fs.access(path.join(root,"media",asset));
+  const flows=require(path.join(root,"dist","workflow.js"));
+  const prefs=flows.defaults();
+  flows.validate(prefs);
+  assert.equal(flows.resolveWorkflow(prefs,{projectId:7,key:"7:1",iid:1,title:"中文",labels:[]},"team/a",undefined,"{{ issue.title }}").text,"中文");
+  const encoding=require(path.join(root,"dist","encoding.js"));
+  assert.equal(encoding.decode(encoding.encode("測試","cp950",false)).text,"測試");
   assert.ok(files.every(name => name.endsWith(".js") && !/wasm|symphony_core/i.test(name)), "only compiled host modules");
   assert.equal(files.some(name => /sdlc|final-review|runtime\.js|build-broker|delivery\.js|artifacts\.js/i.test(name)), false);
   const { workflowBody } = require(path.join(root, "dist", "codex.js"));

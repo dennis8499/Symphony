@@ -21,12 +21,14 @@ export interface MergeRequest {
   target_branch: string;
   sha: string | null;
   draft: boolean;
+  merged_at?: string | null;
   state: string;
 }
 
 export interface Snapshot {
   group: Group;
   projects: Map<number, Project>;
+  available?: Map<number,Project>;
   reconciliationProjects: Map<number, ReadableProject>;
   issues: Map<string, IssueSummary>;
 }
@@ -225,7 +227,7 @@ export class GitLab {
     return group;
   }
 
-  async snapshot(groupId: number, userId: number, signal: AbortSignal): Promise<Snapshot> {
+  async snapshot(groupId: number, userId: number, signal: AbortSignal, selected?: number[]): Promise<Snapshot> {
     const group = await this.group(groupId, signal);
     const readable = new Map<number, ReadableProject>();
     const visible = new Map<number, Project>();
@@ -241,6 +243,11 @@ export class GitLab {
       for (const project of batch.readable) { readable.set(project.id, project); }
       for (const project of batch.eligible) { visible.set(project.id, project); }
       if (performance.now() - sliceStart >= 8) { await yieldTurn(); }
+    }
+    const available = new Map(visible);
+    if (selected) {
+      const ids = new Set(selected);
+      for(const id of visible.keys()) if(!ids.has(id)) visible.delete(id);
     }
     const assigned = new Map<string, IssueSummary>();
     const queue = [...visible.values()];
@@ -273,7 +280,7 @@ export class GitLab {
     for (const project of visible.values()) {
       for (const issue of results.get(project.id) ?? []) { assigned.set(issue.key, issue); }
     }
-    return { group, projects: visible, reconciliationProjects: readable, issues: assigned };
+    return { group, available, projects: visible, reconciliationProjects: readable, issues: assigned };
   }
 
   async verifyReconciliationProject(groupId: number, projectId: number, signal: AbortSignal): Promise<ReadableProject> {
@@ -289,6 +296,10 @@ export class GitLab {
     const { data: rawProject } = await this.request<unknown>(`projects/${projectId}`, signal);
     const project = projects(group.full_path, [rawProject]).find((entry) => entry.id === projectId);
     if (!project) { throw new Error("The project is outside the active Group or issues are disabled."); }
+    const raw=rawProject as {repository_access_level?:string;permissions?:{project_access?:{access_level:number};group_access?:{access_level:number}}};
+    if(raw.permissions||raw.repository_access_level==="disabled") {
+      project.canDispatch=raw.repository_access_level!=="disabled"&&Math.max(raw.permissions?.project_access?.access_level??0,raw.permissions?.group_access?.access_level??0)>=30;
+    }
     return project;
   }
 
@@ -306,6 +317,19 @@ export class GitLab {
     const { data } = await this.request<unknown>(`projects/${issue.projectId}/issues/${issue.iid}`, signal, {},
       ready ? { add_labels: readyLabel } : { remove_labels: readyLabel }, "PUT");
     return issues(userId, issue.projectId, [data]).find((entry) => entry.iid === issue.iid);
+  }
+
+  async branches(projectId:number, signal:AbortSignal) {
+    const result:string[]=[];
+    for await(const page of this.pages<{name:string}>(`projects/${projectId}/repository/branches`,signal,{})) {
+      for(const branch of page) if(typeof branch.name==="string" && branch.name) result.push(branch.name);
+    }
+    return result;
+  }
+  async mergeRequest(projectId:number,iid:number,signal:AbortSignal) {
+    const item = (await this.request<MergeRequest>(`projects/${projectId}/merge_requests/${iid}`,signal)).data;
+    if(item.iid!==iid || item.source_project_id!==projectId || item.target_project_id!==projectId) throw new Error("MR 專案不符。");
+    return item;
   }
 
   async branch(projectId: number, branch: string, signal: AbortSignal): Promise<string | undefined> {
@@ -348,10 +372,10 @@ export class GitLab {
   }
 
   async createDraft(projectId: number, source: string, target: string, issue: Issue,
-    signal: AbortSignal): Promise<MergeRequest> {
-    const title = Array.from(`Draft: ${issue.title.replace(/[\r\n]+/g, " ").trim()}`).slice(0, 255).join("");
+    signal: AbortSignal, fields?:{title:string; description:string}): Promise<MergeRequest> {
+    const title = Array.from(`Draft: ${(fields?.title ?? issue.title).replace(/[\r\n]+/g, " ").trim()}`).slice(0, 255).join("");
     const { data } = await this.request<MergeRequest>(`projects/${projectId}/merge_requests`, signal, {},
-      { source_branch: source, target_branch: target, title, description: `Related issue #${issue.iid}` });
+      { source_branch: source, target_branch: target, title, description: fields?.description ?? `Related issue #${issue.iid}` });
     return data;
   }
 }

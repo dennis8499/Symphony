@@ -46,7 +46,7 @@ async function main() {
   };
   try {
     for (const file of ["package.json", "README.md", "WORKFLOW.md", "LICENSE", "NOTICE", ".vscodeignore",
-      "media/dashboard.css", "media/dashboard.js", "media/symphony.svg"]) await copy(file);
+      "media/dashboard.css", "media/dashboard.js", "media/studio.js","media/studio.css", "media/symphony.svg"]) await copy(file);
     const sources = await fs.readdir(path.join(root, "src"), { withFileTypes: true });
     for (const source of sources) {
       if (source.isDirectory() || source.isSymbolicLink()) throw new Error("Review the packaging rules for nested host sources.");

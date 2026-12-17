@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server } from "node:net";
 import path from "node:path";
+import type { Secrets } from "./controller";
 import type { Job } from "./core";
 import type { Checkout, Review } from "./git";
 import type { GitLabUser, Group } from "./gitlab";
@@ -9,6 +10,20 @@ import type { Publication } from "./publish";
 export interface Connection { url: string; user: GitLabUser; group: Group; enabled: boolean; revision?: string; }
 export interface RunRecord {
   revision?: number;
+  target?: string;
+  manual?: boolean;
+  manualOnly?: boolean;
+  projectPath?: string;
+  groupId?: number;
+  started?: number;
+  tokens?: number;
+  pushed?: boolean;
+  mergedAt?: number;
+  cleaned?: boolean;
+  restored?: boolean;
+  deleting?: boolean;
+  hookPending?: boolean;
+  legacy?: boolean;
   job: Job;
   checkout?: Checkout;
   review?: Review;
@@ -32,10 +47,10 @@ export function accountKey(connection: Pick<Connection, "url" | "user">): string
 
 export class Store {
   private writes = Promise.resolve();
-  // Keep the management lock shared across versions. Runs, leases and checkouts
-  // belong to this generation of the runner and must never resume older work.
+  // Locks span upgrades. Read v2 as a backup, never rewrite its task records.
+  private guardWrites = Promise.resolve();
   private readonly stateRoot: string;
-  constructor(readonly root: string) { this.stateRoot = path.join(root, "v2"); }
+  constructor(readonly root: string) { this.stateRoot = path.join(root, "v3"); }
 
   private async read<T>(file: string, fallback: T): Promise<T> {
     try { return JSON.parse(await readFile(file, "utf8")) as T; }
@@ -65,7 +80,8 @@ export class Store {
     const current = await this.read<Connection | null | undefined>(path.join(this.stateRoot, "connection.json"), undefined);
     if (current !== undefined) { return current; }
     // Reuse the existing GitLab identity, never its automatic dispatch switch.
-    const previous = await this.read<Connection | null>(path.join(this.root, "connection.json"), null);
+    const old = await this.read<Connection | null | undefined>(path.join(this.root, "v2", "connection.json"), undefined);
+    const previous = old === undefined ? await this.read<Connection | null>(path.join(this.root, "connection.json"), null) : old;
     return previous && { ...previous, enabled: false };
   }
   saveConnection(connection: Connection | null): Promise<void> { return this.write(path.join(this.stateRoot, "connection.json"), connection); }
@@ -74,26 +90,77 @@ export class Store {
     return path.join(this.stateRoot, "accounts", account);
   }
   account(connection: Connection): string { return this.accountDirectory(accountKey(connection)); }
-  records(connection: Connection): Promise<Records> { return this.read(path.join(this.account(connection), "runs.json"), {}); }
+  records(connection: Connection): Promise<Records> { return this.recordsForAccount(accountKey(connection)); }
   saveRecords(connection: Connection, records: Records): Promise<void> { return this.write(path.join(this.account(connection), "runs.json"), records); }
-  recordsForAccount(account: string): Promise<Records> {
-    return this.read(path.join(this.accountDirectory(account), "runs.json"), {});
+  async recordsForAccount(account: string): Promise<Records> {
+    const current = await this.read<Records | undefined>(path.join(this.accountDirectory(account), "runs.json"), undefined);
+    if (current) return current;
+    const old = await this.read<Records>(path.join(this.root, "v2", "accounts", account, "runs.json"), {});
+    for (const record of Object.values(old)) {
+      record.legacy = true;
+      if (["queued","retryWaiting"].includes(record.job.phase)) record.job.phase = "paused";
+    }
+    return old;
   }
   saveRecordsForAccount(account: string, records: Records): Promise<void> {
     return this.write(path.join(this.accountDirectory(account), "runs.json"), records);
   }
-  async runGuard(): Promise<RunGuard | null> {
-    const guard = await this.read<RunGuard | null>(path.join(this.stateRoot, "run-guard.json"), null);
-    if (guard && (!/^[a-f0-9-]{36}$/.test(guard.id) || !/^[a-f0-9]{64}$/.test(guard.account) ||
-      !/^\d+:\d+$/.test(guard.issue))) { throw new Error("Could not read Symphony local state."); }
-    const snapshot = guard?.snapshot;
-    if (snapshot !== undefined && (!snapshot || typeof snapshot.checkout !== "string" ||
-        !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0)) {
-      throw new Error("無法讀取審查快照的復原紀錄，請核對本機備份。");
+  async runGuards(): Promise<RunGuard[]> {
+    const saved = await this.read<RunGuard[] | undefined>(path.join(this.stateRoot,"guards.json"), undefined);
+    const old = saved ? null : await this.read<RunGuard | null>(path.join(this.root,"v2","run-guard.json"), null);
+    const guards = saved ?? (old ? [old] : []);
+    for (const g of guards) {
+      if (!g || !/^[a-f0-9-]{36}$/.test(g.id) || !/^[a-f0-9]{64}$/.test(g.account) || !/^\d+:\d+$/.test(g.issue) ||
+          (g.snapshot !== undefined && (!g.snapshot || typeof g.snapshot.checkout !== "string" ||
+          !Number.isSafeInteger(g.snapshot.revision) || g.snapshot.revision < 0))) throw new Error("無法讀取任務復原紀錄。");
     }
-    return guard;
+    return guards;
   }
-  saveRunGuard(guard: RunGuard | null): Promise<void> { return this.write(path.join(this.stateRoot, "run-guard.json"), guard); }
+  async runGuard(): Promise<RunGuard | null> { return (await this.runGuards())[0] ?? null; }
+  saveRunGuard(guard: RunGuard | null, completedId?: string): Promise<void> {
+    const saving = this.guardWrites.then(async () => {
+      const guards = (await this.runGuards()).filter(g => g.id !== (guard?.id ?? completedId));
+      if (guard) guards.push(guard);
+      await this.write(path.join(this.stateRoot,"guards.json"), guard || completedId ? guards : []);
+    });
+    this.guardWrites = saving.catch(() => {});
+    return saving;
+  }
+
+  private key?: Promise<Buffer>;
+  private encryptionKey(secrets: Secrets, create: boolean): Promise<Buffer> {
+    this.key ??= (async () => {
+      const name = "symphony.encryption.v3";
+      let raw = await secrets.get(name);
+      if (!raw && create) { raw = randomBytes(32).toString("base64"); await secrets.store(name, raw); }
+      if (!raw || Buffer.from(raw,"base64").length !== 32) throw new Error("找不到本機加密金鑰。請還原 VS Code 設定檔。");
+      return Buffer.from(raw,"base64");
+    })().catch(error => { this.key = undefined; throw error; });
+    return this.key;
+  }
+  private privatePath(connection: Connection, key: string) {
+    if (!/^(settings-\d+(?:-[a-f0-9]{24})?|task-\d+-\d+)$/.test(key)) throw new Error("無效的儲存識別碼。");
+    return path.join(this.account(connection), key + ".enc");
+  }
+  async loadPrivate<T>(secrets: Secrets, c: Connection, name: string, fallback: T): Promise<T> {
+    const entry = await this.read<string | null>(this.privatePath(c,name), null);
+    if (entry === null) return fallback;
+    const data = Buffer.from(entry,"base64");
+    const d = createDecipheriv("aes-256-gcm",await this.encryptionKey(secrets,false),data.subarray(0,12));
+    d.setAAD(Buffer.from(accountKey(c)+name));
+    d.setAuthTag(data.subarray(12,28));
+    return JSON.parse(Buffer.concat([d.update(data.subarray(28)),d.final()]).toString("utf8"));
+  }
+  async savePrivate(secrets: Secrets,c: Connection,name: string,value: unknown) {
+    const iv = randomBytes(12);
+    const enc = createCipheriv("aes-256-gcm",await this.encryptionKey(secrets,true),iv);
+    enc.setAAD(Buffer.from(accountKey(c)+name));
+    const data = Buffer.concat([enc.update(JSON.stringify(value),"utf8"),enc.final()]);
+    await this.write(this.privatePath(c,name),Buffer.concat([iv,enc.getAuthTag(),data]).toString("base64"));
+  }
+  async deletePrivate(c: Connection,name: string) {
+    await unlink(this.privatePath(c,name)).catch(e => { if(e.code !== "ENOENT") throw e; });
+  }
   async managerInfo(): Promise<ManagerInfo | null> {
     const info = await this.read<ManagerInfo | null>(path.join(this.root, "manager.json"), null);
     if (info && !/^[a-f0-9-]{36}$/.test(info.id)) { throw new Error("Could not read Symphony local state."); }

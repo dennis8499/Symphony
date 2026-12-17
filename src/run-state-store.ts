@@ -57,6 +57,17 @@ export class RunStateStore {
     });
   }
 
+  forget(session:Session,key:string):Promise<void>{
+    return this.enqueue(async()=>{
+      if(this.failed) throw new Error("請先完成復原。");
+      const records={...session.records};
+      records[key]={manualOnly:true,revision:(records[key]?.revision??0)+1,job:{phase:"paused",message:"等待手動派工",attempts:0,retryAt:null}};
+      await this.store.saveRecords(session.connection,records);
+      session.records[key]=records[key];
+      session.conversations.delete(key);
+    });
+  }
+
   move(session: Session, key: string, event: JobEvent | JobEvent[], extra: RecordPatch = {}): Promise<void> {
     return this.enqueue(async () => {
       const old = session.records[key];

@@ -28,6 +28,13 @@ async function main() {
         assert.ok(html.includes('class="current-indicator">執行中<'));
         assert.match(body, /data-retry="true"/);
       }
+      const studio = pathToFileURL(path.resolve(__dirname, "../test/studio.fixture.html"));
+      const ui=execFileSync(chrome,[...args,studio.href+"?probe"+extra],
+        {encoding:"utf8",windowsHide:true,timeout:45000,stdio:["ignore","pipe","pipe"]});
+      const result=ui.match(/<body[^>]*>/)?.[0]??"";
+      console.log(width,theme,result);
+      assert.doesNotMatch(result,/data-error/);
+      assert.match(result,/data-studio="passed"/);
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 4 }); }
   }
 }

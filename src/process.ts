@@ -5,7 +5,7 @@ export class CommandError extends Error {
 }
 
 export function childEnvironment(): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GIT_|GITLAB_|GLAB_|GL_TOKEN$|SSH_AUTH_SOCK$|SSH_AGENT_PID$|GH_TOKEN$|GITHUB_TOKEN$|VSCODE_IPC_HOOK)/i.test(name)));
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT|GLAB_|GL_|SSH_AUTH_SOCK$|SSH_AGENT_PID$|VSCODE_IPC_HOOK)|TOKEN/i.test(name)));
 }
 
 export async function command(executable: string, args: string[], options: {

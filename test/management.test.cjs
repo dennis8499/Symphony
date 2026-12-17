@@ -1217,6 +1217,7 @@ test("overlapping recovery requests cannot overwrite a newly reserved run", asyn
   await stores[0].saveRunGuard(guard);
   first.recovery = guard;
   first.session.connection.enabled = true;
+  first.session.prefs.projects[issue.projectId]={auto:true};
   const entered = deferred(), finish = deferred();
   const load = stores[0].recordsForAccount.bind(stores[0]);
   const read = t.mock.method(stores[0], "recordsForAccount", async (id) => {
@@ -1384,4 +1385,39 @@ test("T07 publication re-reads checkout metadata immediately before the remote w
   await assert.rejects(publish(), /審查/);
   assert.equal(replaced, true);
   assert.deepEqual([state.pushes, state.posts], [0, 0]);
+});
+
+test("T63 manual queue fills a freed slot while automatic dispatch is off and stopping fences pending work",async t=>{
+  const {first}=await fixture(t,true);
+  const s=first.workspace();
+  const other={...issue,iid:2,key:"8:2"};
+  const third={...issue,iid:3,key:"8:3"};
+  s.snapshot.issues.set(other.key,other);
+  s.snapshot.issues.set(third.key,third);
+  s.prefs.max=1;
+  const launches=[];
+  const start=[deferred(),deferred()];
+  const finish=deferred();
+  t.mock.method(first,"runIssue",async (session,item,signal)=>{
+    launches.push(item.key);
+    await first.move(session,item.key,{type:"start"});
+    start[launches.length-1]?.resolve();
+    if(item.key===issue.key)await finish.promise;
+    else if(!signal.aborted)await new Promise(resolve=>signal.addEventListener("abort",resolve,{once:true}));
+    await first.move(session,item.key,{type:signal.aborted?"interrupt":"noChanges"});
+  });
+  assert.equal(s.connection.enabled,false);
+  await first.enqueue(issue.key,"main","manual");
+  await start[0].promise;
+  await first.enqueue(other.key,"main","also manual");
+  await first.enqueue(third.key,"main","pending");
+  assert.deepEqual(launches,[issue.key]);
+  assert.equal(s.records[other.key].job.phase,"queued");
+  finish.resolve();
+  await start[1].promise;
+  await first.setEnabled(false);
+  assert.deepEqual(launches,[issue.key,other.key]);
+  assert.equal(s.runs.size,0);
+  assert.equal(s.records[other.key].job.phase,"paused");
+  assert.equal(s.records[third.key].job.phase,"paused");
 });

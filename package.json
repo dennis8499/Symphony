@@ -1,8 +1,8 @@
 {
   "name": "symphony-gitlab",
   "displayName": "Symphony for GitLab",
-  "description": "讓 Codex 處理 GitLab Issue，審查變更後發布草稿合併請求。",
-  "version": "0.1.5",
+  "description": "在 VS Code 管理 GitLab Issues 與並行 Codex 任務，接手編輯、審查及發布草稿 MR。",
+  "version": "0.2.0",
   "publisher": "symphony-local",
   "license": "Apache-2.0",
   "engines": {
@@ -31,12 +31,12 @@
   },
   "scripts": {
     "build:host": "tsc -p tsconfig.json --noEmitOnError",
-    "build": "npm run build:host",
+    "build": "npm run build:host && esbuild src/vendor.ts --bundle --platform=node --format=cjs --target=node20 --legal-comments=inline --outfile=dist/vendor.js",
     "test": "npm run build && npm run test:host",
     "verify": "npm test && npm run benchmark:sync && npm run benchmark:core",
     "benchmark:core": "node scripts/benchmark-core.cjs",
     "benchmark:sync": "node scripts/benchmark-sync.cjs",
-    "test:host": "node --test test/core.test.cjs test/snapshot.test.cjs test/host.test.cjs test/management.test.cjs",
+    "test:host": "node --test test/core.test.cjs test/snapshot.test.cjs test/host.test.cjs test/management.test.cjs test/features.test.cjs",
     "test:dashboard": "node scripts/test-dashboard.cjs",
     "test:extension": "node scripts/test-extension.cjs",
     "test:vsix": "node scripts/test-vsix.cjs",
@@ -183,6 +183,132 @@
         "command": "symphony.unmarkReady",
         "title": "移除待派送標籤",
         "category": "Symphony"
+      },
+      {
+        "command": "symphony.task",
+        "title": "開啟任務",
+        "category": "Symphony",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "symphony.dispatch",
+        "title": "手動派工",
+        "category": "Symphony",
+        "icon": "$(play)"
+      },
+      {
+        "command": "symphony.interrupt",
+        "title": "中斷任務",
+        "category": "Symphony",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "symphony.takeOver",
+        "title": "接手編輯",
+        "category": "Symphony",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "symphony.capture",
+        "title": "建立審查版本",
+        "category": "Symphony",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "symphony.workspaceSettings",
+        "title": "工作區設定",
+        "category": "Symphony",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "symphony.projects",
+        "title": "選擇專案",
+        "category": "Symphony",
+        "icon": "$(repo)"
+      },
+      {
+        "command": "symphony.filterReady",
+        "title": "切換僅顯示待派送 Issue",
+        "category": "Symphony",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "symphony.templates",
+        "title": "管理工作流程與 Skills",
+        "category": "Symphony",
+        "icon": "$(library)"
+      },
+      {
+        "command": "symphony.checkCodex",
+        "title": "檢查 Codex 環境",
+        "category": "Symphony",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "symphony.worktrees",
+        "title": "掃描與清理 Worktrees",
+        "category": "Symphony",
+        "icon": "$(list-selection)"
+      },
+      {
+        "command": "symphony.restoreTask",
+        "title": "重建工作目錄",
+        "category": "Symphony",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "symphony.deleteTask",
+        "title": "刪除本機任務",
+        "category": "Symphony",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "symphony.lineFeedback",
+        "title": "針對目前行回饋 Codex",
+        "category": "Symphony",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "symphony.reviewEncoding",
+        "title": "指定編碼審查差異",
+        "category": "Symphony",
+        "icon": "$(symbol-string)"
+      },
+      {
+        "command": "symphony.convert",
+        "title": "轉存目前任務檔案為 UTF-8",
+        "category": "Symphony",
+        "icon": "$(save-as)"
+      },
+      {
+        "command": "symphony.browse",
+        "title": "瀏覽任務檔案",
+        "category": "Symphony",
+        "icon": "$(files)"
+      },
+      {
+        "command": "symphony.terminal",
+        "title": "開啟任務終端機",
+        "category": "Symphony",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "symphony.changes",
+        "title": "工作目錄變更",
+        "category": "Symphony",
+        "icon": "$(source-control)"
+      },
+      {
+        "command": "symphony.history",
+        "title": "檢視歷史審查",
+        "category": "Symphony",
+        "icon": "$(history)"
+      },
+      {
+        "command": "symphony.switchWorkspace",
+        "title": "切換工作區",
+        "category": "Symphony",
+        "icon": "$(folder-opened)"
       }
     ],
     "configuration": {
@@ -220,9 +346,33 @@
     "views": {
       "symphony": [
         {
+          "id": "symphony.workspace",
+          "name": "工作區"
+        },
+        {
           "id": "symphony.issues",
           "name": "我的 Issue",
           "icon": "media/symphony.svg"
+        },
+        {
+          "id": "symphony.tasks",
+          "name": "執行中與待處理",
+          "visibility": "visible"
+        },
+        {
+          "id": "symphony.reviews",
+          "name": "待審查與發布",
+          "visibility": "visible"
+        },
+        {
+          "id": "symphony.worktrees",
+          "name": "Worktrees",
+          "visibility": "collapsed"
+        },
+        {
+          "id": "symphony.library",
+          "name": "工作流程與 Skills",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -269,6 +419,16 @@
           "command": "symphony.confirmPublish",
           "when": "resourceScheme == symphony-review && resourceFilename == publish-summary.txt && symphony.owner && symphony.trusted && !symphony.recovering",
           "group": "navigation@1"
+        },
+        {
+          "command": "symphony.lineFeedback",
+          "when": "resourceScheme == symphony-review && resourceFilename != publish-summary.txt && symphony.owner",
+          "group": "navigation@1"
+        },
+        {
+          "command": "symphony.convert",
+          "when": "resourceScheme == symphony-edit",
+          "group": "navigation@2"
         }
       ],
       "commandPalette": [
@@ -347,6 +507,31 @@
           "command": "symphony.settings",
           "when": "view == symphony.issues",
           "group": "connection@4"
+        },
+        {
+          "command": "symphony.workspaceSettings",
+          "when": "view == symphony.workspace && symphony.owner && symphony.session && symphony.trusted",
+          "group": "navigation@1"
+        },
+        {
+          "command": "symphony.projects",
+          "when": "view == symphony.workspace && symphony.owner && symphony.session && symphony.trusted",
+          "group": "navigation@2"
+        },
+        {
+          "command": "symphony.filterReady",
+          "when": "view == symphony.issues && symphony.owner && symphony.session && symphony.trusted",
+          "group": "navigation@4"
+        },
+        {
+          "command": "symphony.worktrees",
+          "when": "view == symphony.worktrees && symphony.owner && symphony.session && symphony.trusted",
+          "group": "navigation@1"
+        },
+        {
+          "command": "symphony.templates",
+          "when": "view == symphony.library && symphony.owner && symphony.session && symphony.trusted",
+          "group": "navigation@1"
         }
       ],
       "view/item/context": [
@@ -399,6 +584,51 @@
           "command": "symphony.openIssue",
           "when": "view == symphony.issues && viewItem =~ /(^|:)openIssue(:|$)/",
           "group": "2_gitlab"
+        },
+        {
+          "command": "symphony.dispatch",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)dispatch(:|$)/",
+          "group": "inline@0"
+        },
+        {
+          "command": "symphony.task",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)task(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.interrupt",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)interrupt(:|$)/",
+          "group": "inline@0"
+        },
+        {
+          "command": "symphony.deleteTask",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)deleteTask(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.restoreTask",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)restoreTask(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.takeOver",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)takeOver(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.capture",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)capture(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.browse",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)browse(:|$)/",
+          "group": "4_task"
+        },
+        {
+          "command": "symphony.history",
+          "when": "view =~ /^symphony[.]/ && viewItem =~ /(^|:)history(:|$)/",
+          "group": "4_task"
         }
       ]
     }
@@ -407,6 +637,13 @@
     "@types/node": "22.20.8",
     "@types/vscode": "1.100.0",
     "@vscode/vsce": "3.9.2",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "iconv-lite": "0.7.3",
+    "liquidjs": "10.31.0",
+    "smol-toml": "1.9.1",
+    "yaml": "2.9.1"
   }
 }

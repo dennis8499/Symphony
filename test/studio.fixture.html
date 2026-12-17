@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="../media/studio.css" />
+    <style>
+      :root {
+        --vscode-font-size: 14px;
+        --vscode-font-family: Arial;
+        --vscode-focusBorder: blue;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="root"></main>
+    <div id="notice" role="status"></div>
+    <script>
+      const sent = [];
+      function acquireVsCodeApi() {
+        return { postMessage: (p) => sent.push(structuredClone(p)) };
+      }
+      window.onerror = (msg, s, n) => {
+        document.body.dataset.error = msg + " at " + n;
+      };
+      if (location.search.includes("zoom")) document.body.style.zoom = "2";
+      if (location.search.includes("highContrast")) document.body.className = "vscode-high-contrast";
+    </script>
+    <script src="../media/studio.js"></script>
+    <script>
+      const danger = "<img src=x onerror=alert(1)>";
+      const check = (ok, why) => {
+        if (!ok) throw Error(why);
+      };
+      const emit = (type, data) => window.dispatchEvent(new MessageEvent("message", { data: { type, data } }));
+      const click = (t) => {
+        const b = [...document.querySelectorAll("button")].find((e) => e.textContent === t);
+        check(b, "missing " + t);
+        b.click();
+      };
+      const verify = (title) => {
+        check(
+          document.documentElement.scrollWidth <= window.innerWidth + 1,
+          "overflow " + title + " " + document.documentElement.scrollWidth,
+        );
+        check(!document.querySelector("img"), "xss");
+      };
+      check(sent[0].type === "ready", "did not initialize");
+      const prefs = {
+        projects: {},
+        rules: [],
+        templates: [],
+        max: 3,
+        perProject: 1,
+        days: 7,
+        poll: 30,
+        autoClean: false,
+      };
+      const builtins = ["workflow", "skill"].map((kind) => ({
+        kind,
+        name: "symphony-bugfix",
+        builtin: true,
+        version: 1,
+        text: "---\nname: symphony-bugfix\ndescription: test\n---\nHello",
+      }));
+      emit("settings", {
+        prefs,
+        group: danger,
+        revision: 1,
+        builtins,
+        projects: [{ path: "group/" + "x".repeat(120), id: 7 }],
+        presets: {
+          restricted: { mode: "restricted", write: true },
+          development: { mode: "development", network: true },
+        },
+      });
+      verify("general");
+      const scope = document.querySelector("select");
+      scope.value = "7";
+      scope.dispatchEvent(new Event("change"));
+      click("Codex 執行環境");
+      click("完整開發");
+      verify("agent");
+      click("範本與 Skills");
+      const input = document.querySelector("input");
+      input.value = "new-template";
+      input.dispatchEvent(new Event("input"));
+      click("建立副本");
+      check(!document.querySelector("textarea").readOnly, "template copy");
+      verify("templates");
+      click("以表單編輯");
+      const form = sent.at(-1);
+      emit("templateForm", {
+        kind: form.kind,
+        name: form.name,
+        original: form.text,
+        content: { turns: 3, timeout: 1000, body: "Hello" },
+      });
+      verify("form");
+      click("套用到草稿");
+      check(sent.at(-1).values.body === "Hello", "structured draft");
+      emit("templateForm", { kind: form.kind, name: form.name, original: form.text, content: "modified" });
+      click("派工規則");
+      click("新增規則");
+      verify("rules");
+      click("工作流程");
+      click("插入範例");
+      click("預覽提示與腳本");
+      check(sent.at(-1).type === "simulate" && sent.at(-1).prefs.rules[0].project === 7, "simulate");
+      verify("workflow");
+      click("環境檢查");
+      emit("report", { identity: danger, revision: 2, tools: [danger], models: [], usage: { percent: 80 } });
+      verify("environment");
+      click("儲存設定");
+      check(sent.at(-1).prefs.projects[7].policy.network && sent.at(-1).revision === 2, "save");
+      const task = {
+        title: danger,
+        project: "team/demo",
+        key: "7:1",
+        status: "待派工",
+        revision: "abc",
+        messages: [],
+        tokens: 10,
+        canSend: true,
+        actions: ["dispatch", "browse", "openIssue", "markReady", "deleteTask"],
+      };
+      emit("task", task);
+      const composer = document.querySelector("textarea");
+      composer.value = "測試";
+      composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }));
+      check(sent.at(-1).type === "send" && sent.at(-1).text === "測試", "keyboard");
+      emit("done", "send");
+      check(!composer.value, "sent");
+      emit("draft", "file:42");
+      task.active = true;
+      task.messages.push({ kind: "delta", text: "a", at: 1 });
+      emit("task", task);
+      task.messages[0].text = danger;
+      task.waiting = { id: "a7", title: "測試核准" };
+      task.canSend = false;
+      emit("task", task);
+      click("檢閱並回覆");
+      check(sent.at(-1).id === "a7" && sent.at(-1).type === "answer", "reply");
+      check(
+        document.querySelectorAll("article").length === 1 && document.querySelector(".body").textContent === danger,
+        "stream",
+      );
+      check(composer.value === "file:42", "draft preserved");
+      verify("conversation");
+      document.body.dataset.studio = "passed";
+    </script>
+  </body>
+</html>

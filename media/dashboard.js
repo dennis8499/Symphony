@@ -15,6 +15,7 @@
   const labels = {
     connect: "連線 GitLab", disconnect: "中斷連線", start: "開始派送", stop: "停止派送", refresh: "重新整理",
     logs: "查看輸出", settings: "設定", markReady: "標記待派送", unmarkReady: "移除待派送標籤", retry: "重試任務",
+    task:"開啟任務",dispatch:"啟動 Codex",workspaceSettings:"工作區設定",filterReady:"切換待派送篩選",
     reconcile: "核對發布結果",
     rebuild: "重建審查", review: "審查變更", publish: "檢視發布摘要", openIssue: "在 GitLab 開啟 Issue",
     openWorkspace: "開啟工作目錄", openMr: "開啟合併請求",
@@ -100,7 +101,7 @@
     card.append(top);
     if (issue.detail) { card.append(el("p", "issue-detail", issue.detail)); }
     const actions = el("div", "issue-actions");
-    const primary = ["review", "reconcile", "rebuild", "publish", "retry", issue.ready ? "unmarkReady" : "markReady"]
+    const primary = ["dispatch","review", "reconcile", "rebuild", "publish", "retry", "task", issue.ready ? "unmarkReady" : "markReady"]
       .filter((action) => issue.actions.includes(action)).slice(0, 3);
     for (const action of primary) { actions.append(button(action, issue.key, { issue: `#${issue.iid} ${issue.title}` })); }
     const other = issue.actions.filter((action) => !primary.includes(action));
@@ -301,6 +302,8 @@
       more.append(menu);
       controls.append(more);
     }
+    if(state.hasSession) controls.append(button("filterReady"));
+    if(state.hasSession&&state.owner&&state.trusted) controls.append(button("workspaceSettings"));
     content.append(controls, executionRoot(state.executionRoot));
 
     const counts = state.counts;
@@ -314,7 +317,15 @@
 
     const running = section("目前任務", "任務會依派送狀態自動更新。");
     const active = state.activeTask;
-    if (active) {
+    if(state.activeTasks?.length){
+      for(const row of state.activeTasks){
+        revisions.set(row.key,row.revision);
+        const task=el("div","current-task");
+        task.append(el("span","current-indicator",row.status),el("strong","current-title","#"+row.iid+" "+row.title),el("span","current-project",row.project));
+        if(row.actions.includes("task")) task.append(button("task",row.key,{focusKey:"running-"+row.key}));
+        running.append(task);
+      }
+    } else if (active) {
       const currentTask = el("div", "current-task");
       currentTask.append(el("span", "current-indicator", "執行中"), el("strong", "current-title", `#${active.iid} ${active.title}`),
         el("span", "current-project", active.project));

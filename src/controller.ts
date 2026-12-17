@@ -1,11 +1,13 @@
+import { Tasks } from "./tasks";
+import type { Preferences } from "./workflow";
 import { IssueRunner } from "./issue-runner";
-import { DispatchCoordinator } from "./dispatch-coordinator";
+import { DispatchCoordinator, TaskScheduler } from "./dispatch-coordinator";
 import { SessionManager, type Session } from "./session-manager";
 import { RunStateStore, type RecordPatch } from "./run-state-store";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { planSnapshot, transition, type Issue, type IssueSummary, type JobEvent, type Project } from "./core";
+import { transition, type Issue, type IssueSummary, type JobEvent, type Project } from "./core";
 import { updateSnapshotIssue } from "./issue-index";
 import { checkoutIdentity, Git, type Checkout, type Review } from "./git";
 import type { ExecutionRoot } from "./execution-root";
@@ -38,6 +40,8 @@ export interface View {
   trusted: boolean;
   lastSync?: number;
   activeIssue?: string;
+  activeKeys?:string[];
+  readyOnly?:boolean;
   busyIssues: string[];
 }
 
@@ -65,6 +69,7 @@ export class Controller {
   private directRelease?: Promise<void>;
   private readonly operations = new Set<Promise<unknown>>();
   readonly reviews: ReviewService;
+  readonly tasks:Tasks;
   private readonly dispatch: DispatchCoordinator;
   private readonly sessions: SessionManager;
   private readonly state: RunStateStore;
@@ -72,6 +77,7 @@ export class Controller {
   private set recovery(value: RunGuard | null) { this.sessions.recovery = value; }
   private get failedWrite() { return this.state.failed; }
   private activityRun?: AbortController;
+  private activitySet="";
   private activityPublication?: Promise<Publication>;
   private activityId = randomUUID();
   private session?: Session;
@@ -89,16 +95,18 @@ export class Controller {
 
   constructor(private readonly store: Store, private readonly secrets: Secrets, private readonly settings: () => Settings,
     private readonly trusted: () => boolean, private readonly changed: () => void, private readonly log: (message: string) => void,
-    private readonly executionRoot: () => ExecutionRoot = () => ({ source: "internal" })) {
-    this.sessions = new SessionManager(store);
+    private readonly executionRoot: () => ExecutionRoot = () => ({ source: "internal" }),scope="") {
+    this.sessions = new SessionManager(store,secrets,scope);
     this.state = new RunStateStore(store, () => { this.schedulePublishRefresh(); changed(); });
-    this.reviews = new ReviewService(this.state);
+    this.tasks=new Tasks(store,secrets,this.state,this.sessions,settings,s=>this.redact(s),changed);
+    this.reviews = new ReviewService(this.state,cwd=>this.tasks.inUse(cwd));
     this.dispatch = new DispatchCoordinator((session) => this.session === session && this.management.owned && this.ownerReady &&
       !this.closed && !this.configuring && !this.draining && !this.recovery && !this.sessions.unsafeStop && !this.failedWrite && this.trusted(),
       changed, (error) => { this.notice = message(error); this.log(this.notice); });
     this.management = new Management(store, secrets, (mode, activity) => this.transfer(mode, activity), () => this.acquired(), () => this.changed());
   }
 
+  readyOnly=false;
   view(): View {
     return { executionRoot: this.executionRoot(), sessionId: this.session?.id, connection: this.connection,
       owner: this.management.owned && this.ownerReady, management: this.draining ? "waiting" : this.managementState,
@@ -106,7 +114,7 @@ export class Controller {
       recoveringCandidate: Boolean(this.recovery?.snapshot),
       records: this.session?.records ?? {}, status: this.notice, hasSession: Boolean(this.session),
       connecting: Boolean(this.configuring), refreshing: Boolean(this.polling), publishing: Boolean(this.session?.publishing), trusted: this.trusted(),
-      lastSync: this.session?.lastSync, activeIssue: this.session?.active?.key,
+      lastSync: this.session?.lastSync, readyOnly:this.readyOnly,activeKeys:[...(this.session?.runs?.keys()??[])], activeIssue: this.session?.active?.key,
       busyIssues: [...(this.session?.busyIssues ?? [])] };
   }
 
@@ -239,7 +247,9 @@ export class Controller {
   private activityToken(): string {
     const running = this.session?.active?.stop;
     const publishing = this.session?.publishing;
-    if (running !== this.activityRun || publishing !== this.activityPublication) {
+    const set=[...(this.session?.runs?.values()??[])].map(r=>r.id).join();
+    if (set!==this.activitySet || running !== this.activityRun || publishing !== this.activityPublication) {
+      this.activitySet=set;
       this.activityRun = running;
       this.activityPublication = publishing;
       this.activityId = randomUUID();
@@ -262,6 +272,11 @@ export class Controller {
     timer.unref();
   }
 
+  private abortAll(reason:string) {
+    const s=this.session;
+    if(s?.runs) for(const task of s.runs.values()) task.stop.abort(new Error(reason));
+    else s?.active?.stop.abort(new Error(reason));
+  }
   private async transfer(mode: TransferMode | "status", expectedActivity?: string): Promise<TransferResult> {
     if (!this.management.owned || this.closed) { return { kind: "notOwner" }; }
     const running = Boolean(this.session?.active);
@@ -275,7 +290,7 @@ export class Controller {
       if (mode === "inspect" && running) {
         return { kind: "busy", running, publishing, ownerId: this.management.instanceId, activity };
       }
-      if (mode === "stop") { this.session?.active?.stop.abort(new Error("為移交管理權而停止任務。")); }
+      if (mode === "stop") { this.abortAll("為移交管理權而停止任務。"); }
       return { kind: "waiting", running, publishing };
     }
     if (mode === "inspect" && (running || publishing)) {
@@ -283,7 +298,7 @@ export class Controller {
     }
     this.draining = true;
     this.session?.pollAbort?.abort(new Error("正在釋放管理權。"));
-    if (mode === "stop") { this.session?.active?.stop.abort(new Error("為移交管理權而停止任務。")); }
+    if (mode === "stop") { this.abortAll("為移交管理權而停止任務。"); }
     this.changed();
     if (mode === "inspect") {
       const release = this.finishRelease();
@@ -321,7 +336,7 @@ export class Controller {
     while (this.operations.size) { await Promise.allSettled([...this.operations]); }
     await this.polling?.catch(() => {});
     const session = this.session;
-    if (session) { await Promise.allSettled([session.active?.done, session.publishing, ...session.labelUpdates.values()]); }
+    if (session) { await Promise.allSettled([session.active?.done,...[...(session.runs?.values()??[])].map(r=>r.done), session.publishing, ...session.labelUpdates.values()]); }
     // Retrying a state write cannot prove that a Codex process actually stopped.
     // A guard left by the runner must survive the transfer until explicit recovery.
     await this.state.retry();
@@ -352,7 +367,7 @@ export class Controller {
 
   private recoveryGit(guard: RunGuard): Git {
     if (this.session && accountKey(this.session.connection) === guard.account) { return this.session.git; }
-    return new Git(path.join(this.store.accountDirectory(guard.account), "workspaces"));
+    return new Git(path.join(this.store.accountDirectory(guard.account), "workspaces"),undefined,false,path.join(this.store.root,"v2","accounts",guard.account,"workspaces"));
   }
 
   private async recoverSnapshot(guard: RunGuard, records: Records): Promise<void> {
@@ -389,9 +404,13 @@ export class Controller {
         const guard = this.recovery;
         if (guard) {
           const records = await this.store.recordsForAccount(guard.account);
-          await this.recoverSnapshot(guard, records);
+          const guards=await this.store.runGuards();
+          for(const current of guards) {
+            if(current.account!==guard.account) throw new Error("復原帳號不符。");
+            await this.recoverSnapshot(current, records);
+          }
           for (const record of Object.values(records)) {
-            if (record.job.phase === "running") {
+            if (record.job.phase === "running" || record.job.phase==="waiting") {
               record.revision = (record.revision ?? 0) + 1;
               record.job = transition(record.job, { type: "runFailed", transient: false, now: Date.now(),
                 message: "任務中斷，未能確認完整審查版本。已保留工作目錄，請檢查後手動重試。" });
@@ -513,7 +532,7 @@ export class Controller {
     this.session = undefined;
     if (session) {
       session.lifetime.abort(new Error("The Symphony session changed."));
-      await Promise.allSettled([session.active?.done, session.publishing, this.polling, ...session.labelUpdates.values()]);
+      await Promise.allSettled([session.active?.done,...[...(session.runs?.values()??[])].map(r=>r.done), session.publishing, this.polling, ...session.labelUpdates.values()]);
       await this.sessions.settled();
       await this.state.settled();
     }
@@ -528,9 +547,18 @@ export class Controller {
     if (enabled) { this.requireTrust(); }
     const session = this.requireSession();
     if (enabled && (this.recovery || this.failedWrite || this.sessions.unsafeStop)) { throw new Error("請先完成復原。"); }
+    if(!enabled) session.stopping=true;
     const saving = this.sessions.setEnabled(session, enabled);
     this.changed();
-    try { await saving; } finally { this.changed(); }
+    try {
+      await saving;
+      if(!enabled) {
+        await Promise.all([...session.runs.values()].map(run=>run.done));
+        for(const [key,record] of Object.entries(session.records)) {
+          if(record.manual && ["queued","retryWaiting"].includes(record.job.phase)) await this.move(session,key,{type:"interrupt"});
+        }
+      }
+    } finally { if(!enabled) session.stopping=false;this.changed(); }
     if (enabled) { await this.refresh(); }
   }
 
@@ -544,6 +572,10 @@ export class Controller {
     const session = this.requireSession();
     if (session.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
     if (!session.snapshot?.issues.get(key)?.ready) { throw new Error("This issue is not eligible for dispatch."); }
+    if(session.records[key]?.manual && !session.records[key]?.legacy) {
+      await this.enqueue(key,session.records[key]?.target,(await this.tasks.data(session,key)).prompt);
+      return;
+    }
     await this.move(session, key, { type: "retry" });
     await this.refresh();
   }
@@ -574,8 +606,8 @@ export class Controller {
       if (this.session !== session) { throw new Error("The Symphony session changed."); }
       if (updated && updated.ready !== ready) { throw new Error("GitLab did not confirm the requested label change."); }
       if (session.snapshot) { updateSnapshotIssue(session.snapshot, key, updated); }
-      if ((!ready || !updated) && session.active?.key === key) {
-        session.active.stop.abort(new Error("The issue no longer meets the dispatch conditions."));
+      if ((!ready || !updated)) {
+        session.runs.get(key)?.stop.abort(new Error("The issue no longer meets the dispatch conditions."));
       }
       this.log(`${key} ${ready ? "Marked ready for dispatch." : "Removed the ready label."}`);
     })();
@@ -615,9 +647,9 @@ export class Controller {
     this.requireTrust();
     if (this.recovery || this.failedWrite || this.sessions.unsafeStop) { throw new Error("請先完成復原。"); }
     const initial = this.requireSession();
-    if (initial.active?.key === key || initial.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
+    if (initial.runs.has(key) || initial.busyIssues.has(key)) { throw new Error("Wait for the current issue operation to finish."); }
     const { session, project, issue, review } = await this.visibleIssue(key);
-    if (!issue.ready || !review || session.records[key]?.publicationPending || !project.defaultBranch || project.defaultBranch === review.target) {
+    if (!issue.ready || !review || session.records[key]?.checkout?.worktree || session.records[key]?.publicationPending || !project.defaultBranch || project.defaultBranch === review.target) {
       throw new Error("Rebuild is available when a ready issue has a review against the previous default branch.");
     }
     const branch = `symphony/${session.connection.user.id}/${issue.iid}`;
@@ -642,9 +674,18 @@ export class Controller {
 
   private schedule(): void {
     if (!this.closed) {
+      clearTimeout(this.timer);
       this.timer = setTimeout(() => {
+        if(this.session?.prefs?.poll===0&&this.management.owned) {
+          const s=this.session;
+          if(s.pausedQuota && s.pausedQuota<=Date.now() && this.trusted() && this.ownerReady && !this.draining) {
+            s.pausedQuota=Date.now()+300000;
+            void this.tasks.check(s).then(()=>this.dispatchReady(s)).catch(e=>this.log(message(e)));
+          }
+          this.schedule();return;
+        }
         void this.refresh().catch((error) => { this.notice = message(error); this.changed(); }).finally(() => this.schedule());
-      }, interval);
+      }, this.session?.prefs?.poll ? this.session.prefs.poll*1000 : interval);
       this.timer.unref();
     }
   }
@@ -670,7 +711,7 @@ export class Controller {
     const signal = AbortSignal.any([session.lifetime.signal, pollAbort.signal]);
     const updateVersion = session.updateVersion;
     try {
-      const snapshot = await session.client.snapshot(session.connection.group.id, session.connection.user.id, signal);
+      const snapshot = await session.client.snapshot(session.connection.group.id, session.connection.user.id, signal,session.prefs?.selected);
       signal.throwIfAborted();
       if (!this.management.owned) { session.records = await this.store.records(session.connection); }
       if (this.session !== session || session.updateVersion !== updateVersion) { return; }
@@ -680,13 +721,10 @@ export class Controller {
       session.failures = 0;
       session.nextPoll = 0;
       this.notice = undefined;
-      const active = session.active;
-      const shouldRun = Boolean(this.management.owned && this.ownerReady && session.connection.enabled && this.trusted());
-      const decision = planSnapshot(snapshot.issues, session.records, shouldRun, active?.key, Date.now());
-      if (decision.stop) { active?.stop.abort(new Error("The issue no longer meets the dispatch conditions.")); }
-      const next = decision.next ? snapshot.issues.get(decision.next) : undefined;
-      if (next && !session.active && !this.reconciling && !this.draining && !this.recovery && !this.failedWrite && !this.sessions.unsafeStop) {
-        await this.launch(session, next);
+      if (this.management.owned && this.ownerReady && session.runs) {
+        for(const run of session.runs.values()) if(!snapshot.issues.get(run.key)?.ready) run.stop.abort(new Error("已失去派工資格。"));
+        await this.dispatchReady(session);
+        await this.track(session,signal);
       }
     } catch (error) {
       if (signal.aborted || this.session !== session || session.updateVersion !== updateVersion) { return; }
@@ -695,7 +733,7 @@ export class Controller {
         error instanceof GitLabError ? error.retryAfter ?? 0 : 0);
       if (error instanceof GitLabError && (error.status === 401 || (error.resource === "groups" && error.unavailable))) {
         session.snapshot = undefined;
-        session.active?.stop.abort(new Error("GitLab no longer authorizes the session."));
+        this.abortAll("GitLab no longer authorizes the session.");
         if (this.management.owned && this.ownerReady && session.connection.enabled) {
           await this.sessions.setEnabled(session, false);
         }
@@ -716,21 +754,107 @@ export class Controller {
     return this.state.move(session, key, event, extra);
   }
 
+  private async dispatchReady(session:Session) {
+    if(this.session!==session||!this.management.owned||!this.ownerReady||!this.trusted()||this.configuring||
+      this.closed||this.reconciling||this.draining||this.recovery||this.failedWrite||this.sessions.unsafeStop||session.failures) return;
+    // launch reserves synchronously. Fill this batch before any reservation yields.
+    const batch=TaskScheduler.plan(session,Date.now()).map(issue=>{
+      const launch=this.launch(session,issue);
+      void session.runs.get(issue.key)?.done.then(()=>this.dispatchReady(session)).catch(e=>this.log(message(e)));
+      return launch;
+    });
+    await Promise.all(batch);
+  }
+
   private launch(session: Session, issue: IssueSummary): Promise<void> {
     return this.dispatch.launch(session, issue, (signal, id) => this.runIssue(session, issue, signal, id));
   }
 
   private runIssue(session: Session, issue: IssueSummary, signal: AbortSignal, id?: string): Promise<void> {
-    const runner = new IssueRunner(this.store, this.state, this.settings, this.log, guard => { this.recovery = guard; });
+    const runner = new IssueRunner(this.store, this.state, this.settings, this.log, guard => { this.recovery = guard; },this.tasks);
     return runner.runIssue(session, issue, signal, id, this.executionRoot().path);
   }
 
+  workspace(allowDraining=false):Session {
+    this.requireOwner(allowDraining);
+    this.requireTrust();
+    if(this.recovery||this.failedWrite||this.sessions.unsafeStop) throw new Error("請先完成復原。");
+    return this.requireSession();
+  }
+  async resumeQueue(expected:Session) {
+    if(this.workspace()===expected)await this.dispatchReady(expected);
+  }
+  async configure(prefs:Preferences,revision:number) {
+    await this.ownedOperation(async()=>{
+      const s=this.workspace();
+      await this.tasks.configure(s,prefs,revision);
+      s.updateVersion++;
+      this.previews.clear();
+      s.pollAbort?.abort();
+      for(const run of s.runs.values()) if(prefs.selected&&!prefs.selected.includes(Number(run.key.split(":")[0]))) run.stop.abort();
+      await this.polling?.catch(()=>{});
+      clearTimeout(this.timer);
+      this.schedule();
+    });
+    await this.refresh();
+  }
+  async exclusive<T>(key:string,operation:(session:Session)=>Promise<T>) {
+    return this.ownedOperation(async()=>{
+      const s=this.workspace();
+      if(s.stopping||s.busyIssues.has(key)||s.runs.has(key)) throw new Error("任務使用中，請先停止或稍後再試。");
+      if(s.records[key]?.groupId && s.records[key]?.groupId!==s.connection.group.id) throw new Error("請切回建立任務的群組。");
+      if(!s.snapshot?.issues.has(key)&&!s.records[key]) throw new Error("找不到任務。");
+      s.busyIssues.add(key);
+      this.previews.delete(key);
+      this.changed();
+      try { return await operation(s); }
+      finally { s.busyIssues.delete(key);this.changed(); }
+    });
+  }
+  async enqueue(key:string,target?:string,text?:string) {
+    const s=this.workspace();
+    await this.exclusive(key,current=>this.tasks.enqueue(current,key,target,text));
+    await this.dispatchReady(s);
+  }
+  async interrupt(key:string) {
+    const s=this.workspace();
+    const active=s.runs.get(key);
+    if(active) {active.stop.abort(new Error("使用者已中斷。"));await active.done;}
+    else if(["queued","retryWaiting"].includes(s.records[key]?.job.phase??"")) await this.exclusive(key,current=>this.move(current,key,{type:"interrupt"}));
+  }
+  private async track(s:Session,signal:AbortSignal) {
+    if(!this.trusted()||this.draining||this.recovery||this.failedWrite||this.sessions.unsafeStop) return;
+    if(s.pausedQuota && s.pausedQuota<=Date.now()) {
+      s.pausedQuota=Date.now()+300000;
+      await this.tasks.check(s).then(()=>this.dispatchReady(s)).catch(e=>this.log(message(e)));
+    }
+    for(const [key,r] of Object.entries(s.records)) {
+      if(!r.mr||r.groupId && r.groupId!==s.connection.group.id||!r.checkout?.worktree||r.cleaned||s.busyIssues.has(key)||!s.snapshot?.projects.has(r.checkout.worktree.projectId)) continue;
+      if(r.mergedAt&&(!s.prefs.autoClean||r.restored||Date.now()-r.mergedAt<s.prefs.days*86400000)) continue;
+      signal.throwIfAborted();
+      s.busyIssues.add(key);
+      try {
+        const mr=await this.tasks.match(s,key);
+        const mergedAt=mr.state==="merged"?Date.parse(mr.merged_at??""):undefined;
+        if(mr.state!==r.mr.state||mergedAt&&!r.mergedAt) {
+          await this.move(s,key,mergedAt && r.job.phase==="published"?{type:"merged"}:[],{mr:{...r.mr,state:mr.state},mergedAt});
+        }
+        if(mergedAt && s.prefs.autoClean && !r.restored && Date.now()-mergedAt>=s.prefs.days*86400000 && !signal.aborted){
+          await this.tasks.remove(s,key,"auto",await this.tasks.inspect(s,key));
+        }
+      } catch(e) {
+        if(e instanceof GitLabError&&e.status===429) throw e;
+        this.log(key+" "+message(e));
+      } finally {s.busyIssues.delete(key);}
+    }
+  }
   async visibleIssue(key: string): Promise<{ session: Session; checkout: Checkout; project: Project; issue: Issue; review?: Review }> {
     const session = this.requireSession();
     const issue = session.snapshot?.issues.get(key);
     if (!issue) { throw new Error("The issue is outside the current visible scope."); }
     const verified = await session.client.verifyIssue(session.connection.group.id, session.connection.user.id, issue, session.lifetime.signal, false);
-    const checkout = await session.git.existing(verified.issue, session.records[key]?.checkout);
+    const record=session.records[key];
+    const checkout = await session.git.existing(verified.issue, record?.checkout,record?.legacy);
     session.lifetime.signal.throwIfAborted();
     if (!checkout) { throw new Error("This issue does not have a local checkout yet."); }
     return { session, project: verified.project, issue: verified.issue, checkout, review: session.records[key]?.review };
@@ -753,7 +877,7 @@ export class Controller {
     this.requireOwner();
     this.requireTrust();
     const session = this.requireSession();
-    if (session.active?.key === key || session.publishing || session.busyIssues.has(key) || this.failedWrite ||
+    if (session.runs.has(key) || session.publishing || session.busyIssues.has(key) || this.failedWrite ||
         this.recovery || this.sessions.unsafeStop) { throw new Error("Wait for the current issue operation to finish."); }
     return session;
   }
@@ -768,6 +892,7 @@ export class Controller {
       }
       const current = await this.visibleIssue(key);
       if (current.session !== session || current.issue.key !== key || !current.review) { throw new Error("請重新開啟目前審查。"); }
+      if(current.checkout.worktree) await this.tasks.data(session,key);
       const preview = await this.reviews.preview(session, current.checkout, current.issue, current.project);
       this.requireOwner();
       this.requireTrust();
@@ -862,7 +987,7 @@ export class Controller {
     await this.claimFence;
     await this.directRelease?.catch(() => {});
     await this.configuring?.catch(() => {});
-    this.session?.active?.stop.abort(new Error("Symphony is closing."));
+    this.abortAll("Symphony is closing.");
     await this.pendingRelease?.catch(() => {});
     await this.session?.publishing?.catch(() => {});
     await this.releaseSession();

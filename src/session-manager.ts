@@ -6,7 +6,28 @@ import type { GitLab, Snapshot } from "./gitlab";
 import type { Publication } from "./publish";
 import { accountKey, type Connection, type Records, type RunGuard, type Store } from "./storage";
 
+import { defaults, type Preferences, validate } from "./workflow";
+import type { CodexSession, Transcript, AgentIdentity, Usage } from "./agent";
+import type { Secrets } from "./controller";
+export interface ActiveTask {
+  id: string;
+  key: string;
+  stop: AbortController;
+  done: Promise<void>;
+  agent?: CodexSession;
+}
 export interface Session {
+  runs: Map<string, ActiveTask>;
+  prefs: Preferences;
+  conversations: Map<string, Transcript>;
+  identity?: AgentIdentity;
+  proposed?: AgentIdentity;
+  usage?: Usage;
+  settingsRevision: number;
+  pausedQuota?: number;
+  stopping?: boolean;
+  lastCheck?: number;
+  backgroundError?: string;
   readonly managing: boolean;
   id: string;
   connection: Connection;
@@ -15,7 +36,7 @@ export interface Session {
   records: Records;
   lifetime: AbortController;
   snapshot?: Snapshot;
-  active?: { id: string; key: string; stop: AbortController; done: Promise<void> };
+  readonly active?: ActiveTask;
   publishing?: Promise<Publication>;
   busyIssues: Set<string>;
   labelUpdates: Map<string, Promise<void>>;
@@ -33,7 +54,14 @@ export class SessionManager {
   private changes = Promise.resolve();
   private intent = 0;
 
-  constructor(private readonly store: Store) {}
+  constructor(
+    private readonly store: Store,
+    private readonly secrets: Secrets,
+    private readonly scope = "",
+  ) {}
+  private settingsName(group: number) {
+    return "settings-" + group + (this.scope ? "-" + this.scope : "");
+  }
 
   async acquire(): Promise<void> {
     this.recovery = await this.store.runGuard();
@@ -42,11 +70,15 @@ export class SessionManager {
 
   async release(): Promise<void> {
     await this.changes;
-    if (!this.unsafeStop) { await this.store.saveDispatchLease(false); }
+    if (!this.unsafeStop) {
+      await this.store.saveDispatchLease(false);
+    }
   }
 
   async confirmStop(connection: Connection | null): Promise<void> {
-    if (!this.unsafeStop) { return; }
+    if (!this.unsafeStop) {
+      return;
+    }
     await this.changes;
     if (connection) {
       connection.enabled = false;
@@ -60,20 +92,30 @@ export class SessionManager {
     const intent = ++this.intent;
     if (!enabled) {
       session.connection.enabled = false;
-      session.active?.stop.abort(new Error("Dispatching was stopped."));
+      for (const run of session.runs.values()) run.stop.abort(new Error("Dispatching was stopped."));
     }
     const saving = this.changes.then(async () => {
-      if (enabled && (intent !== this.intent || session.lifetime.signal.aborted)) { return; }
-      if (enabled && this.unsafeStop) { throw new Error("請先確認上次派送已停止。"); }
-      if (enabled) { await this.store.saveDispatchLease(true); }
+      if (enabled && (intent !== this.intent || session.lifetime.signal.aborted)) {
+        return;
+      }
+      if (enabled && this.unsafeStop) {
+        throw new Error("請先確認上次派送已停止。");
+      }
+      if (enabled) {
+        await this.store.saveDispatchLease(true);
+      }
       try {
         await this.store.saveConnection({ ...session.connection, enabled });
-        if (intent === this.intent) { session.connection.enabled = enabled; }
+        if (intent === this.intent) {
+          session.connection.enabled = enabled;
+        }
         if (!enabled && !this.unsafeStop) {
           await this.store.saveDispatchLease(false);
         }
       } catch (error) {
-        if (!enabled) { this.unsafeStop = true; }
+        if (!enabled) {
+          this.unsafeStop = true;
+        }
         throw error;
       }
     });
@@ -81,18 +123,51 @@ export class SessionManager {
     return saving;
   }
 
-  async settled(): Promise<void> { await this.changes; }
+  async settled(): Promise<void> {
+    await this.changes;
+  }
+
+  async save(session: Session, prefs: Preferences, identity = session.identity) {
+    validate(prefs);
+    await this.store.savePrivate(this.secrets, session.connection, this.settingsName(session.connection.group.id), {
+      prefs,
+      identity,
+    });
+    session.prefs = prefs;
+    session.identity = identity;
+    session.settingsRevision++;
+  }
 
   async create(connection: Connection, client: GitLab, recoverOwner: boolean): Promise<Session> {
-    const git = new Git(path.join(this.store.account(connection), "workspaces"),
-      client.tls.caFile, client.tls.verify);
+    const git = new Git(
+      path.join(this.store.account(connection), "workspaces"),
+      client.tls.caFile,
+      client.tls.verify,
+      path.join(this.store.root, "v2", "accounts", accountKey(connection), "workspaces"),
+    );
+    const { prefs, identity } = await this.store.loadPrivate<{ prefs: Preferences; identity?: AgentIdentity }>(
+      this.secrets,
+      connection,
+      this.settingsName(connection.group.id),
+      { prefs: defaults() },
+    );
+    validate(prefs);
     const records = await this.store.records(connection);
     if (recoverOwner) {
-      if (this.unsafeStop) { connection.enabled = false; }
-      if (connection.enabled) { await this.store.saveDispatchLease(true); }
+      if (this.unsafeStop || (this.scope && !Object.values(prefs.projects).some((p) => p.auto))) {
+        connection.enabled = false;
+      }
+      if (connection.enabled) {
+        await this.store.saveDispatchLease(true);
+      }
       await git.init();
       for (const [key, record] of Object.entries(records)) {
-        if (record.job.phase === "running") {
+        if (
+          record.job.phase === "editing" ||
+          (record.target && ["queued", "retryWaiting"].includes(record.job.phase))
+        ) {
+          record.job.phase = "paused";
+        } else if (record.job.phase === "running" || record.job.phase === "waiting") {
           if (!this.recovery) {
             this.recovery = { id: randomUUID(), account: accountKey(connection), issue: key };
             await this.store.saveRunGuard(this.recovery);
@@ -103,7 +178,33 @@ export class SessionManager {
       }
       await this.store.saveRecords(connection, records);
     }
-    return { id: randomUUID(), managing: recoverOwner, connection, client, git, records, lifetime: new AbortController(), failures: 0, nextPoll: 0,
-      busyIssues: new Set(), labelUpdates: new Map(), updateVersion: 0, syncVersion: 0 };
+    const runs = new Map<string, ActiveTask>();
+    return {
+      runs,
+      prefs,
+      identity,
+      settingsRevision: 0,
+      conversations: new Map(),
+      get active() {
+        return runs.values().next().value;
+      },
+      set active(value: ActiveTask | undefined) {
+        runs.clear();
+        if (value) runs.set(value.key, value);
+      },
+      id: randomUUID(),
+      managing: recoverOwner,
+      connection,
+      client,
+      git,
+      records,
+      lifetime: new AbortController(),
+      failures: 0,
+      nextPoll: 0,
+      busyIssues: new Set(),
+      labelUpdates: new Map(),
+      updateVersion: 0,
+      syncVersion: 0,
+    };
   }
 }

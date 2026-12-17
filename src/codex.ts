@@ -16,7 +16,9 @@ export async function findCodex(explicit: string): Promise<string> {
   if (!explicit) {
     const arch = process.arch === "arm64" ? "arm64" : "x64";
     const vendor = `${arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc`;
-    for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    const dirs=(process.env.PATH??"").split(path.delimiter);
+    if(windows&&process.env.APPDATA)dirs.push(path.join(process.env.APPDATA,"npm"));
+    for (const dir of new Set(dirs)) {
       if (!path.isAbsolute(dir)) { continue; }
       candidates.push(path.join(dir, windows ? "codex.exe" : "codex"));
       if (windows) {
@@ -45,7 +47,7 @@ export async function workflowBody(cwd: string): Promise<string> {
   return bundled;
 }
 
-async function readWorkflow(cwd: string): Promise<string | undefined> {
+export async function readWorkflow(cwd: string,raw = false): Promise<string | undefined> {
   const file = path.join(cwd, "WORKFLOW.md");
   let info;
   try { info = await lstat(file); }
@@ -60,6 +62,7 @@ async function readWorkflow(cwd: string): Promise<string | undefined> {
   const bytes = await readFile(file);
   if (bytes.length > 128 * 1024) { throw new Error("WORKFLOW.md exceeds 128 KiB."); }
   const markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if(raw) return markdown;
   const header = /^---\r?\n/.exec(markdown);
   if (header) {
     const rest = markdown.slice(header[0].length);
@@ -75,6 +78,9 @@ interface Turn { id: string; status: string; error?: { codexErrorInfo?: unknown 
 export class CodexShutdownUncertainError extends Error {}
 
 export interface RpcOptions {
+  receive?: (name:string,data:unknown)=>void;
+  request?: (name:string,data:unknown,id:string|number)=>Promise<unknown>;
+
   args?: string[];
   env?: NodeJS.ProcessEnv;
 }
@@ -121,7 +127,20 @@ export class Rpc {
       let message: RpcMessage;
       try { message = JSON.parse(line) as RpcMessage; }
       catch { this.fail(new Error("Codex app-server returned invalid JSON.")); return; }
+      if (message.method && message.id===undefined) {
+        try { options.receive?.(message.method,message.params); }
+        catch (error) { this.fail(error as Error); return; }
+      }
       if (message.method && message.id !== undefined) {
+        if (options.request) {
+          const id = message.id;
+          void options.request(message.method,message.params,id).then(result=>{
+            if(this.child.stdin.writable) this.child.stdin.write(JSON.stringify({id,result})+"\n");
+          }).catch(()=>{
+            if(this.child.stdin.writable) this.child.stdin.write(JSON.stringify({id,error:{code:-32602,message:"Request declined"}})+"\n");
+          });
+          return;
+        }
         if (/^[\w/]+$/.test(message.method)) { log(`Codex requested operator action (${message.method}).`); }
         if (this.child.stdin.writable) {
           this.child.stdin.write(JSON.stringify({ id: message.id, error: { code: -32001, message: "Operator input is required" } }) + "\n");
@@ -261,15 +280,16 @@ async function startIsolatedThread(rpc: Rpc, cwd: string, signal: AbortSignal): 
 }
 
 export async function runCodex(executable: string, cwd: string, prompt: string, signal: AbortSignal,
-  log: (message: string) => void): Promise<void> {
+  log: (message: string) => void, session?: {execute(exe:string,cwd:string,prompt:string,signal:AbortSignal):Promise<void>}): Promise<void> {
   signal.throwIfAborted();
+  if(session) return session.execute(executable,cwd,prompt,signal);
   const timeout = AbortSignal.timeout(30 * 60 * 1000);
   const runSignal = AbortSignal.any([signal, timeout]);
   const rpc = new Rpc(executable, cwd, log);
   let threadId: string | undefined;
   let turnId: string | undefined;
   try {
-    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.1.5" }, capabilities: { experimentalApi: true } });
+    await rpc.call("initialize", runSignal, { clientInfo: { name: "symphony_gitlab", title: "Symphony for GitLab", version: "0.2.0" }, capabilities: { experimentalApi: true } });
     rpc.notify("initialized");
     if (process.platform === "win32") {
       const windows = await rpc.call<{ status: string }>("windowsSandbox/readiness", runSignal);

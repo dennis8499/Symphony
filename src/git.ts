@@ -1,4 +1,4 @@
-import { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, lstat, readdir, rmdir, unlink, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -7,12 +7,14 @@ import { isLoopbackHttp, type GitLabUser } from "./gitlab";
 import type { Issue, Project } from "./core";
 import { writableRoot } from "./execution-root";
 
-const reviewRef = "refs/symphony/review";
+function activeRef(work: Checkout) {
+  return work.worktree ? `refs/symphony/${work.id}/review` : "refs/symphony/review";
+}
 const validSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 interface ExternalLocation { root: string; projectPath: string; }
-export interface Checkout { path: string; baseSha: string; target: string; id: string; external?: ExternalLocation; }
-interface CheckoutOptions { root?: string; previous?: Checkout; }
+export interface Checkout { path: string; baseSha: string; target: string; id: string; external?: ExternalLocation; worktree?: { repo: string; branch: string; projectId: number; iid: number }; }
+interface CheckoutOptions { root?: string; previous?: Checkout; branch?: string; legacy?: boolean; }
 type IssueId = Pick<Issue, "projectId" | "iid">;
 export function checkoutIdentity(checkout: Checkout): string {
   return JSON.stringify([checkout.id, checkout.baseSha, checkout.target]);
@@ -96,7 +98,9 @@ async function assertVacant(destination: string): Promise<void> {
 
 export class Git {
   private executable?: string;
-  constructor(private readonly root: string, private readonly caFile?: string, private readonly verifyTls = false) {}
+  constructor(private readonly root: string, private readonly caFile?: string, private readonly verifyTls = false,
+    private readonly legacyRoot?: string) {}
+  readonly worktrees = new WorktreeService(() => this.root, this.run.bind(this));
 
   private async findGit(): Promise<string> {
     if (this.executable) { return this.executable; }
@@ -115,7 +119,7 @@ export class Git {
     throw new Error("Git was not found on the application PATH.");
   }
 
-  private async run(cwd: string, args: string[], signal: AbortSignal, options: {
+  async run(cwd: string, args: string[], signal: AbortSignal, options: {
     header?: string; remote?: string; identity?: GitLabUser; input?: Buffer; indexFile?: string;
   } = {}): Promise<Buffer> {
     const env = childEnvironment();
@@ -170,8 +174,16 @@ export class Git {
     });
   }
 
-  async existing(issue: IssueId, previous?: Checkout): Promise<Checkout | undefined> {
+  async existing(issue: IssueId, previous?: Checkout,legacy=false): Promise<Checkout | undefined> {
+    if(legacy&&!previous&&this.legacyRoot)return new Git(this.legacyRoot,this.caFile,this.verifyTls).existing(issue);
     if (![issue.projectId, issue.iid].every((id) => Number.isSafeInteger(id) && id > 0)) { throw new Error("Invalid issue identifiers."); }
+    if (previous?.worktree) {
+      await this.worktrees.check(previous,issue);
+      return previous;
+    }
+    if (this.legacyRoot && previous && !previous.external && within(this.legacyRoot, previous.path)) {
+      return new Git(this.legacyRoot,this.caFile,this.verifyTls).existing(issue,previous);
+    }
     const external = previous?.external;
     const parent = external ? await externalParent(external, false) : await existingDirectory(this.root, String(issue.projectId));
     const managed = parent && await existingDirectory(parent, external ? `Issue-${issue.iid}` : String(issue.iid));
@@ -197,6 +209,19 @@ export class Git {
   async checkout(issue: Issue, project: Project, remote: string, header: string, signal: AbortSignal,
     options: CheckoutOptions = {}): Promise<Checkout> {
     if (!project.defaultBranch) { throw new Error("The project needs a default branch before it can be dispatched."); }
+    if (options.branch && !options.previous && !options.legacy) {
+      return this.worktrees.create(issue,project,remote,header,options.branch,signal,options.root);
+    }
+    if (options.previous?.worktree) {
+      if (options.previous.target !== project.defaultBranch) throw new Error("此任務已綁定目標分支，請先封存或刪除後重新派工。");
+      await this.worktrees.check(options.previous,issue);
+      return options.previous;
+    }
+    if (options.legacy && this.legacyRoot && !options.previous?.external) {
+      const old = new Git(this.legacyRoot,this.caFile,this.verifyTls);
+      await old.init();
+      return old.checkout(issue,project,remote,header,signal,{...options,legacy:false,branch:undefined});
+    }
     // Records from older releases have no binding. Check private storage before using this window's choice.
     const old = await this.existing(issue, options.previous);
     if (old?.target === project.defaultBranch) { return old; }
@@ -286,7 +311,7 @@ export class Git {
 
   async snapshot(checkout: Checkout, issue: Issue, user: GitLabUser, signal: AbortSignal,
     beforeRef?: (review: Review) => Promise<void>): Promise<Review | undefined> {
-    if (checkout.external) { await this.existing(issue, checkout); }
+    if (checkout.external || checkout.worktree) { await this.existing(issue, checkout); }
     const tree = await this.reviewTree(checkout, signal);
     if (!tree) { return undefined; }
     const sha = (await this.run(checkout.path, ["commit-tree", tree, "-p", checkout.baseSha,
@@ -295,14 +320,14 @@ export class Git {
     const review = { baseSha: checkout.baseSha, sha, target: checkout.target, treeSha: tree, checkout: checkoutIdentity(checkout) };
     await beforeRef?.(review);
     signal.throwIfAborted();
-    await this.run(checkout.path, ["update-ref", "--no-deref", reviewRef, sha], signal);
+    await this.run(checkout.path, ["update-ref", "--no-deref", activeRef(checkout), sha], signal);
     return review;
   }
 
   async archive(checkout: Checkout, review: Review, signal: AbortSignal, expectedTree?: string): Promise<void> {
     const tree = await this.inspectCommit(checkout, review, review.sha, signal);
     if (expectedTree !== undefined && tree !== expectedTree) { throw new Error("待封存的審查內容與原始紀錄不符。"); }
-    const ref = `refs/symphony/reviews/${review.sha}`;
+    const ref = checkout.worktree ? `refs/symphony/${checkout.id}/history/${review.sha}` : `refs/symphony/reviews/${review.sha}`;
     // Compare-and-create the archive without depending on, or overwriting, the live review ref.
     try { await this.run(checkout.path, ["update-ref", "--no-deref", ref, review.sha, "0".repeat(review.sha.length)], signal); }
     catch {
@@ -313,9 +338,9 @@ export class Git {
   }
 
   async commitTree(checkout: Checkout, review: Review, signal: AbortSignal): Promise<string> {
-    const ref = (await this.run(checkout.path, ["for-each-ref", "--format=%(refname) %(objectname)%(symref)", reviewRef], signal)).toString().trim();
-    if (ref !== `${reviewRef} ${review.sha}`) { throw new Error("審查參照已變更，請先核對本機 commit。"); }
-    return this.inspectCommit(checkout, review, reviewRef, signal);
+    const ref = (await this.run(checkout.path, ["for-each-ref", "--format=%(refname) %(objectname)%(symref)", activeRef(checkout)], signal)).toString().trim();
+    if (ref !== `${activeRef(checkout)} ${review.sha}`) { throw new Error("審查參照已變更，請先核對本機 commit。"); }
+    return this.inspectCommit(checkout, review, activeRef(checkout), signal);
   }
 
   private async inspectCommit(checkout: Checkout, review: Review, ref: string, signal: AbortSignal): Promise<string> {
@@ -333,7 +358,7 @@ export class Git {
   async restoreReview(checkout: Checkout, review: Review, signal: AbortSignal): Promise<void> {
     await this.archive(checkout, review, signal);
     try {
-      await this.run(checkout.path, ["update-ref", "--no-deref", reviewRef, review.sha, "0".repeat(review.sha.length)], signal);
+      await this.run(checkout.path, ["update-ref", "--no-deref", activeRef(checkout), review.sha, "0".repeat(review.sha.length)], signal);
     } catch { signal.throwIfAborted(); } // An existing ref is acceptable only if it matches exactly.
     await this.commitTree(checkout, review, signal);
   }
@@ -351,6 +376,10 @@ export class Git {
     return changed;
   }
 
+  async blob(checkout: Checkout, sha: string, filename: string, signal: AbortSignal): Promise<Buffer> {
+    if (!validSha.test(sha) || !filename || filename.includes("\0")) throw new Error("無效的檔案版本。");
+    return this.run(checkout.path, ["show", `${sha}:${filename}`], signal);
+  }
   async content(checkout: Checkout, sha: string, filename: string, signal: AbortSignal): Promise<string> {
     if (!validSha.test(sha) || !filename || filename.includes("\0")) { throw new Error("Invalid review file reference."); }
     const result = await this.run(checkout.path, ["show", `${sha}:${filename}`], signal);
@@ -373,7 +402,7 @@ export class Git {
     try {
       await this.run(staged, ["init", "--bare", "."], signal);
       // Only the private Git session gets the credential. The agent checkout's Git config cannot redirect it.
-      await this.run(staged, ["fetch", "--no-tags", "--", checkout.path, reviewRef], signal);
+      await this.run(staged, ["fetch", "--no-tags", "--", checkout.path, activeRef(checkout)], signal);
       const actual = (await this.run(staged, ["rev-parse", "FETCH_HEAD"], signal)).toString().trim();
       if (actual !== review.sha) { throw new Error("The reviewed commit changed before publishing."); }
       const ref = `refs/heads/${branch}`;
@@ -391,5 +420,188 @@ export class Git {
     } finally {
       if (within(this.root, staged)) { await rm(staged, { recursive: true, force: true }).catch(() => {}); }
     }
+  }
+}
+
+
+export interface Inspection { bytes: number; changes: string[]; ignored: string[]; head: string; fingerprint: string; }
+function same(a: string,b: string) { return path.isAbsolute(a) && path.isAbsolute(b) && !path.relative(a,b); }
+async function plainDirectory(folder: string) {
+  const info = await lstat(folder);
+  if (!info.isDirectory() || info.isSymbolicLink() || !same(folder,await realpath(folder))) throw new Error("目錄已被替換或含連結。");
+}
+
+export class WorktreeService {
+  private queues = new Map<number,Promise<void>>();
+  constructor(private readonly root: () => string,private readonly git: Git["run"]) {}
+  private text(cwd: string,args: string[],signal = new AbortController().signal) {
+    return this.git(cwd,args,signal).then(data => data.toString("utf8").trimEnd());
+  }
+  private async locked<T>(project: number, action: () => Promise<T>): Promise<T> {
+    const before = this.queues.get(project) ?? Promise.resolve();
+    const next = before.then(action);
+    const done = next.then(()=>{},()=>{});
+    this.queues.set(project,done);
+    try { return await next; } finally { if(this.queues.get(project)===done) this.queues.delete(project); }
+  }
+  private repository(project: number) {
+    return path.join(this.root(),"repositories",String(project));
+  }
+  private async fetch(repo: string,target: string,remote: string,header: string,signal: AbortSignal) {
+    if (!target || target.startsWith("-") || /[\0\r\n]/.test(target)) throw new Error("無效的目標分支。");
+    await this.git(this.root(),["check-ref-format","refs/heads/"+target],signal);
+    // Keep authentication out of repository-controlled configuration.
+    const staging = await mkdtemp(path.join(this.root(),".fetch-"));
+    try {
+      await this.git(staging,["init","--bare","."],signal);
+      await this.git(staging,["fetch","--no-tags","--no-recurse-submodules","--",remote,"refs/heads/"+target+":refs/heads/source"],signal,{header,remote});
+      await this.git(repo,["fetch","--no-tags","--no-recurse-submodules","--",staging,"+refs/heads/source:refs/remotes/origin/"+target],signal);
+      const sha = await this.text(repo,["rev-parse","refs/remotes/origin/"+target],signal);
+      if (!validSha.test(sha)) throw new Error("無法取得分支版本。");
+      return sha;
+    } finally { if (within(this.root(),staging)) await rm(staging,{recursive:true,force:true}); }
+  }
+  async verifyTarget(work: Checkout, review: Review, head: string, remote: string, header: string, signal: AbortSignal) {
+    const meta = work.worktree;
+    if (!meta || head===work.baseSha) return;
+    await this.locked(meta.projectId,async()=>{
+      if (await this.fetch(meta.repo,work.target,remote,header,signal)!==head ||
+          await this.text(meta.repo,["merge-base",head,review.sha],signal)!==work.baseSha) throw new Error("目標分支或共同基底已變更，請重新審查。");
+    });
+  }
+  async create(issue: Issue, project: Project,remote: string,header: string,branch: string,signal: AbortSignal,root?: string) {
+    if (!project.defaultBranch || project.id!==issue.projectId || !Number.isSafeInteger(project.id) || project.id<=0 ||
+        !Number.isSafeInteger(issue.iid) || issue.iid<=0 || !/^symphony\/[1-9]\d*\/[1-9]\d*$/.test(branch) || !branch.endsWith("/"+issue.iid)) throw new Error("無效的任務分支。");
+    const target = project.defaultBranch;
+    return this.locked(project.id,async()=>{
+      const repositories = await checkedDirectory(this.root(),"repositories");
+      const repo = this.repository(project.id);
+      if (!await existingDirectory(repositories,String(project.id))) {
+        await mkdir(repo);
+        await this.git(repo,["init","--bare","."],signal);
+        await writeFile(path.join(repo,"symphony-project"),String(project.id),{flag:"wx"});
+      }
+      await plainDirectory(repo);
+      if (await readMetadata(path.join(repo,"symphony-project"))!==String(project.id)) throw new Error("儲存庫不屬於此專案。");
+      const external = root ? {root:await writableRoot(root),projectPath:project.path} : undefined;
+      const parent = external ? await externalParent(external,true) : await checkedDirectory(this.root(),String(project.id));
+      const folder = path.join(parent,"Issue-"+issue.iid);
+      await assertVacant(folder);
+      const baseSha = await this.fetch(repo,target,remote,header,signal);
+      const work: Checkout = {path:path.join(folder,"repo"),baseSha,target,external,id:randomUUID(),worktree:{repo,branch,projectId:project.id,iid:issue.iid}};
+      signal.throwIfAborted();
+      await mkdir(folder);
+      try {
+        await writeFile(path.join(folder,".gitignore"),"*\n",{flag:"wx"});
+        await writeFile(path.join(folder,"checkout.json"),JSON.stringify(work),{flag:"wx"});
+        await this.git(repo,["worktree","add","-b",branch,work.path,baseSha],AbortSignal.timeout(180000));
+        await this.mark(work);
+        await this.check(work,issue);
+        return work;
+      } catch(error) {
+        if (await lstat(work.path).then(()=>false, e=>e.code==="ENOENT")) await this.clearFolder(work);
+        throw error;
+      }
+    });
+  }
+  private async folder(work: Checkout) {
+    const meta = work.worktree!;
+    if(!same(meta.repo,this.repository(meta.projectId)) || !/^[a-f0-9-]{36}$/.test(work.id) ||
+       !/^symphony\/[1-9]\d*\/[1-9]\d*$/.test(meta.branch) || !meta.branch.endsWith("/"+meta.iid)) throw new Error("工作目錄識別資料不符。");
+    await plainDirectory(meta.repo);
+    const parent = work.external ? await externalParent(work.external,false) : path.join(this.root(),String(meta.projectId));
+    const folder = path.join(parent,"Issue-"+meta.iid);
+    await plainDirectory(folder);
+    const stored = JSON.parse(await readMetadata(path.join(folder,"checkout.json"))) as Checkout;
+    if (!same(path.join(folder,"repo"),work.path) || !same(stored.path,work.path) || stored.worktree?.branch!==meta.branch ||
+        checkoutIdentity(work)!==checkoutIdentity(stored)) throw new Error("此目錄與原任務不符。");
+    return folder;
+  }
+  private async admin(work: Checkout) {
+    const repo = work.worktree!.repo;
+    await plainDirectory(work.path);
+    const link = path.join(work.path,".git");
+    const admin = (await readMetadata(link)).trim().replace(/^gitdir: /,"");
+    if (!same(path.dirname(admin),path.join(repo,"worktrees"))) throw new Error("Git worktree 連結不符。");
+    await plainDirectory(admin);
+    if (!same(await readMetadata(path.join(admin,"gitdir")).then(s=>s.trim()),link) ||
+        !same(await this.text(work.path,["rev-parse","--path-format=absolute","--git-common-dir"]),repo)) throw new Error("Git 目錄已變更。");
+    return admin;
+  }
+  private async mark(work: Checkout) {
+    await writeFile(path.join(await this.admin(work),"symphony-id"),work.id,{flag:"wx"});
+  }
+  async check(work: Checkout,issue: IssueId) {
+    const meta = work.worktree!;
+    await this.folder(work);
+    if (meta.projectId!==issue.projectId || meta.iid!==issue.iid ||
+        await readMetadata(path.join(await this.admin(work),"symphony-id"))!==work.id ||
+        await this.text(work.path,["symbolic-ref","HEAD"])!=="refs/heads/"+meta.branch) throw new Error("Git 分支或工作目錄已變更。");
+  }
+  async inspect(work: Checkout,signal: AbortSignal): Promise<Inspection> {
+    await this.check(work,work.worktree!);
+    const head = await this.text(work.path,["rev-parse","HEAD"],signal);
+    const list = async (args: string[]) => (await this.git(work.path,args,signal)).toString("utf8").split("\0").filter(Boolean);
+    const changes = await list(["status","--porcelain=v1","-z","--untracked-files=all","--ignore-submodules=none"]);
+    const ignored = await list(["ls-files","--others","--ignored","--exclude-standard","-z"]);
+    let bytes = 0;
+    const fingerprint = createHash("sha256").update(JSON.stringify([work.id,head,changes,ignored]));
+    const walk = async (dir: string) => {
+      for (const item of await readdir(dir,{withFileTypes:true})) {
+        signal.throwIfAborted();
+        const p = path.join(dir,item.name);
+        if (item.name.toLowerCase()===".git" && dir===work.path && item.isFile()) continue;
+        if (item.isSymbolicLink() || item.name.toLowerCase()===".git" ||
+            (item.name==="HEAD" && await lstat(path.join(dir,"objects")).then(s=>s.isDirectory(),()=>false))) throw new Error("含連結或巢狀儲存庫，保留工作目錄。");
+        const info = await lstat(p);
+        if(info.isSymbolicLink() || !within(work.path,await realpath(p))) throw new Error("目錄範圍已變更。");
+        if (info.isDirectory()) await walk(p);
+        else { bytes += info.size; fingerprint.update(JSON.stringify([p,info.size,info.mtimeMs])); }
+      }
+    };
+    await walk(work.path);
+    return {bytes,changes,ignored,head,fingerprint:fingerprint.digest("hex")};
+  }
+  async align(work: Checkout,review: Review,signal: AbortSignal) {
+    if (!work.worktree) return;
+    await this.check(work,work.worktree);
+    if ((await this.git(work.path,["diff","--cached","--name-only","HEAD"],signal)).length) return;
+    const current = await this.text(work.path,["rev-parse","HEAD"],signal);
+    if(current===work.baseSha) {
+      await this.git(work.path,["update-ref","refs/heads/"+work.worktree.branch,review.sha,current],signal);
+      await this.git(work.path,["read-tree",review.sha],signal);
+    }
+  }
+  private async clearFolder(work: Checkout) {
+    const dir = path.dirname(work.path);
+    await plainDirectory(dir);
+    for (const file of ["checkout.json",".gitignore"]) await unlink(path.join(dir,file)).catch(e=>{if(e.code!=="ENOENT") throw e;});
+    await rmdir(dir);
+  }
+  async remove(work: Checkout, expected: string, sha: string, discard: boolean, signal: AbortSignal, permit: ()=>boolean) {
+    const meta = work.worktree!;
+    await this.locked(meta.projectId,async()=>{
+      const info = await this.inspect(work,signal);
+      if (!permit() || info.fingerprint!==expected || info.head!==sha || (!discard && (info.changes.length || info.ignored.length))) throw new Error("版本、檔案或使用狀態已改變，請重新掃描。");
+      if (discard && (await readdir(path.dirname(work.path))).some(f=>!["repo","checkout.json",".gitignore"].includes(f))) throw new Error("任務外層目錄有其他檔案。");
+      await this.git(meta.repo,["worktree","remove",...(discard?["--force"]:[]),"--",work.path],signal);
+      if(discard) {
+        await this.git(meta.repo,["update-ref","-d","refs/heads/"+meta.branch,sha],signal);
+        const refs = await this.text(meta.repo,["for-each-ref","--format=%(refname)","refs/symphony/"+work.id+"/"],signal);
+        for(const ref of refs.split("\n").filter(Boolean)) await this.git(meta.repo,["update-ref","-d",ref],signal);
+        await this.clearFolder(work);
+      }
+    });
+  }
+  async restore(work: Checkout,expected: string,signal: AbortSignal) {
+    const meta = work.worktree!;
+    await this.locked(meta.projectId,async()=>{
+      await this.folder(work);
+      await assertVacant(work.path);
+      if(await this.text(meta.repo,["rev-parse","refs/heads/"+meta.branch],signal)!==expected) throw new Error("分支已變更，無法重建。");
+      await this.git(meta.repo,["worktree","add",work.path,meta.branch],signal);
+      await this.mark(work);
+      await this.check(work,meta);
+    });
   }
 }
