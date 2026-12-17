@@ -580,10 +580,21 @@ test("T32 closing the outgoing window cannot clear the next window's lease", asy
   assert.equal(await stores[0].dispatchLease(), true);
 });
 
-test("an unavailable owner is reported without breaking its lock", async (t) => {
+test("a missing control credential still reports the held manager lock", async (t) => {
   const { first, second, secrets } = await fixture(t);
   await first.claimManagement();
   await secrets.delete("symphony.management.control");
+  await second.refresh();
+  assert.equal(second.view().management, "other");
+  await assert.rejects(second.claimManagement(), /此資料夾已由另一個 Symphony 視窗管理/);
+  assert.equal(first.view().owner, true);
+});
+
+test("an unprobeable held lock is unknown and cannot be claimed", async (t) => {
+  const { first, second, secrets } = await fixture(t);
+  await first.claimManagement();
+  await secrets.delete("symphony.management.control");
+  t.mock.method(ProfileLock, "present", async () => undefined);
   await second.refresh();
   assert.equal(second.view().management, "unknown");
   await assert.rejects(second.claimManagement(), /無法聯絡管理視窗/);

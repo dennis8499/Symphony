@@ -11,11 +11,8 @@ exports.run = async () => {
   assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative), "The installed VSIX is used instead of the development checkout");
   await extension.activate();
   const commands = await vscode.commands.getCommands();
-  for (const name of ["start", "stop", "retry", "review", "publish", "confirmPublish", "reconcile",
-    "task","dispatch","takeOver","capture","interrupt","workspaceSettings","projects","templates","checkCodex","filterReady",
-    "worktrees","restoreTask","deleteTask","lineFeedback","reviewEncoding","convert","browse","terminal","changes","history","switchWorkspace",
-    "selectExecutionRoot", "resetExecutionRoot"]) {
-    assert.ok(commands.includes(`symphony.${name}`), `${name} is registered`);
+  for (const contribution of extension.packageJSON.contributes.commands) {
+    assert.ok(commands.includes(contribution.command), `${contribution.command} is registered`);
   }
   for (const name of ["answerInput", "configureSdlcAgent", "sdlcDiagnostics", "requestRework", "storage", "configureMcp"]) {
     assert.equal(commands.includes("symphony." + name), false, name);
@@ -25,7 +22,7 @@ exports.run = async () => {
   assert.equal(settings["symphony.gitlabVerifyTls"].default, false);
   assert.equal(settings["symphony.gitlabVerifyTls"].scope, "application");
   const root = extension.extensionUri.fsPath;
-  assert.equal(extension.packageJSON.version, "0.3.0");
+  assert.equal(extension.packageJSON.version, require("../package.json").version);
   const files = await fs.readdir(path.join(root, "dist"));
   for(const name of ["core","agent","tasks","workbench","editor","workflow","encoding","vendor"])assert.ok(files.includes(name+".js"));
   for(const asset of ["studio.js","studio.css"])await fs.access(path.join(root,"media",asset));
