@@ -12,7 +12,7 @@ async function main() {
   for (const [width, theme, extra] of [[1024, "light", ""], [320, "dark", "&retry"], [240, "contrast", "&retry&highContrast"], [640, "zoom", "&zoom"]]) {
     const dir = await mkdtemp(path.join(tmpdir(), "symphony-dashboard-"));
     try {
-      const args = ["--headless", "--disable-background-networking", "--disable-sync", "--no-first-run", "--no-default-browser-check",
+      const args = ["--headless", "--disable-background-networking", "--disable-sync", "--no-first-run", "--no-default-browser-check", "--timeout=10000",
         "--user-data-dir=" + dir, "--window-size=" + width + ",900", "--virtual-time-budget=3000", "--dump-dom"];
       if (theme === "dark") { args.push("--force-dark-mode"); }
       const html = execFileSync(chrome, [...args, page.href + "?probe&xss" + extra],
